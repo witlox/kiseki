@@ -4,13 +4,11 @@ This page describes what the design requires of a write, from the client
 call to the moment it may be reclaimed: when it may be acknowledged, what
 it must then survive, and what proves it. It is drawn from
 [the correctness theorem](theorem.md): definitions D2–D7, the failure
-model F, and clauses (D), (T) and (I). It describes the **soll**.
+model F, and clauses (D), (T) and (I).
 
-How the current build meets these rules (its `fsync` points, mounts,
-storage engine, kernel layers and measurements) is on a separate page,
-[Write Durability Stack (operational)](../operations/write-durability-stack.md).
-That page is not verified against the code. Where it disagrees with this
-one, this one states the requirement.
+How the system meets these rules, with its stores, `fsync` points and devices, is in
+[Write Durability Stack](write-durability-stack.md), and what an operator can set in
+[Durability](../operate/durability.md).
 
 ---
 
@@ -160,10 +158,6 @@ refinement is still a requirement: breaking one can falsify its lemma.
 | Node drain, replacement voters | `I-N4`, `I-N5`, `I-SF3` → `I-N3` |
 | Operational durability control | `I-O8` → `I-CS1` |
 
-Where each rule is meant to be enforced in code is in
-`specs/architecture/enforcement-map.md`. That map is design intent, not
-a report.
-
 ---
 
 ## What is proven
@@ -184,9 +178,9 @@ a report.
   - `TopologyDrainAndMerge` supports `I-N3`.
 
   Most bridges hold under hypotheses they state.
-- **Shard base transfer** is decided (ADR-040 rev 3 §D6.2): a shard
-  snapshot carries the base and its boundary `b`, installed atomically,
-  so `D_truth`'s "can be restored" has a construction.
-- **Assumed:** the lemmas themselves, and F. Whether the shipped code
-  meets a lemma is enforcement, which no proof here addresses. Known
-  gaps are tracked in `specs/escalations/`.
+- **Shard base transfer** (ADR-040 §D6.2): a voter that needs the base gets
+  it with its boundary `b`, installed atomically, so `D_truth`'s "can be
+  restored" has a construction.
+- **Assumed:** the lemmas themselves, and F. What shows that the shipped code
+  meets a lemma, a proven function with a caller or a test that notices a planted bug, is
+  listed for each one in `specs/architecture/enforcement-map.md`.

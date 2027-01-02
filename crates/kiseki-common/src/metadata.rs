@@ -34,7 +34,7 @@ use crate::ids::NodeId;
 /// key reservation (32 B), name binding (~80 B avg), HLC stamps
 /// (~16 B per dual-clock entry), and ~104 B reserved for fjall LSM
 /// overhead and future fields. Aligns with the planning figure in
-/// `docs/performance/capacity-planning.md`.
+/// `docs/install/planning.md`.
 pub const PER_FILE_METADATA_FOOTPRINT_BYTES: u64 = 512;
 
 /// Storage media type (ADR-049 §D1 + ADR-030 detection).
@@ -548,7 +548,7 @@ mod tests {
 
     #[test]
     fn per_file_constant_matches_adr030_figure() {
-        // ADR-030 / docs/performance/capacity-planning.md pin
+        // ADR-030 / docs/install/planning.md pin
         // this at 512 B. If this assertion ever changes,
         // update both docs in lock-step.
         assert_eq!(PER_FILE_METADATA_FOOTPRINT_BYTES, 512);

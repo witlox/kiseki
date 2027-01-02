@@ -25,7 +25,7 @@
 # Why `test-threads` capping:
 #   The default `test-threads = num_cpus` over-subscribes when many
 #   tests build their own multi-thread tokio runtime (each spawning
-#   ~num_cpus worker threads). With ~1650 tests across the workspace
+#   ~num_cpus worker threads). With thousands of tests across the workspace
 #   and several integration tests doing real TCP+TLS handshakes, the
 #   parallelism causes resource starvation: tests that pass in 80 ms
 #   in isolation take >180 s under workspace load. Cap test-threads

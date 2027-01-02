@@ -552,6 +552,10 @@ over shards that have no common order, and nodes could disagree about it.
 
 ### 7. Code changes required
 
+*As built (2027-01-02): this is the list of 2026, and the code has moved since. The shard map is
+in the control plane's Raft group, buckets begin and split as §1 to §3 say, and the gateway
+routes by the map. Where it is today: `specs/architecture/enforcement-map.md`, I-L6 to I-L15.*
+
 | File | Current state | Required change |
 |------|--------------|-----------------|
 | `kiseki-control/src/namespace.rs:34` | In-memory `RwLock<HashMap>` | Replace with Raft-backed `NamespaceShardMapStore` |

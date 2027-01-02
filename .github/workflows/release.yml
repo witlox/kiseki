@@ -76,13 +76,15 @@ jobs:
         uses: ./.github/actions/install-deps
       - uses: Swatinem/rust-cache@v2
       - uses: taiki-e/install-action@cargo-llvm-cov
+      - uses: taiki-e/install-action@nextest
+      # One process for each test, as in ci.yml: some set environment variables.
       - run: >
-          cargo llvm-cov --no-report --workspace
+          cargo llvm-cov nextest --no-report --profile fast --workspace
           --exclude kiseki-acceptance
           --exclude kiseki-chunk-cluster
           --locked
       - run: >
-          cargo llvm-cov --no-report
+          cargo llvm-cov nextest --no-report --profile fast
           -p kiseki-chunk-cluster
           --locked
       - run: cargo llvm-cov report --lcov --output-path lcov.info
@@ -102,6 +104,10 @@ jobs:
     timeout-minutes: 45
     container:
       image: rockylinux:9
+      # The image names no PATH since 2026, and then a step that adds to it
+      # leaves nothing else in it: the next one does not find `bash`.
+      env:
+        PATH: /usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
     strategy:
       fail-fast: false
       matrix:
@@ -141,10 +147,11 @@ jobs:
         with:
           key: server-${{ matrix.arch }}
 
-      - name: Build kiseki-server, kiseki-admin and kiseki-keyserver (all features, non-FIPS)
+      - name: Set version
+        run: bash scripts/set-version.sh
+      - name: Build kiseki-server, kiseki-admin and kiseki-keyserver (without FIPS)
         run: |
-          sed -i 's/default = \["fips"\]/default = []/' crates/kiseki-crypto/Cargo.toml
-          cargo build --release --bin kiseki-server --bin kiseki-admin --bin kiseki-keyserver
+          cargo build --release --locked --bin kiseki-server --bin kiseki-admin --bin kiseki-keyserver
 
       - name: Package
         run: |
@@ -175,6 +182,10 @@ jobs:
     timeout-minutes: 45
     container:
       image: rockylinux:9
+      # The image names no PATH since 2026, and then a step that adds to it
+      # leaves nothing else in it: the next one does not find `bash`.
+      env:
+        PATH: /usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
     strategy:
       fail-fast: false
       matrix:
@@ -214,28 +225,26 @@ jobs:
         with:
           key: client-${{ matrix.arch }}
 
+      - name: Set version
+        run: bash scripts/set-version.sh
       - name: Build client library and CLI (FFI + FUSE + native + remote-http)
         run: |
-          sed -i 's/default = \["fips"\]/default = []/' crates/kiseki-crypto/Cargo.toml
           # `native`      — ADR-042 TCP-framed (kiseki://host:9103).
-          #                 Preferred for FUSE: streaming, no h2/HTTP
-          #                 framing tax.
-          # `remote-http` — S3 fallback (http://host:9000). One HTTP
-          #                 RTT per FUSE op; kept for compatibility.
+          #                 The only way to mount.
+          # `remote-http` — S3 (http://host:9000), for the library and
+          #                 `bench`; nothing is mounted over it.
           # Adds reqwest+rustls AND tonic+postcard+tokio-rustls to the
           # FFI/cdylib path; acceptable for the released CLI, opt-in at
           # the crate level for downstream Python/C++ wrappers that
           # don't want both stacks.
-          cargo build --release -p kiseki-client --features ffi,fuse,remote-http,native
-          cargo build --release --bin kiseki-client --features ffi,fuse,remote-http,native
+          cargo build --release --locked -p kiseki-client --features ffi,fuse,remote-http,native
+          cargo build --release --locked --bin kiseki-client --features ffi,fuse,remote-http,native
 
       - name: Package
         run: |
           mkdir -p dist
-          cp target/release/libkiseki_client.so dist/ 2>/dev/null || \
-          cp target/release/libkiseki_client.a dist/ 2>/dev/null || true
-          cp target/release/kiseki-client dist/ 2>/dev/null || true
-          cp crates/kiseki-client/include/kiseki_client.h dist/ 2>/dev/null || true
+          cp target/release/libkiseki_client.so target/release/kiseki-client dist/
+          cp crates/kiseki-client/include/kiseki_client.h dist/
           cd dist
           tar czf "../kiseki-client-${{ matrix.arch }}.tar.gz" *
           cd ..
@@ -249,11 +258,12 @@ jobs:
             kiseki-client-${{ matrix.arch }}.tar.gz.sha256
 
   # ---------------------------------------------------------------------------
-  # Docker image: ghcr.io
+  # Docker image: ghcr.io. It is public, as `latest` too, once it is pushed: so
+  # only after everything else has passed.
   # ---------------------------------------------------------------------------
   docker:
     name: Docker image
-    needs: preflight
+    needs: [preflight, feature-matrix, coverage, server, client, slow, e2e]
     runs-on: ubuntu-latest
     # A hang must fail in minutes, not squat for GitHub's 360-minute default.
     timeout-minutes: 40
@@ -261,6 +271,10 @@ jobs:
       packages: write
     steps:
       - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+      - name: Set version
+        run: bash scripts/set-version.sh
       - uses: docker/setup-buildx-action@v4
       - uses: docker/login-action@v4
         with:
@@ -335,9 +349,14 @@ jobs:
         uses: softprops/action-gh-release@v3
         with:
           tag_name: v${{ needs.preflight.outputs.version }}
+          # The commit that was tested, also if main has moved since.
+          target_commitish: ${{ github.sha }}
           name: kiseki v${{ needs.preflight.outputs.version }}
           generate_release_notes: true
           body: |
+            **[Read the release notes first](https://github.com/${{ github.repository }}/blob/v${{ needs.preflight.outputs.version }}/docs/reference/release-notes.md)**:
+            what is new, what is different, and how to upgrade.
+
             Built on Rocky Linux 9 (glibc 2.34, kernel 5.14) — compatible with
             RHEL 9+, Rocky 9+, AlmaLinux 9+, Ubuntu 22.04+, Debian 12+, SLES 15 SP4+.
 
@@ -351,15 +370,15 @@ jobs:
             | `kiseki-server-x86_64` | x86_64 | kiseki-server, kiseki-admin, kiseki-keyserver |
             | `kiseki-server-aarch64` | aarch64 | kiseki-server, kiseki-admin, kiseki-keyserver |
 
-            `kiseki-admin` is a standalone remote administration CLI that
-            connects to any node via the REST API (:9090). Run from your
-            workstation — no server dependencies required.
+            `kiseki-admin` administers a cluster from any machine, with an
+            administrator's certificate.
 
             ## Client library and CLI
 
             Deploy on compute nodes. FUSE mount, C FFI, client-side cache
             with staging, C/C++ header for native integration.
-            Includes `kiseki-client` CLI for staging and cache management.
+            `kiseki-client` mounts a bucket, stages data before a job and
+            shows or changes rights.
             Python SDK via `maturin develop --features python`.
 
             | Archive | Arch | Contents |
@@ -373,11 +392,12 @@ jobs:
             docker pull ghcr.io/${{ github.repository }}:${{ needs.preflight.outputs.version }}
             ```
 
-            ## Crate integration (crates.io)
+            ## As a Rust crate
+
+            Not on crates.io. Build it from this repository:
 
             ```toml
-            kiseki-client = "${{ needs.preflight.outputs.version }}"
-            kiseki-common = "${{ needs.preflight.outputs.version }}"
+            kiseki-client = { git = "https://github.com/${{ github.repository }}", tag = "v${{ needs.preflight.outputs.version }}" }
             ```
           files: |
             kiseki-server-*/kiseki-server-*.tar.gz

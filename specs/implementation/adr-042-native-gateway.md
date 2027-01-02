@@ -400,7 +400,7 @@ A-NG11 commits to ≥80 k op/s GET / ≥56 k op/s PUT per node. The 2026-05-05 i
 - Run the full kiseki-profile matrix with `--protocol native` (5 shapes if we keep S3+NFS+pNFS+FUSE+native).
 - Compare against A-NG11 targets.
 - If GET ≥ 80 k AND PUT ≥ 56 k: ADR-042 ships, status flips to `Accepted`.
-- If below: identify the binder via flamegraph; check the optimization backlog (`docs/performance/optimization-backlog.md`) for the relevant entry. Common suspects:
+- If below: identify the binder via flamegraph; check the optimization backlog (`specs/performance/optimization-backlog-2026-05.md`) for the relevant entry. Common suspects:
   - Tonic codec overhead (consider custom codec, F-M5 tradeoff)
   - DashMap stream-cap counter contention under high tenant count (unlikely on a perf-test single-tenant workload, but verify)
   - HKDF cost on per-Open token issuance (cache the signing keys at startup; should already be done in phase 2)

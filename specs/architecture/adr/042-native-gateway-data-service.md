@@ -642,7 +642,7 @@ The class-based ranking (`Rdma > Low > Standard`) is deliberately coarse for v1.
 - Provider variance inside `Rdma` (cxi vs verbs vs sockets-fall-back can be orders of magnitude apart).
 - Per-tenant workload bias (bandwidth-bound vs latency-bound).
 
-The v1 escape hatches are operator pin (`KISEKI_NATIVE_TRANSPORT`) and per-binding `KISEKI_NATIVE_LIBFABRIC_PROVIDER`. **Adaptive binding selection** — measured-latency probes at startup or periodically, weighted ranking, per-tenant tier-pinning — is captured in `docs/performance/optimization-backlog.md` as a future-ADR item ("adaptive binding selection"), not a v1 obligation.
+The v1 escape hatches are operator pin (`KISEKI_NATIVE_TRANSPORT`) and per-binding `KISEKI_NATIVE_LIBFABRIC_PROVIDER`. **Adaptive binding selection** — measured-latency probes at startup or periodically, weighted ranking, per-tenant tier-pinning — is captured in `specs/performance/optimization-backlog-2026-05.md` as a future-ADR item ("adaptive binding selection"), not a v1 obligation.
 
 ---
 
@@ -774,7 +774,7 @@ S3-style flow: `init_multipart(namespace_id, name) → upload_id`, `put_part(upl
 
 ### §7.4 Resume-token (handoff Q3)
 
-NOT in ADR-042 v1. A future amendment may add a session-resume path on top, but correctness is already provided by `idempotency_key` + fresh-stream retry (A-NG10 / I-NG5). Captured in `docs/performance/optimization-backlog.md`.
+NOT in ADR-042 v1. A future amendment may add a session-resume path on top, but correctness is already provided by `idempotency_key` + fresh-stream retry (A-NG10 / I-NG5). Captured in `specs/performance/optimization-backlog-2026-05.md`.
 
 ### §7.5 Repeated stream-`first` messages (resolves F-M1)
 
@@ -983,7 +983,7 @@ Per I-NG6a/b/c + A-NG7 (resolves F-C1, F-H5):
 - **Writes, in both modes**: the server seals every write (chunk ID, object secret, DEK, AEAD). `crypto_boundary` changes reads only (Phase 23e, `theorem.md` G39c).
 - **`crypto_boundary = TrustedCompute`**: a client that asks for it gets whole sealed pieces and the key of each, see §10.1. Until 2027-01-01 this section had a ticket for each chunk, `fetch_dek`, `batch_fetch_dek` and a client that holds the tenant's KEK. None of it was ever in use.
 - **Mode flip on POSIX verbs (I-NG6b)**: handled by handle tokens (see §11).
-- **DEK cache (out of scope)**: ADR-042 explicitly does NOT introduce a DEK cache. Captured in `docs/performance/optimization-backlog.md` (B5) and as a future ADR-04X amending ADR-002 / ADR-011.
+- **DEK cache (out of scope)**: ADR-042 explicitly does NOT introduce a DEK cache. Captured in `specs/performance/optimization-backlog-2026-05.md` (B5) and as a future ADR-04X amending ADR-002 / ADR-011.
 
 ### §10.1 Rev 6, 2027-01-01: who gets a chunk's key (G70, built)
 
@@ -1141,7 +1141,7 @@ A distributed replay shows as low per-node + high aggregate. The threshold (`> 1
 
 ADR-042 deliberately does NOT introduce:
 
-1. **DEK caching** — captured in `docs/performance/optimization-backlog.md` (B5). Future ADR-04X.
+1. **DEK caching** — captured in `specs/performance/optimization-backlog-2026-05.md` (B5). Future ADR-04X.
 2. **Resume tokens for streaming writes** — fresh-stream + idempotency_key (A-NG10) is sufficient.
 3. **Cross-site federation** — native ops are single-cluster only. ADR-016 covers cross-site.
 4. **FUSE migration to native** — separate work-stream (A-NG1). *Done 2026-12-25 with the verbs of §1.1; a mount over `RemoteHttpGateway` is refused (ADR-047 F-3).*
@@ -1369,7 +1369,7 @@ Phases 0–8 ship in the first deliverable. Phases 9–10 follow once the contra
   - Phases 9–10 (ibverbs + libfabric bindings) require RDMA hardware to validate against §14.1. **Hard prerequisites for shipping**: per-binding hard-close discipline (§3.2.2 — verified via 1000-close-cycle stress test); `DrainState` lifecycle (§1.7.1 — wired through `kiseki-control` per ADR-035); `RequestPrincipal` arch-check CI gate (§1.8); for phase 10 specifically, all four DoS mitigations from §2.4.2.1 (I-NG26).
 - Operator docs (`docs/admin/native-gateway.md`): pending implementation. Captures cert issuance, env vars (including `KISEKI_NATIVE_PROBE_TIMEOUT_MS`, `KISEKI_NATIVE_DRAIN_BUDGET_MS`, `KISEKI_NATIVE_DRAIN_GRACEFUL_RELEASE_MS`, `KISEKI_NATIVE_CXI_ATTEST_*`, `KISEKI_NATIVE_CXI_VERIFY_*`, `KISEKI_NATIVE_*_LIB`), observability scrape paths, **per-binding deployment recipes** (mixed-NIC clusters per §3.2; system-library env vars per §2.3 / §2.4; `CxiAttestationEnvelope` rollout per §2.4.2; pre-1.0 no-rolling-upgrade discipline per §13.2; recommended k8s `startupProbe` settings per §3.1; cross-node replay aggregate-alarm PromQL per §12.1).
 - Build phases (`specs/architecture/build-phases.md`): the 11 phases (0–10) from §16.1 added in the same revision.
-- The optimization backlog (`docs/performance/optimization-backlog.md`) lists the future ADRs that build on top of ADR-042 (adaptive binding selection per §3.6, EFA libfabric provider per §2.4.3, optional binding-specific verbs per §13.3, cluster-wide cxi nonce store per §2.4.2 cross-node-replay note, DEK cache, FUSE migration, resume tokens for streaming uploads per §13).
+- The optimization backlog (`specs/performance/optimization-backlog-2026-05.md`) lists the future ADRs that build on top of ADR-042 (adaptive binding selection per §3.6, EFA libfabric provider per §2.4.3, optional binding-specific verbs per §13.3, cluster-wide cxi nonce store per §2.4.2 cross-node-replay note, DEK cache, FUSE migration, resume tokens for streaming uploads per §13).
 - Invariants added to `specs/invariants.md`: **I-NG25** (cxi attestation), **I-NG26** (cxi DoS controls), **I-NG27** (contract/binding architecture), **I-NG28** (DrainState lifecycle).
 - Failure modes added to `specs/failure-modes.md`: **F-NG14** (binding-probe failure, P3), **F-NG15** (RDMA QP-cleanup leak under churn, P2).
 - Ubiquitous-language additions: service contract, transport binding, CXI attestation envelope, drain state, in-flight (drain accounting).

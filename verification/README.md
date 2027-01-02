@@ -2,7 +2,7 @@
 
 This directory contains Kiseki's machine-checked formal verification suite combining:
 
-1. **28 In-Place Rust MIR Verification Units** built with Google's [**Anneal**](https://github.com/google/anneal) (`cargo-anneal v0.2.0-alpha.17`), capturing compiled MIR directly from **170 live production functions** under `crates/` and replaying total-correctness proofs inside a standalone, sandboxed Lean 4.35.0 kernel (`linux_bwrap`, ExecSeal Tier 1) with **zero duplicated `.rs` files** in `verification/`.
+1. **28 In-Place Rust MIR Verification Units** built with Google's [**Anneal**](https://github.com/google/anneal) (`cargo-anneal v0.2.0-alpha.17`), capturing compiled MIR directly from **169 live production functions** under `crates/` and replaying total-correctness proofs inside a standalone, sandboxed Lean 4.35.0 kernel (`linux_bwrap`, ExecSeal Tier 1) with **zero duplicated `.rs` files** in `verification/`.
 2. **10 Mechanized Lean 4 Protocol Modules** (`verification/protocols/`) proving **81 replayed theorems**: decoupled ack and durability, chunk refcount convergence, hydrator compaction-gap safety, shard drain, slab tiering, key/envelope separation, native-gateway semantics, advisory isolation, boot order and the composition overlay. All are independently replayed through `leanexport` + `nanoda_bin`. Four modules were retired on 2026-12-15 by the Phase 23b bridge review: `BlockJournalCrash`, `TierQuotaAccounting`, `DeviceInventoryBudgets` and `AuditOrderingAndAvailability`.
 3. **The mechanized theorem** (`verification/theorem/`, Phase 23 of `specs/implementation/enforcement-parity.md`). It contains:
    - `specs/theorem.md`'s abstract model and failure model;
@@ -46,34 +46,13 @@ Read that number for exactly what it measures: an invariant is "named" when a `.
 
 All 28 in-place Anneal units (169 live production callable functions) pass standalone Lean 4 kernel replay (`[6/6]`) with **`0 sorry`**, **`taint_reasons: []`**, and only Lean's standard propositional extensionality axiom (`[propext]`).
 
-> **Reachability caveat.** A receipt proves a theorem about a captured function
-> body. It says nothing about whether production code ever *calls* that body, so
-> the 163 figure is the size of the proven set, **not of the protected surface**.
->
-> Of the 145 `pub fn` items across the 21 `*_kernel.rs` modules, **119 are
-> referenced from workspace `src/`** and 26 have no caller anywhere
-> (`python3 verification/kernel-coverage.py`, 2026-12-13). Those 26
-> are tracked line-by-line in
-> [`kernel-coverage-allow.txt`](kernel-coverage-allow.txt) and gated by
-> [`kernel-coverage.py`](kernel-coverage.py) (`make kernel-coverage`, step
-> `[5/5]` of `verify.sh`, and its own CI job), which fails on any *new* orphan
-> and on any allowlist entry that has gone stale. The list is a burn-down: wire
-> the function into its call path and delete its line, or drop the function and
-> its spec.
->
-> **Being referenced is still not being enforced.** The 2026-12-11 boundary
-> audit found rules that pass that check while their *only* caller is itself a
-> function nothing invokes — the proven rule sits behind a dead wrapper, so the
-> shipped system does not apply it. Four such cases were shipping blockers. The
-> same run reports **8** rules reachable only through a wrapper nothing calls
-> and **29** reachable only from test code. `kernel-coverage.py --report` lists
-> these depth-2 candidates; they are reported but deliberately **not** gated,
-> because the regex call-graph is too coarse to block on (trait dispatch
-> collapses by name, binaries are not modelled), so the list contains false
-> positives and must be read by hand.
->
-> Treat "163 verified functions" as a statement about proofs, and this section
-> as the statement about coverage.
+> **A proof does not call anything.** A receipt proves a theorem about the body
+> of a function, and says nothing about whether the programs call it. That is
+> checked by itself: **161 of the 161** functions of the `*_kernel.rs` modules
+> are in a finished `kiseki-server`, `kiseki-keyserver` or `kiseki-client`
+> (`make linked-kernels`, and CI on every PR). There are no exceptions. Whether
+> the right place calls them is what the tests and the planted bugs of
+> `verification/mutants/` are for.
 
 > **What the invariant column is, and is not.** The **Invariants & ADRs
 > Verified** column lists only IDs that appear in the unit's `Spec.lean` or in
@@ -174,7 +153,7 @@ claim to them was about the proto-handler surface, which is unproven.)
   with `grep -rnoE '\bI-B[0-9]{1,2}[a-z]?\b'` and a whole-repo pass over
   `*.md *.rs *.lean *.py *.txt *.feature *.json`: the only hits are *consumers*
   — this file, `invariant-attribution-allow.txt`,
-  `docs/architecture/formal-verification.md`, `docs/security/model.md`,
+  `docs/architecture/formal-verification.md`, `docs/secure/model.md`,
   `specs/architecture/enforcement-map.md:431` and
   `specs/escalations/2026-12-11-proven-rules-not-enforced.md`. There is no
   boundary/FFI invariant family in `specs/invariants.md` (its 26 `##` sections
@@ -278,7 +257,7 @@ they are the 67 unclaimed IDs. Do not read the 67 as "proofs outstanding".
 ```text
 verification/
 ├── README.md                                      # Suite overview & quickstart (zero .rs duplication)
-├── batch.json                                     # Anneal batch manifest (schema_version 1, all 24 MIR units)
+├── batch.json                                     # Anneal batch manifest (schema_version 1, all MIR units)
 ├── verify.sh                                      # End-to-end gate: [1/5] zero-dup, [2/5] Anneal batch, [3/5] receipt audit, [4/5] protocols + kernel replay, [5/5] kernel reachability
 ├── kernel-coverage.py                             # Gate [5/5]: every verified kernel fn must have a production caller
 ├── kernel-coverage-allow.txt                      # Burn-down list of verified-but-unreachable kernel fns (26)
@@ -329,7 +308,7 @@ verification/
 │   ├── BootOrderAndPlacement.lean                 # Inventory freshness, no-fjall-before-policy, Strict start failure, path-move safety (I-DI1/3/5/13, I-CP-Move, I-SF8) [spec-only]
 │   ├── CompositionOverlayAndCache.lean            # Write-behind overlay ordering, hydrator-per-shard gate, cache ephemerality, mmap surface (I-CP2/9, I-CC8, I-L9, I-O8, I-PN2) [spec-only]
 │   └── AllProtocols.lean                          # Umbrella entrypoint & #print axioms audit
-└── receipts/                                      # Machine-verifiable Anneal Receipt v3 JSON artifacts (24 files)
+└── receipts/                                      # Machine-verifiable Anneal Receipt v3 JSON artifacts, one for each unit
 ```
 
 `verify.sh` runs five steps, the last of which is `kernel-coverage.py`. The
@@ -353,7 +332,7 @@ are honest; `make invariant-attribution` is what says that.
    cargo anneal setup
    ```
 
-### Run the Full Suite (24 MIR Units + Receipt Audit + 14 Protocol Proofs)
+### Run the Full Suite
 
 ```bash
 make verify-lean

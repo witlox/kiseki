@@ -81,7 +81,7 @@ Receiver side: `aux.store_put = 3.2 ms` — peer's local fjall write.
 
 This is the W1 / `#126` write-coalescing lever: the Raft round per PUT
 intent is the cost, and the lever to drop it is batching multiple intents
-into one round. Roadmap docs/performance/roadmap.md is correct.
+into one round. Roadmap specs/performance/roadmap-2026-06.md is correct.
 
 ### CPU profile (pprof flamegraph from storage-1)
 

@@ -4,7 +4,7 @@ A FUSE mount can keep what it reads on a disk of the compute node. The
 kernel's page cache is its first tier, and a *pool* of sealed files the
 second. ADR-031 §12 is what is built; §1 to §11 are the design from
 which it came, and hold where §12 says nothing else. How to use it is in
-[Client Cache & Staging](../guide/client-cache.md). The C and Python
+[Client Cache & Staging](../clients/client-cache.md). The C and Python
 libraries have no cache of this kind.
 
 The cache is a performance feature, not a correctness mechanism. By
@@ -139,7 +139,7 @@ A connected client detects a shred within the interval. One that is cut
 off cannot, and drops its cache after `max_disconnect_seconds` without an
 answer (I-CC6, 300 s). So detection takes at most the larger of the two.
 
-**What ships (2026-12-26):** `kiseki-client mount` does this. Its cache is
+`kiseki-client mount` does this. Its cache is
 the kernel's pages and file names, the pool on the disk, plus the mount's unsent writes. When the
 key is destroyed, all of it goes, and the mount answers `EIO` from then on.
 Without an answer for too long, all of it goes too, and the mount answers
@@ -174,8 +174,8 @@ bypasses to canonical unconditionally (I-CC7):
 
 ## Configuration
 
-The options of a mount are in [Client Cache & Staging](../guide/client-cache.md),
-and the admins' settings in [`kiseki-admin cache`](../api/cli.md#cache). All
+The options of a mount are in [Client Cache & Staging](../clients/client-cache.md),
+and the admins' settings in [`kiseki-admin cache`](../reference/cli.md#cache). All
 pools below one directory take at most 80 % of its file system.
 
 ---
@@ -213,8 +213,3 @@ These rules are mechanized as predicates:
 Cache ephemerality (I-CC8) is stated in a protocol module. See
 [Formal Verification](formal-verification.md). A proof of a wipe
 predicate says nothing about whether anything calls it.
-
-Gaps between this design and the shipped client are tracked in
-[`specs/escalations/`](https://github.com/witlox/kiseki/tree/main/specs/escalations),
-notably
-[`2026-12-15-shipped-surfaces-violate-the-theorem.md`](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-12-15-shipped-surfaces-violate-the-theorem.md).

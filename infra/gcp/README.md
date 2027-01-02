@@ -97,7 +97,7 @@ nodes every byte is written on every node, so aggregate bulk PUT is
 bounded near one VM's write budget, ~2–3.3 GB/s (derived, not measured).
 A PUT result below iperf3 is therefore not evidence of gateway/gRPC
 overhead. GET can still approach the wire: each node reads its own copy.
-See `docs/performance/theoretical-ceiling.md` §3.1.
+See `docs/performance/theoretical-ceiling.md`, "The test clusters".
 
 Tests:
 1. iperf3 baseline (30 s, 4 streams) — every "% of wire" later refers here

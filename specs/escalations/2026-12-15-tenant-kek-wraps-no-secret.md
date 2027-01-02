@@ -592,8 +592,8 @@ Noted, not fixed:
 - **I-K3 has no obligation row:** it is a refinement (ρ, I-K3→I-L7) in
   the lemma index, not a safety lemma. Its evidence goes in the family
   table.
-- Docs: `docs/admin/key-management.md` (key hierarchy and key-manager
+- Docs: `docs/secure/keys.md` (key hierarchy and key-manager
   sections re-checked against the code; it still claimed no keyserver
-  binary existed) and `docs/api/environment.md`
+  binary existed) and `docs/reference/settings.md`
   (`KISEKI_TENANT_KEY_TTL_SECS`).
 

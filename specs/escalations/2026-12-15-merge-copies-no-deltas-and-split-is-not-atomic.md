@@ -62,5 +62,5 @@ Red first:
   success … though its copy and retire phases are not wired", and now passes
   8/8: the refusal, then both halves of the split still listed.
 
-`docs/api/grpc.md` says merge is refused. The obligation rows stay UNBUILT:
+`docs/develop/grpc.md` says merge is refused. The obligation rows stay UNBUILT:
 refusing merge enforces none of them.

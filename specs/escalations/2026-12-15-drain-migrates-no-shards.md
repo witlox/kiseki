@@ -65,8 +65,8 @@ Red first:
   execution is wired (GH #342)": got the `unknown node` refusal. Both green
   after; the scenario 6/6.
 
-Docs updated: `docs/admin/cluster-management.md` (Drain, Removing a node,
-Rolling upgrades) and `docs/api/cli.md`.
+Docs updated: `docs/operate/nodes.md` (Drain, Removing a node,
+Rolling upgrades) and `docs/reference/cli.md`.
 
 Owed before `DRAIN_EXECUTION_WIRED` may be set: a production caller of
 `execute_drain`, a production `RaftMembershipAdapter`, and production

@@ -110,7 +110,7 @@ demand.
 27 291 op/s · p99 4 ms; pNFS GET fixed from 100 % errors to 16 549
 op/s; S3 GET 5.6×.
 
-**Durability docs.** `docs/operations/durability.md` (new) covers
+**Durability docs.** `docs/operate/durability.md` (new) covers
 the per-knob loss windows. Production target = 10–100+ nodes, where
 R-3 / EC-4+2 replicas + the under-replication scrub recover any
 per-node loss window.
@@ -216,7 +216,7 @@ sweep and should be picked up by the next iteration:
    sweep, but warrants its own deflake pass.
 3. **`KISEKI_OBSERVABILITY` documentation** in `monitoring.md` —
    currently only in `environment.md`. Operators need to find it.
-4. **`docs/operations/durability.md` cross-link** from `monitoring.md`
+4. **`docs/operate/durability.md` cross-link** from `monitoring.md`
    and `troubleshooting.md` for completeness.
 
 ---
@@ -237,6 +237,6 @@ sweep and should be picked up by the next iteration:
 - ADR-041 — `specs/architecture/adr/041-raft-transport-shard-multiplexing.md`
 - I-L5 amendment — `specs/invariants.md`
 - ADR-029 amendment — `specs/architecture/adr/029-raw-block-device-allocator.md`
-- Durability operator doc — `docs/operations/durability.md`
-- Performance per-flag matrix — `docs/operations/performance.md`
+- Durability operator doc — `docs/operate/durability.md`
+- Performance per-flag matrix — `docs/operate/tuning.md`
 - Group-commit escalation — `specs/escalations/2026-05-04-group-commit-i-l5-durability-window.md`

@@ -13,178 +13,94 @@
 
 ---
 
-Distributed storage system for HPC/AI workloads. Kiseki (軌跡 — *trajectory*) manages encrypted, content-addressed data across Slingshot, InfiniBand, RoCEv2, and TCP fabrics with S3 and NFS gateways, per-shard Raft consensus, and client-side caching on compute-node NVMe.
+Kiseki (軌跡, *trajectory*) is a distributed storage system for HPC and AI workloads. It stores files and objects, encrypted, on a cluster of
+Linux machines with local disks, and serves them over S3, NFS and a FUSE mount.
 
-## Design Principles
+It is young. Read [what it does not have](#what-it-does-not-have) before you plan
+around it.
 
-- **Encryption-native** — all data encrypted at rest and in transit (AES-256-GCM, FIPS 140-2/3 via aws-lc-rs). No plaintext past the gateway boundary.
-- **Post-quantum key exchange** — TLS 1.3 handshakes negotiate the hybrid group X25519MLKEM768 (ML-KEM-768 per FIPS 203, concatenated with classical X25519), closing the harvest-now-decrypt-later window on recorded fabric traffic.
-- **Multi-tenant isolation** — per-tenant encryption keys, zero-trust admin boundary, HMAC-keyed chunk IDs, scoped audit trail
-- **HPC fabric-first** — Slingshot CXI, InfiniBand, RoCEv2 with automatic failover to TCP+TLS. GPU-direct for NVIDIA and AMD.
-- **Client-side caching** — two-tier (L1 memory + L2 NVMe) cache, and staging of training datasets before a job.
-- **Raft per shard** — independent consensus groups, dynamic membership, persistent log, automatic split at threshold
-- **Formally verified invariants** — 24 in-place [Anneal](https://github.com/google/anneal) MIR units (153 live Rust functions, zero code duplication) and 5 mechanized Lean 4 distributed protocol & crash-recovery proofs across all 19 invariant families
+## What it does
 
-## Architecture
+| | |
+|---|---|
+| **S3** | buckets, objects, multipart uploads, access keys. [What works](docs/clients/s3.md) |
+| **Mount** | `kiseki-client mount` shows a bucket as a directory, with locks and an identity for each mount. [More](docs/clients/fuse-mount.md) |
+| **NFS** | NFSv3 and NFSv4.2, for the first tenant and one bucket of it. [More](docs/clients/nfs.md) |
+| **Cache** | a mount can keep what it reads on a local disk of the compute node, and a data set can be fetched before a job. [More](docs/clients/client-cache.md) |
+| **Redundancy** | three copies with 3 to 5 nodes, erasure coding 4+2 from 6 nodes on. What is missing after a failure is made anew |
+| **Order** | names and metadata are in logs, each kept by three nodes that agree by Raft. Shards split and merge by themselves |
+| **Encryption** | everything on the disks, with AES-256-GCM. The master key is on separate keyservers. A tenant can add a key in its own HashiCorp Vault, and can have all its data made unreadable by destroying its key. [More](docs/secure/keys.md) |
+| **Connections** | TLS 1.3 with certificates on both sides between nodes and for mounts, and a key exchange that a quantum computer does not open later |
+| **Tenants** | separate keys, separate names, limits for space and operations, and [lists of rights](docs/secure/identities-and-rights.md) for identities inside a tenant |
+| **Records** | an [audit log](docs/secure/audit.md) on several nodes, for the cluster and for each tenant |
+| **Proofs** | what the system must guarantee is [one theorem](docs/architecture/theorem.md), and parts of the design and of the code are proven in Lean 4. [What that means, and what not](docs/architecture/formal-verification.md) |
 
-```
-Clients          FUSE mount / Python SDK / C FFI / S3 / NFS
-                          │
-Gateways         S3 (SigV4) ─── NFS (Kerberos/AUTH_SYS)
-                          │
-Data Plane       Composition → Log (Raft per shard) → Chunk (EC on devices)
-                          │
-Control Plane    Tenancy · IAM · Quota · Federation · Compliance · Advisory
-                          │
-Key Management   Internal · the tenant's own key in a Vault
-                          │
-Transports       CXI / InfiniBand / RoCEv2 / TCP+TLS
-```
+What the encryption protects from, and what not, is in the [security model](docs/secure/model.md). In short: from stolen disks, from the network and
+from other tenants, **not from somebody who has taken over a running storage node**.
 
-Integrates with [Lattice](https://github.com/witlox/lattice) (workload scheduling),
-[Pact](https://github.com/witlox/pact) (node configuration).
+## What it does not have
 
-## Installation
+- **Backup and restore.** Keep a copy of what matters [outside the cluster](docs/operate/backup.md).
+- **Adding a node to a production cluster.** Begin with as many as you will need.
+- A second site, or federation between clusters.
+- InfiniBand, RoCE and Slingshot: there is code, but no program that we ship uses it. All traffic is TCP.
+- Reads directly into the memory of a GPU.
+- FIPS-validated cryptography in the normal build.
+- Rotation of a tenant's key. The system's keys can be rotated.
+- Reading and writing from the C and Python libraries. Programs use a mount or S3.
+- Measurements of the present version on a cluster. [The old ones](docs/performance/README.md)
 
-Download pre-built binaries from the [latest release](https://github.com/witlox/kiseki/releases/latest):
+## Try it
 
-```bash
-# Server (storage nodes) — pick your arch
-curl -LO https://github.com/witlox/kiseki/releases/latest/download/kiseki-server-x86_64.tar.gz
-tar xzf kiseki-server-x86_64.tar.gz -C /usr/local/bin/
-
-# Client (compute nodes) — pick your arch
-curl -LO https://github.com/witlox/kiseki/releases/latest/download/kiseki-client-x86_64.tar.gz
-tar xzf kiseki-client-x86_64.tar.gz -C /usr/local/bin/
-
-# Admin CLI (workstation)
-curl -LO https://github.com/witlox/kiseki/releases/latest/download/kiseki-server-x86_64.tar.gz
-tar xzf kiseki-server-x86_64.tar.gz kiseki-admin -C /usr/local/bin/
-```
-
-| Server binaries | Client binaries |
-|----------------|----------------|
-| `kiseki-server-x86_64` (server + admin CLI) | `kiseki-client-x86_64` (CLI + libkiseki_client + header) |
-| `kiseki-server-aarch64` | `kiseki-client-aarch64` |
-
-Or use Docker:
+On one machine with Docker. **It asks nobody who they are and has no TLS for clients: not for a network, nor for data that you want to keep.**
 
 ```bash
-docker pull ghcr.io/witlox/kiseki:latest
+git clone https://github.com/witlox/kiseki.git
+cd kiseki
+docker compose up --build --detach --wait
+
+curl -X PUT http://localhost:9000/test-bucket
+curl -X PUT --data-binary 'hello' http://localhost:9000/test-bucket/hello.txt
+curl http://localhost:9000/test-bucket/hello.txt
 ```
 
-## Quick Start
+The web page for operators is at <http://localhost:9090/ui>. [More about this](docs/install/try-it.md).
 
-```bash
-# Start the full stack (server + Jaeger + Keycloak)
-docker compose up -d
+## Install a cluster
 
-# Web page for operators
-open http://localhost:9090/ui
+At least three storage nodes, and three small machines for the keys:
 
-# Create a bucket and write an object
-curl -X PUT http://localhost:9000/my-bucket
-curl -X PUT http://localhost:9000/my-bucket/hello.txt -d "hello kiseki"
+1. [Plan it](docs/install/planning.md)
+2. [Certificates](docs/install/certificates.md)
+3. [Keyservers](docs/install/keyservers.md)
+4. [Storage nodes](docs/install/storage-nodes.md)
+5. [The first tenant, its bucket and rights](docs/install/first-tenant.md)
 
-# Check cluster status
-kiseki-admin --endpoint http://localhost:9090 status
-```
+The programs are in the [releases](https://github.com/witlox/kiseki/releases), for Linux on `x86_64` and `aarch64`, each with a file `.sha256`:
 
-## CLI Overview
-
-```bash
-# Remote admin (from workstation)
-kiseki-admin maintenance on             # No new writes on any node, until "off"
-kiseki-admin --endpoint http://node:9090 status
-kiseki-admin --endpoint http://node:9090 nodes
-kiseki-admin --endpoint http://node:9090 events --severity error --hours 1
-
-# Client (compute nodes)
-kiseki-client stage --dataset /training/imagenet --cache-dir /cache --endpoint kiseki://node1:9103 --daemon
-kiseki-client stage --cache-dir /cache --status
-```
-
-## Key Features
-
-| Feature | Description |
-|---------|-------------|
-| **S3 Gateway** | PUT/GET/HEAD/DELETE, bucket CRUD, multipart, SigV4 auth |
-| **NFS Gateway** | NFSv3 + NFSv4.2, AUTH_SYS/Kerberos, per-export config |
-| **FUSE Mount** | POSIX read/write/mkdir/symlink, nested directories |
-| **Client Cache** | L1 (memory) + L2 (NVMe), pinned/organic/bypass modes |
-| **Staging** | `kiseki-client stage` fetches a dataset before a job and hands it to the mount |
-| **Erasure Coding** | 4+2, 8+3, degraded reads, automatic repair |
-| **Raft Consensus** | Per-shard groups, mTLS, persistent log (fjall), dynamic membership |
-| **Transports** | CXI, InfiniBand, RoCEv2, TCP+TLS with automatic failover |
-| **GPU-Direct** | NVIDIA cuFile + AMD ROCm for zero-copy training data loading |
-| **Encryption** | AES-256-GCM, HKDF-SHA256, FIPS via aws-lc-rs, crypto-shred |
-| **TLS** | TLS 1.3 only, hybrid post-quantum key exchange (X25519MLKEM768) |
-| **KMS Providers** | Internal, or with a key of the tenant's own in a HashiCorp Vault |
-| **Authentication** | mTLS, SPIFFE, S3 SigV4, NFS Kerberos, OIDC/JWT (RS256/ES256) |
-| **Observability** | Prometheus metrics, structured tracing, OpenTelemetry/Jaeger |
-| **Admin UI** | Web page for cluster admins and SREs, by client certificate; it only shows |
-| **Federation** | Async cross-site replication, data residency enforcement |
-| **Formal Verification** | Lean 4 + Anneal proofs over live compiled Rust MIR & distributed state machines (`0 sorry`) |
+| Archive | Contents |
+|---|---|
+| `kiseki-server-<architecture>.tar.gz` | `kiseki-server`, `kiseki-keyserver`, `kiseki-admin` |
+| `kiseki-client-<architecture>.tar.gz` | `kiseki-client`, the C library and its header |
 
 ## Documentation
 
-Full documentation at **[witlox.github.io/kiseki](https://witlox.github.io/kiseki/)** — or build locally:
+At [witlox.github.io/kiseki](https://witlox.github.io/kiseki/), and in [`docs/`](docs/README.md):
 
-```bash
-mdbook serve  # http://localhost:3000
-```
+| | |
+|---|---|
+| Connect clients | [S3](docs/clients/s3.md), [NFS](docs/clients/nfs.md), [FUSE mount](docs/clients/fuse-mount.md), [cache](docs/clients/client-cache.md), [Python and C](docs/clients/python-and-c.md) |
+| Operate | [monitoring](docs/operate/monitoring.md), [nodes](docs/operate/nodes.md), [disks](docs/operate/disks.md), [upgrades](docs/operate/upgrades.md), [troubleshooting](docs/operate/troubleshooting.md) |
+| Secure | [security model](docs/secure/model.md), [authentication](docs/secure/authentication.md), [keys](docs/secure/keys.md), [retention and deleting a tenant](docs/secure/retention-and-shred.md) |
+| Look up | [settings](docs/reference/settings.md), [command line](docs/reference/cli.md), [REST](docs/reference/rest.md), [gRPC](docs/develop/grpc.md) |
+| Understand | [architecture](docs/architecture/overview.md), [decisions](docs/decisions/index.md) |
 
-| Section | Contents |
-|---------|----------|
-| [User Guide](https://witlox.github.io/kiseki/guide/getting-started.html) | Getting started, S3, NFS, FUSE, Python SDK, client cache |
-| [Administration](https://witlox.github.io/kiseki/admin/deployment.html) | Deployment, configuration, monitoring, backup, key management |
-| [Architecture](https://witlox.github.io/kiseki/architecture/overview.html) | System design, bounded contexts, data flow, encryption, Raft, Lean 4 formal verification |
-| [Security](https://witlox.github.io/kiseki/security/model.html) | Security model, STRIDE analysis, authentication, tenant isolation |
-| [API Reference](https://witlox.github.io/kiseki/api/grpc.html) | gRPC, REST, CLI, environment variables |
-| [Decisions](https://witlox.github.io/kiseki/decisions/index.html) | 49 Architecture Decision Records |
-| [Performance](https://witlox.github.io/kiseki/performance/) | Local profile-driver matrix and GCP perf-cluster results |
+## Develop
 
-## Development
+[Build and test](docs/develop/build-and-test.md) says what you need. `make` runs what has to pass before a commit. The specification
+is in [`specs/`](specs/), and what is known to be broken in [`specs/escalations/`](specs/escalations/).
 
-### Build prerequisites
-
-Beyond a Rust toolchain, building the **whole workspace** needs:
-
-| Need | Why | Debian/Ubuntu | Arch |
-|---|---|---|---|
-| `libclang` | `kiseki-fuse-sys`'s `build.rs` runs `bindgen` over `wrapper.h` to generate the libfuse3 FFI bindings. Without it the build script panics with `Unable to find libclang` — and because it fails in a *build script*, `cargo clippy` reports **no findings** for that crate rather than an error, so a lint sweep can look clean while silently skipping it. | `libclang-dev` | `clang` |
-| libfuse3 headers | same crate, via `pkg-config` | `libfuse3-dev` | `fuse3` |
-| `bubblewrap`, `python3` | `make verify-lean` sandbox (Anneal ExecSeal Tier 1) | `bubblewrap python3` | `bubblewrap python` |
-
-If `libclang` is missing elsewhere, set `LIBCLANG_PATH` to the directory
-containing `libclang.so`. To work without it, exclude the FUSE crates:
-`cargo build --workspace --exclude kiseki-fuse-sys --exclude kiseki-fuse`.
-
-```bash
-# Build
-cargo build --workspace
-
-# Test (~1650 unit + integration tests; CI splits into two
-# nextest invocations to dodge a process-wide rustls global-state
-# clash in kiseki-chunk-cluster's gRPC + TLS round-trip tests)
-cargo nextest run --workspace --exclude kiseki-acceptance \
-  --exclude kiseki-chunk-cluster --locked --profile ci
-cargo nextest run -p kiseki-chunk-cluster --locked --profile ci
-
-# BDD acceptance tests
-cargo test -p kiseki-acceptance
-
-# E2e tests (requires Docker)
-docker compose up -d
-cd tests/e2e && pytest -ra
-
-# Lint
-cargo fmt --check && cargo clippy --workspace --all-targets --locked -- -D warnings
-cargo deny check
-
-# Formal verification (24 in-place Anneal MIR units + 5 Lean 4 protocol proofs)
-make verify-lean
-```
+Kiseki is meant to work with [Lattice](https://github.com/witlox/lattice), which schedules jobs, and [Pact](https://github.com/witlox/pact), which configures nodes.
 
 ## License
 

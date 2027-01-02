@@ -12,7 +12,7 @@ pub struct AdminGrpc;
 fn no_backup(rpc: &str) -> Status {
     Status::unimplemented(format!(
         "AdminService.{rpc}: Kiseki has no backup of a cluster's data yet. What protects the \
-         data, and how to copy it out, is in docs/admin/backup-recovery.md"
+         data, and how to copy it out, is in docs/operate/backup.md"
     ))
 }
 
@@ -64,10 +64,7 @@ mod tests {
             assert_eq!(why.code(), tonic::Code::Unimplemented, "{rpc}");
             assert!(why.message().contains(rpc), "{why:?}");
             assert!(why.message().contains("no backup"), "{why:?}");
-            assert!(
-                why.message().contains("docs/admin/backup-recovery.md"),
-                "{why:?}"
-            );
+            assert!(why.message().contains("docs/operate/backup.md"), "{why:?}");
         }
     }
 }

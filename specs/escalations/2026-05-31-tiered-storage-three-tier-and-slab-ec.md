@@ -278,6 +278,6 @@ pool on the write path; storage overhead drops from R-3's 3× to EC's
 - ADR-030 §3 — per-shard dynamic threshold formula already specified.
 - ADR-045 §D5 — tiering decision policy already lists size-based routing.
 - ADR-047 — intent log as durable hot tier; substrate for slab-EC compactor.
-- 2026-05-30 GCP perf snapshot: `specs/performance/2026-05-30-gcp-pr142-baseline.md`
+- 2026-05-30 GCP perf snapshot: not in the repository (its file was never committed)
   (to be created in cross-cutting Phase X).
 - I-L5, I-CS1 (no-loss floor) — preserved throughout.

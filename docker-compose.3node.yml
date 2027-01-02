@@ -54,7 +54,7 @@ services:
       KISEKI_ADMIN_AUTH_DISABLED: "true"
       KISEKI_CLUSTER_INFO_PUBLIC: "true"
       # Group-commit knobs — all three required for the GCP-equivalent
-      # write path (see docs/operations/durability.md). Without
+      # write path (see docs/operate/durability.md). Without
       # KISEKI_RAFT_FLUSH_INTERVAL_MS the PUT path saturates at
       # ~31 k op/s on Raft fsync. Multi-node Raft re-replicates the
       # ≤ N ms loss window from peers on restart.

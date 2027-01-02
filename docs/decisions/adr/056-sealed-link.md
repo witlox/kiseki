@@ -141,7 +141,7 @@ anew, deleted or shredded. `I-K5`, ADR-042 §10.1 B8 and the warning of `kiseki-
 - ADR-042 §10.1 B3, B8 and B9: pieces and keys may come apart. §2.4.2: a fixed layout in place of postcard, which does not give the lengths before it is parsed; a ticket as the nonce; an audit event for refusals only, as on the other
   listeners. §2.4.2.1 and §12.1: no label for the source, since an address is never in a metric, and no reason for a replay, which now shows as an unknown ticket. §10.1 B4: a binding without encryption gets the keys first, over TLS, and then the pieces by ticket. That section said that a ticket protects
   nothing; this one holds a place in a node's memory and proves that who connects has been served.
-- ADR-059 D6: a row for the new verb. `native-gateway.feature`: the three scenarios of §2.4.2.1. `docs/admin/deployment.md`: RSA certificates cannot use the link.
+- ADR-059 D6: a row for the new verb. `native-gateway.feature`: the three scenarios of §2.4.2.1. `docs/install/storage-nodes.md`: RSA certificates cannot use the link.
 - The parity file's item 21b had another design, on the TLS listener. This one replaces it.
 
 ## Not decided here

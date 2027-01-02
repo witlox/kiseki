@@ -2429,7 +2429,7 @@ judged by one test: which clause does it serve, and does it falsify one.
 | 043, 045, 049 | Unchanged. 043 awaits the owner's call on its FIPS item B; 045 and 049 are policy (Π) with open escalations or reviews |
 
 **Hygiene.**
-- `I-B1..B4` and `I-C9` citations replaced in `docs/security/model.md`,
+- `I-B1..B4` and `I-C9` citations replaced in `docs/secure/model.md`,
   `docs/architecture/formal-verification.md` and `enforcement-map.md`; the
   catalogue notes record both as resolved. `verification/README.md` was
   deliberately not touched.
@@ -3323,7 +3323,7 @@ picture is `docs/architecture/write-durability.md`. It is drawn from
 theorem D2–D7, F, (D), (T) and (I), the lemmas that `clause_D` and
 `clause_I` take, and the bridges. The operational picture (fsync points,
 mounts, kernel layers, measurements) moved to
-`docs/operations/write-durability-stack.md` and carries the ist banner.
+`docs/architecture/write-durability-stack.md` and carries the ist banner.
 
 **Spec questions the docs sweep surfaced.** These are owed to the
 analyst and architect. No page invents a soll for them.
@@ -3760,7 +3760,7 @@ Slots, so no new file is created where one exists:
   `api-contracts.md` next to their context's interface.
 - **docs:** `docs/architecture/raft.md` for the Raft groups and the
   shard lifecycle, and the operator page for each lifecycle a user can
-  drive (`docs/admin/cluster-management.md` for nodes, devices,
+  drive (`docs/operate/nodes.md` for nodes, devices,
   shards).
 
 Inventory, from a name-only check on 2026-12-16 (states compared by
@@ -5037,7 +5037,7 @@ node-10 of the 20-node cluster (383/384 again, same failure):
   retire phases are wired (GH #338)", which replaced the round-trip
   scenario that asserted success. Both green after; the scenario 8/8.
 - Rows naming #338 (`I-L17` and others) stay UNBUILT: a refusal enforces
-  no lemma. `docs/api/grpc.md` updated.
+  no lemma. `docs/develop/grpc.md` updated.
 
 ### Step 6, item 3: #342, drain refused (2026-12-16)
 
@@ -5360,7 +5360,7 @@ until explicit cutover". Checked against the code:
 - **Found: no operator path to a real rotation.** `kiseki-admin keys
   rotate` rotates the node's in-process key store, which seals nothing.
   The keyserver's `RotateSystemKey` admits only the `keyserver` role.
-  Recorded in `docs/admin/key-management.md`; filed as #367.
+  Recorded in `docs/secure/keys.md`; filed as #367.
 - **Still owed:**
   - retiring an epoch (#365);
   - ~~the issue's multi-node test~~, done 2026-12-16: see the next entry.
@@ -5482,7 +5482,7 @@ Not covered:
 - The CRL is read once at start-up.
 
 I-Auth1 stays UNBUILT. Docs updated: `docs/admin/configuration.md`,
-`deployment.md`, `key-management.md`, `docs/operations/troubleshooting.md`,
+`deployment.md`, `key-management.md`, `docs/operate/troubleshooting.md`,
 `docs/README.md`.
 
 ### Step 7: state machines captured (2026-12-16)
@@ -5816,7 +5816,7 @@ Owner asked how tenant KEKs reach the data path and what #332 includes.
     - I-K3's family row carries its evidence.
     - I-T3 stays UNBUILT against **#364**: one process holds every tenant's KEK. That needs an architect decision.
   - **New issue #363.** `kiseki-admin keys shred` never reaches `ShredTenantKeys`.
-  - **Docs.** `docs/admin/key-management.md` and `docs/api/environment.md` updated.
+  - **Docs.** `docs/secure/keys.md` and `docs/reference/settings.md` updated.
 
   Before merge: a Tier 2 run (push plus `bdd.yml` dispatch, owner approval needed).
 - **Owner decision (2026-12-16): GH #358 is an explicit step 6 item**, scheduled after #332 phase 6. It does not block #332's merge: a missed rotation fails closed, as decided under #109. Under Rev 2 it grew: a node holds one master-key epoch and refuses payloads and chunks sealed under another, and re-encrypting a chunk now needs its secret from the reference, which `rewrap_worker` (no production caller) cannot supply. I-K6 stays UNBUILT until it lands.
@@ -6527,7 +6527,7 @@ either D27a option.
 - **Row: UNBUILT → WIRED.** Gate: 27 UNBUILT, 9 WIRED, 9 ENFORCED.
 - **Owed: D29f.** The SRE roles (on-call read-only, incident response
   with scrub and repair) appear in `storage-admin.feature` and
-  `docs/security/authentication.md`. No spec names their OU values or
+  `docs/secure/authentication.md`. No spec names their OU values or
   the RPC table, so an SRE certificate is refused for now.
 - The audit sink is still the node's in-memory log (D29a).
 - Checks:
@@ -9487,7 +9487,7 @@ check passed.
   - **Mutant:** `I-NG11-cap-rejected-counted.patch`, killed.
   - **Not tested:** the runtime wiring itself. A server-level metrics
     test would need a live native listener.
-  - `docs/admin/monitoring.md` lists the metric under Populated.
+  - `docs/operate/monitoring.md` lists the metric under Populated.
   - Still owed from 18g:
     - the `KISEKI_NATIVE_STREAM_CAP` naming conflict;
     - a per-tenant cap;
@@ -11257,7 +11257,7 @@ check passed.
     `+1` ids) lets one certificate bind to two voters or a production node
     start with an unbindable list.
     - **F1, fixed:** the shipped examples (`examples/cluster-*.env.node*`)
-      and `docs/api/environment.md` listed voters by IP and set no profile,
+      and `docs/reference/settings.md` listed voters by IP and set no profile,
       so they now refused to start. The docs' `fabric/1` certificate would
       also refuse, since an all-digit id is not a node name. Examples and
       docs now use `nodeN.kiseki.example`, and say the fabric id is the
@@ -12091,9 +12091,9 @@ check passed.
     `production_refuses_a_cluster_without_tls_at_startup` (an integration
     test on the binary) asserts the message and that no group came up.
   - **Review F5, fixed:**
-    - `docs/admin/dashboard.md`: no in-memory warning, and no fan-out
+    - `docs/operate/dashboard.md`: no in-memory warning, and no fan-out
       description for the replicated log.
-    - `docs/api/cli.md`.
+    - `docs/reference/cli.md`.
     - Escalation `2026-12-15-shipped-surfaces-violate-the-theorem.md` #4
       is marked fixed in code.
   - **Review F6, in part:** the refusal call site is now covered (above,
@@ -12773,7 +12773,7 @@ check passed.
     "nothing was changed". This follows the D26a-iii 501 precedent.
   - No caller in code, tests, BDD or e2e depended on the OK (checked with
     `git grep`).
-  - `docs/api/grpc.md` notes that quotas and tags are set at creation.
+  - `docs/develop/grpc.md` notes that quotas and tags are set at creation.
   - **Test (red against the old handler, which answered NotFound for
     the test's org):**
     `quota_and_compliance_tags_are_unimplemented_not_silently_ok`.
@@ -12843,7 +12843,7 @@ check passed.
       is added to the ADR-025 amendment as owed, with an architect
       default: the leader checks the midpoint against the source range,
       and that `new_members` include `new_leader`.
-    - **Fixed (low):** `docs/api/grpc.md` claimed tags could be set on
+    - **Fixed (low):** `docs/develop/grpc.md` claimed tags could be set on
       workloads. Workloads take only a quota, and no RPC sets a
       namespace's tags.
     - **Recorded (low):**
@@ -12855,7 +12855,7 @@ check passed.
         is in no Makefile, CI or conftest, and `ForwardAuditEvent`
         already had the same problem.
       - Stale presentations of quota and tags as settable: ADR-025's
-        tuning table, `api-contracts.md:174`, `docs/admin/monitoring.md`
+        tuning table, `api-contracts.md:174`, `docs/operate/monitoring.md`
         "quota changed", and `control-plane.feature` "tenant admin
         updates a quota", which runs an empty step and so witnesses
         itself.
@@ -14616,8 +14616,8 @@ I-V3 stays WIRED. ENFORCED still needs:
 - The e2e perf-baseline mounts (`tests/e2e/test_perf_baseline.py`, three
   sites) moved to `kiseki://kiseki-node1:9103`, which the 3-node compose
   stack serves. **Not run:** Tier 3 has not run since 2026-05-05.
-- `docs/guide/fuse-mount.md`, `docs/api/cli.md` and
-  `docs/operations/performance.md` were updated.
+- `docs/clients/fuse-mount.md`, `docs/reference/cli.md` and
+  `docs/operate/tuning.md` were updated.
 - **Residual:** the library can still build `KisekiFuse` over
   `RemoteHttpGateway`; the cross-protocol BDD steps in `gateway.rs` do so.
   This is not a shipped surface.
@@ -14914,7 +14914,7 @@ besides the new pair).
   asserting.
 - `tls_admits` times out connect and handshake as a harness error,
   never as a verdict.
-- `docs/api/environment.md` now documents the refusal.
+- `docs/reference/settings.md` now documents the refusal.
 
 **Owed:**
 - ADR-038's other startup check (pNFS enabled and `tenant_count > 1`
@@ -15679,7 +15679,7 @@ defects:
   which it is recorded and answered as unconfirmed; an action waits at most
   10 s for its caller's earlier one, then is refused unrecorded (architect
   defaults). Mutant `I-A7-stuck-effect-keeps-its-place`.
-- **N4, N6, N7, N8, fixed:** `docs/api/grpc.md` claimed `CreateNamespace` is
+- **N4, N6, N7, N8, fixed:** `docs/develop/grpc.md` claimed `CreateNamespace` is
   recorded; an error sent admins to an RPC that refuses them; "not kept
   locally" had no test (mutant `I-A7-unreplicated-policy-kept`); a clipped
   name is now marked as clipped.
@@ -16337,7 +16337,7 @@ No verdict change yet: slices 4 to 6.
   final one answers `IO`.
 - Still true, not changed: NFSv4 COMMIT is a no-op, so an `fsync` before CLOSE
   succeeds with the data only in this server's memory
-  (`docs/operations/durability.md`).
+  (`docs/operate/durability.md`).
 - Mutants: `I-L7-nfs-names-outlive-key`, `I-L7-close-hides-failed-flush`.
 
 **Slice 5 built (2026-12-23): the log refuses what is not sealed.** Both append
@@ -17853,7 +17853,7 @@ namespace asks the control plane's leader and the shard's leader each time. Read
 3. Low, older: a read by id fetched its key after the floor. It fetches it first.
 4. Low, older: a read by name looks up the name, then the object, each within its bound. When both together take
    more than 2 s, the name is looked up again.
-5. Low: a namespace created under a UUID is not the bucket named so; `docs/api/cli.md` says it now.
+5. Low: a namespace created under a UUID is not the bucket named so; `docs/reference/cli.md` says it now.
 
 **What "how old" means (architect default):** the age of the state when the read looks at the store. The time to fetch
 and send the bytes after that is not counted.
@@ -18543,7 +18543,7 @@ One object answered 500 on the node that had been killed. It breaks `I-C8`, and 
   a record, on the disk and then in memory; space is free only after the change of its record is synced; the periodic task and the hook sync data and records; the reads ask others; the race's loser frees its copy.
 - **Architect default:** a node does not start if one of its raw devices does not open. Before, it started and damaged its data.
 - **What was wrong in the documents:** `I-C8` was marked ENFORCED on 2026-12-13, because the store syncs with each write by default. The server switches that off. It is PARTIAL now. Corrected in
-  `invariants.md`, the map and ADR-029. `docs/operations/durability.md` said that a killed process loses nothing. For the chunk store that is true since this change.
+  `invariants.md`, the map and ADR-029. `docs/operate/durability.md` said that a killed process loses nothing. For the chunk store that is true since this change.
 - **Tests:** eighteen new ones. **Mutants:** 26, all killed: `I-C2-two-changes-at-once` and 25 `I-L5-*`.
 - **Review (adversary):** the first version had only the first fix and half of the fifth. The review found the second, which undid it, that its test closed the store instead of killing it, and the rest except the race's leftover. A second review of the rework found no
   fault in its locks, its order or what it frees. A third one looked at the shared sync: a sync that fails now fails for all who waited. Taken from the second: a full device flushes and tries again, a fragment's length is checked too, a flush that fails has a test, and texts.
@@ -18987,7 +18987,7 @@ A name that the workload itself keeps in use (an open file, its working director
 
 - **Before:** a node that came back with an empty disk under its old id voted with an empty log. An acknowledged write could be lost after one lost disk, which is inside F2. Reproduced on three Raft nodes.
 - **Now:** each data directory has an id. A Raft group's membership names the disk of each member, and a node with another disk refuses what is meant for the one before it. The others take the old member out, and the node in again: a learner first, a voter once it has caught up. Shards, the control plane, the audit log and both groups of the key server do it.
-- **For the operator:** start the node with an empty data directory, and wait for it (`docs/admin/cluster-management.md`, "A node that lost its disk"). There is no command to give.
+- **For the operator:** start the node with an empty data directory, and wait for it (`docs/operate/nodes.md`, "A node that lost its disk"). There is no command to give.
 - **No upgrade path:** the membership of a cluster made before this names no disks, so its nodes refuse each other. Such a cluster has to be made anew. No installation exists that this would hit.
 - **Architect defaults (the owner may reverse):** they are listed in the escalation. In short: a 3-node cluster goes to two voters during the repair, because I-N3's floor is for a drain; if half of a group's voters are lost, the group stays closed; the first start of a cluster needs all its nodes; a node that lost one group's log only refuses to start.
 - **Adversary review of the build (reading):** no execution in which one lost disk loses an acknowledged write. 4 high, 4 medium, 3 low; all fixed but one low, which is accepted. The high ones: another node could not restart in production while the audit group was short of a member; a membership change stayed half made if its caller was gone; a node that was only silent when a shard began was treated as lost; answers of an earlier round still counted.
@@ -19289,7 +19289,7 @@ role; `api-contracts.md` says the same). ADR-007 amended, item 6.
 - `kiseki-control/src/idp.rs::validate_jwt` checks a token (HS256, RS256, ES256) against a tenant's own provider. **Nothing calls it.** Missing around it: a place for the tenant's provider settings, fetching the provider's keys, and an endpoint. `iam.rs` is about access approvals (I-T4), not about who somebody is.
 - *Architect's view:* it does not replace the access key, since S3 clients sign with one. It should decide who gets one: a user or job shows its token from the tenant's provider and gets a short-lived key (what AWS calls `AssumeRoleWithWebIdentity`). The provider is asked when a key is made and not per request, so I-Auth1 holds. It is also the first use of I-Auth2, and the audit log could then name the user behind a key and not only the tenant.
 - *Proposal, not decided:* step 5 of ADR-058, after step 4. Long-lived keys stay for clients that cannot renew. `unsafe_no_signature_verify` must not be reachable from the settings.
-- `docs/security/authentication.md` describes the second stage without saying that it is not built.
+- `docs/secure/authentication.md` describes the second stage without saying that it is not built.
 
 **Owner, 2026-12-26, further:** "is this also the standard way? for multi-protocol storage? because access keys and rotation should not be handled here right? what about oauth?" Looked up in the vendors' documentation:
 - Ceph RGW and MinIO exchange an OpenID Connect token for a temporary S3 key (`AssumeRoleWithWebIdentity`). NetApp ONTAP and VAST take the *users* from AD/LDAP, and those users make their own S3 keys on the storage. AWS advises temporary keys, and long-lived ones only where nothing else works.
@@ -21810,7 +21810,7 @@ With gaps 6, 8 and 9 the running system reaches 134 of the 172 proven functions 
   - M3: a call that waited for its turn was judged by what held before, and its own workflow could be reported as a violation. It asks again; a test has three calls in three states.
   - L1: a declaration that ended while the node could not tell answered `ADVISORY_DISABLED` and kept a place for up to a day. `UNAVAILABLE`, and it is over. (The first fix gave it a time of 0, which means for ever; its test failed.)
   - L3: over TCP "cannot tell" has its own words. L4: tests for `EndWorkflow` while disabled and for the two limits of ends. L5: without TLS, and for `show --cluster`, the cluster's amounts hold as they are set. L6: texts.
-  - L2 stays, and is said in the ADR and in `docs/api/cli.md`: a place is free once the end is on record.
+  - L2 stays, and is said in the ADR and in `docs/reference/cli.md`: a place is free once the end is on record.
 - *Owed (from the review):* `workflow_ref_required_for_writes` (I-NG19) has no caller; once it has, a tenant with that flag and the service off could not write, against I-WA12.
 - *Out:* `AdvisoryState`, `BudgetCeiling` and `PrefetchBudget` of `kiseki-advisory`, and the steps that set a policy in variables of their own (36 step definitions that no scenario reached).
 
@@ -21840,7 +21840,7 @@ With gaps 6, 8 and 9 the running system reaches 134 of the 172 proven functions 
 - *What decides now:* only the leader of the keyservers says which epoch is current, and only while it reaches a majority. A node keeps every key it holds, takes no answer that is below the highest epoch it holds, and none with another key under an epoch it holds (the answer has a check value of each key). Its latest epoch is noted in `latest-key-epoch` in its data directory, so that a restart does not go back either. If the disk does not take the note, the node opens what is sealed under the new epoch and goes on sealing under the old one.
 - *What it costs:* a storage node that starts while most keyservers are away stays not ready. Before, any one of them was enough.
 - *Reviews:* two passes of the adversary. The first: 1 High, 3 Medium, 5 Low. The second found that my way out for a full disk let an older answer drop the newer key; it compares with the highest epoch held now, and a test and a mutant are for that.
-- *Known limit:* a node that never had the epoch that a restored backup lacks cannot tell, and takes what replaces it. So a group that was restored from an older backup must not be rotated (`docs/admin/key-management.md`). A check value of each epoch in the control plane's log would close it: owed.
+- *Known limit:* a node that never had the epoch that a restored backup lacks cannot tell, and takes what replaces it. So a group that was restored from an older backup must not be rotated (`docs/secure/keys.md`). A check value of each epoch in the control plane's log would close it: owed.
 - *Tests:* 15 mutants killed by unit and integration tests. The scenario "A keyserver restored from an older backup takes no node back" passes (20 steps), and fails with each of `I-K6-goes-back-while-it-runs`, `I-K6-a-restart-goes-back` and `I-K6-the-number-is-enough`.
 
 **Phase 30, step 4: #365 slice (b), what nothing needs leaves (2026-12-30).** `I-SF6`, `I-C2`. ADR-030, amendment of 2026-12-30; G60.
@@ -22398,6 +22398,8 @@ One list, in the order of what it may cost. The details are in the entries of th
 4. *Cost with many objects:* lists of a namespace read all rows of a shard; pages of the native `ListObjects`.
    Also: scrub that reads and checks the bytes; recall of pNFS layouts (I-PN5); a shred that releases its references to chunks (ADR-017); fill levels by kind of disk (I-C5); checksum of the superblock (ADR-029).
    Also: nothing rotates a tenant's key, except one of its own at a provider; a read of one composition by an approval is still over HTTP, where the token does not say who asks; a node that passes on an access request or its answer is believed; nothing but the upgrade notes stops a new command of the control plane while some nodes are older, and it ends their control plane.
+   Also, found when the docs were rewritten (2027-01-02, read and not run): what a node and a keyserver keep on disk is sealed with the bytes of the private key file of their certificate, so a renewal with a new key locks them out, and nothing seals anew (the docs say how to avoid it); `fsync` is durable on the node that is asked and not on the others, which a power loss of the whole cluster shows; the revocation list is never applied to clients; the limits for metadata look at the disk of the data directory only; the size in `--tier fast=10T` caps nothing (#118); HEAD over S3 leaves out the stored Content-Type; Python takes an unknown `cache_mode` for `organic`; two changes of a namespace's policy at once can lose one.
+   Also, seen on a mount (2027-01-02): `df` is not implemented (`statfs` in `kiseki-client/src/fuse_daemon.rs`), and programs that set a mode fail on a mount without an identity (`rsync -a`, `git init`).
 5. *Never run:* CXI hardware, RDMA, nodes of two versions, tlshd and rpc.gssd, real load on real machines since 2026-05.
 6. *Open issues on GitHub:* 53, each checked on 2027-01-01 (see below).
 
@@ -22499,6 +22501,15 @@ Four tests were missing. The code was right each time:
   - *Limits:* 256 connections of admins and SREs; who is refused has only the place of a handshake, 16 for one address; 30 s to read an answer.
   - *What other nodes say comes over plain HTTP* from the metrics port. Who can change that traffic can make a node look well.
   - *Seen in a browser (Chromium, no TLS, three nodes, one stopped).* It said that the metadata of 925 million files fits next to "no room for metadata". Repaired. Not seen: a browser with a certificate.
+
+- *Merged:* #711 (steps 3, 4 and 6) and #712 (step 5), 2027-01-02.
+- *Step 7, the docs (2027-01-02).* *Lemmas:* none moved; no kernel and no bridge.
+  - *New order:* install, connect clients, operate, secure, develop, reference. The old pages by protocol and by crate are gone, and their addresses lead to the new ones (`book.toml`).
+  - *What is not built, or does nothing, is said* where one would look for it.
+  - *The release:* base version `2027.60.0` (year, and the number of the latest ADR). `docs/reference/release-notes.md` says what is new and what is different, and that nobody tested an upgrade from 2026.43. The workflow fails if a file of the client package is missing; it left it out without a word.
+  - *The release jobs were tried first, on a branch that publishes nothing (2027-01-02), and would have failed:* the image of Rocky Linux 9 names no `PATH` any more, so that the steps after the Rust install found no `bash`. Also changed: the Docker image, `latest` too, is pushed after all tests and no longer before them; the tag is on the commit that was tested; the programs say their full version; coverage runs each test in its own process.
+  - *Removed from `kiseki-client`:* `whoami`, `quota` and `topology`, which asked routes of the server by HTTP.
+  - *Not run:* systemd units, separate disks, containers, the AWS command line, mounts with TLS or Kerberos in a real kernel, and the alert rules in a real Prometheus.
 
 **Found on the way, and added to the work:**
 - *A directory's NFSv4 `change` attribute never changes* (`nfs_ops.rs::directory_attrs`; #556). A kernel client goes by it, and so can show an old listing for as long as it likes. Step 1b, a bug.

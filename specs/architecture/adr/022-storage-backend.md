@@ -177,7 +177,7 @@ Durability model maps 1:1 onto the existing knobs:
 The write-behind queue is **deleted** — fjall's memtable is what
 the queue was emulating. POSIX `fsync(2)` semantics preserved via
 the same `gateway.fsync_pending()` hook chain documented in
-`docs/operations/durability.md`.
+`docs/operate/durability.md`.
 
 ### Measurement (2026-05-06, single-host, 16-way concurrency, 64 KiB objects)
 
@@ -315,7 +315,7 @@ operators wipe + re-replicate from Raft if a rollback is needed.
 - build-phases.md Phase 3: "SSTable" storage (now redb B-tree)
 - ADR-029: Raw Block Device Allocator (chunk data I/O)
 - ADR-040: Persistent metadata stores (composition + view)
-- `docs/operations/durability.md`: per-knob loss windows
+- `docs/operate/durability.md`: per-knob loss windows
 - 2026-05-05 perf-spike findings: project memory
   `project_2026_05_05_perf_findings.md`
 
@@ -577,7 +577,7 @@ sentinel), because two buffered writes to one shard legitimately share it.
 Without that exemption the knob would convert a latent bug into a
 false-positive outage on the split path — see the first follow-up below.
 
-**This knob does not belong in `docs/operations/durability.md`'s table**,
+**This knob does not belong in `docs/operate/durability.md`'s table**,
 which records per-knob *loss windows*. This one has none: it trades CPU for
 detection and, when it fires, converts a write into a hard error. It is
 documented alongside that table as a separate line, not a row in it.
@@ -762,9 +762,9 @@ amended here — the earlier ADR wins on its own subject, and changing it
 is its own decision.
 
 Further redb path-rot outside this ADR's scope, listed so it is not
-rediscovered: `docs/admin/configuration.md`, `docs/admin/deployment.md`,
-`docs/admin/backup-recovery.md`, `docs/operations/troubleshooting.md`
+rediscovered: `docs/install/storage-nodes.md`,
+`docs/operate/backup.md`, `docs/operate/troubleshooting.md`
 (these are **commands an operator would run** that now return "No such
-file"), `docs/api/environment.md`, and in the spec layer
+file"), `docs/reference/settings.md`, and in the spec layer
 `specs/architecture/module-graph.md:123` and
 `specs/architecture/enforcement-map.md:366-367`.

@@ -275,8 +275,8 @@ Still owed:
   shard Raft (`kiseki-node1:9300`), which therefore cannot have formed a
   group under TLS. IPv6 peers were broken the same way. Now
   `tls_server_name`: IP literal → IP SAN, else DNS SAN; unit-tested.
-- Docs: `docs/api/environment.md` (node and keyserver variables, examples),
-  `docs/admin/deployment.md` (services, ports 9400/9401, `/health`),
+- Docs: `docs/reference/settings.md` (node and keyserver variables, examples),
+  `docs/install/storage-nodes.md` (services, ports 9400/9401, `/health`),
   `/health` meaning in `troubleshooting.md`, `dashboard.md`, the ADR-049
   runbook.
 

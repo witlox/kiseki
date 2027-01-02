@@ -137,7 +137,7 @@ proves nothing (min_acks=2 already covers it).
 `PersistMode::Buffer`, wire `FjallIntentStore::flush`
 (`intent.rs:697-700`) into the gateway `fsync_pending` chain
 (crosses the LogOps crate boundary — the per-shard stores live
-behind `RaftShardStore`), update `docs/operations/durability.md`
+behind `RaftShardStore`), update `docs/operate/durability.md`
 loss-window table.
 
 **Expected lift:** ~1.3-2× standalone on the ack/fan cycle (the

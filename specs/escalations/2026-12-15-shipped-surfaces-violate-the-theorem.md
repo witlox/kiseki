@@ -1,6 +1,6 @@
 # Shipped behaviour that violates the theorem, hidden by the docs
 
-**Status** (2027-01-02): **§1 is settled; of §2 three reports were looked at again, and the rest was not.** Row 8: the backup that held no data was taken out, with
+**Status** (2027-01-02): **§1 is settled, and every report of §2 was looked at again (2027-01-02).** Still so: times that a client sets are dropped, metrics that nothing counts, no evacuation because of SMART, and no more than one key provider (Vault). The docs say each of them. Row 8: the backup that held no data was taken out, with
 its route and its button (#708). Row 9, the last one: a server refuses other programs of its user,
 and watches for what would let one look anyway (ADR-018, amendment of 2027-01-02).
 
@@ -52,7 +52,7 @@ Defects already tracked elsewhere are listed in §3, not duplicated.
 The #50 fix (avoid a flush per `fio --direct=1` COMMIT) is a performance
 fix. A (D)-conformant version must reply `UNSTABLE` from WRITE and make
 COMMIT durable, as NFSv3 does. It cannot keep `FILE_SYNC` while
-buffering. `docs/operations/durability.md:410` additionally claims NFS
+buffering. `docs/operate/durability.md:410` additionally claims NFS
 COMMIT reaches `gateway.fsync_pending()`; its only call site is
 `native/server.rs:956`.
 
@@ -60,19 +60,19 @@ COMMIT reaches `gateway.fsync_pending()`; its only call site is
 
 | Defect | Clause | Auditor's evidence |
 |---|---|---|
-| NFSv4 SETATTR replies OK and applies nothing (chmod, chown, truncate). *Truncate fixed 2026-12-23* | (D)/(R) | `nfs4_server.rs:2275-2305` |
+| NFSv4 SETATTR replies OK and applies nothing (chmod, chown, truncate). *Truncate fixed 2026-12-23* *Mode, owner and group: built with ADR-059. Times are still dropped with an OK (read 2027-01-02); `docs/clients/nfs.md` says so* | (D)/(R) | `nfs4_server.rs:2275-2305` |
 | NFSv4 LOCKU/LOCKT return `NFS4ERR_OP_ILLEGAL` — a lock can be taken, never released. **Built 2026-12-28** (ADR-059 step 8b) | (P) | `nfs4_server.rs:436-489` |
 | The FUSE client ships plaintext over a plaintext native transport; client-side encryption (`domain-model.md` §6) is unbuilt. Two auditors independently. *The transport: fixed 2026-12-26, the mount takes a certificate (ADR-042 §2.2). Client-side encryption is still unbuilt* | (N) against the A-E4 network observer | `kiseki_client.rs:394`; `remote_http.rs:31-34` |
-| Remote `fsync_pending` is the trait default `Ok(())`; no override in `native_remote.rs`, `remote_http.rs` or `remote_nfs/v4.rs` (re-verified by the admin auditor; the only override is `mem_gateway.rs:1689`) | (R)'s POSIX floor; (D) | `kiseki-gateway/src/ops.rs:257-259` |
-| NFSv3 COMMIT flushes the gateway write buffer but never calls `fsync_pending()`, so neither NFS version drains the group-commit windows on fsync. Two auditors independently. *Fixed 2026-12-23 for both versions; the pNFS data server not checked* | (D), (R)'s POSIX floor | `nfs3_server.rs:999-1008`; the only production `fsync_pending()` caller is `native/server.rs:956` |
+| Remote `fsync_pending` is the trait default `Ok(())`; no override in `native_remote.rs`, `remote_http.rs` or `remote_nfs/v4.rs` (re-verified by the admin auditor; the only override is `mem_gateway.rs:1689`) *Nobody calls it there (read 2027-01-02): the mount over the native protocol has its own `fsync`, and the NFS client of Kiseki asks for each write to be on disk* | (R)'s POSIX floor; (D) | `kiseki-gateway/src/ops.rs:257-259` |
+| NFSv3 COMMIT flushes the gateway write buffer but never calls `fsync_pending()`, so neither NFS version drains the group-commit windows on fsync. Two auditors independently. *Fixed 2026-12-23 for both versions; the pNFS data server not checked* *(read 2027-01-02: it takes no writes)* | (D), (R)'s POSIX floor | `nfs3_server.rs:999-1008`; the only production `fsync_pending()` caller is `native/server.rs:956` |
 | No shipped client calls the native `GatewayDataService` `Fsync` RPC, so that one production fsync path has no caller. *Fixed (read 2027-01-02): the FUSE mount does* | (D) | found while editing `docs/guide`; not traced |
-| NFSv3 SETATTR applies mode only; chown, truncate and utimes are dropped with an OK reply. *Truncate fixed 2026-12-23* | (D)/(R) | `nfs3_server.rs:585-627` |
+| NFSv3 SETATTR applies mode only; chown, truncate and utimes are dropped with an OK reply. *Truncate fixed 2026-12-23* *Another owner is refused, and times are still dropped with an OK (read 2027-01-02)* | (D)/(R) | `nfs3_server.rs:585-627` |
 | `/ui/api/ops/{maintenance,backup,scrub}` log an event and return ok. Two auditors independently. *Maintenance fixed 2026-12-31:* the endpoint is gone, and `kiseki-admin maintenance` sets it on every node (ADR-025) | operator safety; maintenance does not freeze writes | `web/api.rs:471-504` |
-| Device evacuation records progress and moves no data; SMART auto-evacuation has no caller | (D) once a device is removed | `storage_admin.rs:668-711`; `kiseki-chunk/src/device.rs:180` |
+| Device evacuation records progress and moves no data; SMART auto-evacuation has no caller *Evacuation moves the data since ADR-050 (rev 3). Nothing reads SMART, so nothing evacuates by itself (read 2027-01-02)* | (D) once a device is removed | `storage_admin.rs:668-711`; `kiseki-chunk/src/device.rs:180` |
 | Every `TenantKmsProvider`, `InternalProvider` included, is constructed only in tests; KMIP/PKCS#11 do not exist. *2027-01-01: `InternalProvider` wraps what the tenant key group keeps, and a tenant can have a key of its own in a Vault (ADR-028 rev 3); the clients that nothing called are gone* | — | provider `::new` call sites |
 | NFS can silently drop TLS: the TLS config is built with `.ok()?` after the posture gate has passed on `cfg.tls.is_some()`, so an unreadable bundle yields `nfs_tls = None`. What `nfs_server` then does was **not traced**. *Fixed (read 2027-01-02): the server does not start* | (N) | `runtime.rs:2823`, `:2872-2881` |
-| No RPCSEC_GSS (Kerberos) | — | `kiseki-gateway/tests/rpcsec_gss.rs:6-11` |
-| Capacity and Raft metrics registered but never updated, so the documented alerts cannot fire | Π | per-field grep of `ServerMetrics` |
+| No RPCSEC_GSS (Kerberos) *Built with ADR-059* | — | `kiseki-gateway/tests/rpcsec_gss.rs:6-11` |
+| Capacity and Raft metrics registered but never updated, so the documented alerts cannot fire *Still so (read 2027-01-02). `docs/operate/monitoring.md` names them, and no alert in it uses one* | Π | per-field grep of `ServerMetrics` |
 | `kiseki-client cache --wipe` wipes a fresh empty pool, never existing ones. *Fixed 2026-12-31:* the option is gone; a mount wipes its own pool, and `cache --scrub` removes what killed mounts left (ADR-031 §12) | (N) via `I-CC12` if relied on | `kiseki_client.rs:646-675` |
 | `cluster_max_files` estimator sums across nodes with no replication divisor: overstates N× under RF=N. *Fixed 2027-01-02:* it is that of the node with the least room, since every node has the metadata of all files | Π | `web/admin_extra.rs:1731` |
 | `KISEKI_CHUNK_FLUSH_INTERVAL_MS=0` reaches `tokio::time::interval(0)`, which panics. *Fixed 2027-01-02: 0 counts as 1* | (P) | `runtime.rs:1332-1338` (not run) |

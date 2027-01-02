@@ -35,7 +35,7 @@ pub mod outcome {
     /// The barrier's `persist(SyncAll)` returned `Ok`.
     pub const OK: &str = "ok";
     /// The barrier failed. Persistently non-zero means the configured
-    /// loss window in `docs/operations/durability.md` is not being
+    /// loss window in `docs/operate/durability.md` is not being
     /// honoured — entries are buffered but never made durable.
     pub const ERROR: &str = "error";
 }

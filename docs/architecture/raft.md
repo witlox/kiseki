@@ -33,8 +33,8 @@ Other Raft groups:
 |---|---|---|
 | Control plane | Control-plane log `L_cp`: shard map, tenants, namespaces, policy, node and device lifecycle | theorem D5b, I-L15, ADR-027 |
 | System key manager | System master keys, one per epoch | ADR-007, I-K12 |
-| Internal tenant KEK store | Tenant KEKs for the Kiseki-Internal provider, separate from the master keys | ADR-028, I-K19 |
-| Audit shards | Per-tenant and system audit logs | ADR-009 |
+| Tenant keys | The tenants' keys, apart from the master keys | ADR-028, I-K19 |
+| Audit | The audit log | ADR-009 |
 
 (O) and (D) apply to the control-plane log as to every shard log
 (theorem D5b).
@@ -78,10 +78,9 @@ is a majority of the shard's voters.
   dropped, not re-applied. A client retry, which arrives with a new
   sequence, is recognised by its idempotency key (ADR-047 §5, Rev-2 F-2;
   I-L16).
-- **Retirement.** No shard is retired. A shard that is merged into another
-  one is empty and stays open; its voters stop taking intents before the
-  cut, and what is settled goes to the other shard. No intent outlives its shard
-  (theorem (T); I-L16).
+- **Retirement.** A shard that was merged into another one is empty. Its voters stop taking intents before the
+  cut, and what is settled goes to the other shard. It is closed once no node needs its log any more, so no intent
+  outlives its shard (theorem (T); I-L16).
 
 POSIX surfaces apply synchronously, so their writes are never in the
 intent set when acknowledged (theorem D5).
@@ -100,7 +99,7 @@ tier's declared window (theorem Ax-F F4; I-L5).
 The shard-log state machine is in memory. Each snapshot openraft builds
 or installs is written to `raft/shard-<id>.snapshot` before openraft may
 purge the log behind it, and a restart restores from that file before
-it replays the retained log (#372).
+it replays the retained log.
 
 Inline content is offloaded on apply to the per-node small-object store;
 the in-memory state machine keeps no inline content after apply
@@ -138,17 +137,12 @@ encrypted (theorem Ax-C), no plaintext payload crosses the wire between
 Kiseki components (I-K2), and data-fabric authentication is mTLS under
 the cluster CA (I-Auth1, I-K13).
 
-> **Implementation note (unverified against code).** The shipped Raft
-> transport has been reported as plaintext and unauthenticated; see
-> [escalation](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-12-15-shipped-surfaces-violate-the-theorem.md)
-> #3. Until it is closed, do not expose Raft ports to untrusted networks.
+Only a certificate of a storage node is accepted there. Without TLS, which only the `dev` and `test` profiles
+allow, Raft is neither encrypted nor authenticated: do not expose its port then.
 
-### Election storm mitigation (ADR-026)
+### Many elections at once
 
-A correlated failure, such as rack power loss, triggers simultaneous
-elections for every group on the affected nodes. The mitigations are
-randomized election timeouts, staggered group startup on node restart,
-and a preference for re-electing a recovering leader.
+When a rack loses power, every group on its nodes elects at once. Election timeouts are random, between 1.5 and 3 s.
 
 ---
 
@@ -171,8 +165,7 @@ Membership changes follow I-SF3, I-N2–I-N5 and ADR-035:
    and new configuration quorums, and applies nothing until the
    configuration is stable (ADR-047 Rev-2 O2).
 
-How many shards change voters for a drain at a time is capped (I-SF4); a rate limit per shard
-is not built, because no placement happens by itself.
+How many shards change voters at a time is capped (I-SF4).
 
 ---
 
@@ -181,46 +174,20 @@ is not built, because no placement happens by itself.
 | Event | Rule |
 |---|---|
 | Create | A namespace is created with an initial shard topology; leaders are placed best-effort round-robin (I-L10, I-L12, ADR-033) |
-| Split | Mandatory when a shard exceeds its ceiling (I-L6) or the ratio floor would be violated (I-L11). Each child starts with the parent's state restricted to its range; no write of a key that moves is acknowledged between the cut and the map change (I-L17, ADR-033 §3a) |
-| Merge | An operator merges two adjacent shards: the upper one takes the keys of the lower one, and no acknowledged write is lost (I-L14, ADR-034 §2a). The trigger for underused shards (I-L13) is not built |
+| Split | By itself, or by an admin. Mandatory when a shard exceeds its ceiling (I-L6) or the ratio floor would be violated (I-L11). Each child starts with the parent's state restricted to its range; no write of a key that moves is acknowledged between the cut and the map change (I-L17, ADR-033 §3a) |
+| Merge | By itself when two neighbours are small for a day, or by an admin (I-L13, [when](../operate/shards.md#merges-that-begin-by-themselves)). Two adjacent shards: the upper one takes the keys of the lower one, and no acknowledged write is lost (I-L14, ADR-034 §2a) |
 | Maintenance | Shard set read-only; writes rejected with a retriable error; no new split, merge or GC triggers fire (I-O6) |
 | Compaction | Header-only; tenant-encrypted payloads are carried opaquely (I-L7, I-O2, I-O5) |
 | GC | Only after every consumer, including the audit log and unexpired pins, has passed the delta (a member unreachable for `KISEKI_PRUNE_MEMBER_WAIT_S`, 24 h by default, is not waited for), **and** the shard base is quorum-durable and obtainable by a joining replica (I-L4, I-A4, I-V4; clause (I)). Matching small-object entries are deleted (I-SF6) |
-| Retire | After split or merge, only with an empty intent set (I-L16) |
+| Retire | After a merge, only with an empty intent set (I-L16) |
 
 A split or merge changes no state: every key reads the same before and
 after (theorem (T), topology line). A split does not block writes to the
 existing shard (I-O1).
 
-### What ships (read from the code, 2026-12-16)
-
-The specified machines are in `specs/architecture/data-models/`
-(`ShardState`, `LogCommandSet`, `NodeState`, `HydratorState`). The code
-differs; see `specs/escalations/2026-12-16-state-machines-spec-and-code-disagree.md`,
-#373 and #374.
-
-| Shard state | Entered in production by |
-|---|---|
-| Healthy | creation; end of a split |
-| Splitting | `split_shard`, with no busy or Maintenance check and no rollback on failure |
-| Maintenance | `SetMaintenance` (an overlay flag on Raft shards) |
-| Retiring, Merging, Election, QuorumLost | never; a shard that is merged away is `Splitting` until it is empty |
-
-Replicated command sets:
-
-| Group | Commands |
-|---|---|
-| Shard log | `AppendDelta`, `ChunkAndDelta`, `IncorporateIntent(s)`, `Increment/DecrementChunkRefcount`, `SetMaintenance`, `AdvanceWatermark`, `SetShardState`, `UpdateShardRange`, `SetShardConfig` |
-| Control plane | `CreateNamespace`, `PrepareSplit`, `RecordSplit`, `AbandonSplit`, `PrepareMerge`, `RecordMerge`, `AbandonMerge`, `UpsertNodeInventory`, `SetPlacementPolicy`, `SetWorkloadParams`, `SetNodeDraining` (ADR-035 §2, #342), `CreateOrganization` (ADR-025), and the other settings of the cluster and of its tenants |
-| System keys and tenant KEKs | one `KeyCommand` type for both groups: `CreateEpoch`, `RotateToEpoch` (no writer), `MarkMigrationComplete`, `CreateTenant`, `RotateTenantKek`, `ShredTenant` |
-| Audit | `AppendEvent`, `AppendEventAt` — the state machine exists but the server does not run it; the audit log is in memory |
-
-A shard-log snapshot carries the shard's range, state and config (#373)
-and its chunk rows and parked refcount decrements (#372). A hydrator that halts on a pruned log pulls
-the shard base from another voter over the Raft aux channel and clears
-its halt with the install (ADR-040 §D6.2, rev 6). A halt for any other
-reason still clears only by wiping the node's composition store; there
-is no per-shard operator clear.
+A hydrator that finds the log pruned before it has read it pulls the shard's base from another voter and goes on from
+there (ADR-040 §D6.2). If it halts for another reason, see
+[troubleshooting](../operate/troubleshooting.md).
 
 ---
 
@@ -230,7 +197,6 @@ is no per-shard operator clear.
 |---|---|---|
 | Intra-shard | Total order (I-L1) | Raft sequence numbers (I-T7) |
 | Cross-shard | Causal ordering only | HLC (I-T5, I-T7) |
-| Cross-site | Eventual consistency | Async federation replication (I-CS3) |
 | Writes: durability | An acknowledged write is not lost (I-CS1, I-L2) | Quorum-durable intent and chunks before ack (ADR-047) |
 | Writes: order | One order per shard, no split-brain (I-L1) | Raft incorporates intents in perspective-sequence order |
 | Reads | POSIX: close-to-open. S3, object, native: bounded staleness (I-CS2, I-K9) | Synchronous apply on POSIX surfaces; view watermark elsewhere |

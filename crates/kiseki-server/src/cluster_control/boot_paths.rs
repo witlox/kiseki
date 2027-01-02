@@ -37,7 +37,7 @@
 //!    read. The `I-CP-Move` guard inside `phase5_boot` returns
 //!    `PathVersionMismatch` when prior pointer and new resolver
 //!    diverge AND the prior keyspace is non-empty, forcing the
-//!    operator to run `kiseki-admin storage migrate` between boots.
+//!    operator to move the store between boots (docs/operate/disks.md).
 //!
 //! ## What lands today
 //!

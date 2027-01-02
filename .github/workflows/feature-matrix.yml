@@ -39,7 +39,7 @@ on:
   workflow_call:
 
 concurrency:
-  group: feature-matrix-${{ github.ref }}
+  group: feature-matrix-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 env:

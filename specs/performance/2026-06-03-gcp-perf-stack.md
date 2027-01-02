@@ -118,7 +118,7 @@ cause of the flat: **openraft already auto-batches concurrent
 as a rejected-decision record. There is no `KISEKI_WRITE_COALESCE`
 env var to turn on; the code is not in main.
 
-The honest story per `docs/performance/roadmap.md` +
+The honest story per `specs/performance/roadmap-2026-06.md` +
 `project_perf_roadmap_commit_bound`:
 
 - **On loopback, the replicated round pipelines cleanly to ~13 k op/s

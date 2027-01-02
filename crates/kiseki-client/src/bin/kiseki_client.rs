@@ -134,9 +134,6 @@ fn main() {
         }
         "stage" => handle_stage(&args[2..]),
         "cache" => handle_cache(&args[2..]),
-        "whoami" => handle_whoami(&args[2..]),
-        "quota" => handle_quota(&args[2..]),
-        "topology" => handle_topology(&args[2..]),
         "bench" => handle_bench(&args[2..]),
         "version" | "--version" | "-V" => {
             println!("kiseki-client {}", env!("CARGO_PKG_VERSION"));
@@ -165,17 +162,13 @@ COMMANDS:
     get         Read one object into a file or to the output
     stage       Fetch a dataset before a job, for its mount
     cache       Remove what killed mounts left in a cache directory
-    whoami      Show authenticated tenant identity (scrapes /cluster/info)
-    quota       Show this tenant's quota usage
-    topology    Show the client's local topology cache
     bench       Drive PUT/GET workload against an external cluster
     version     Print version
     help        Print this help
 
 MOUNT OPTIONS:
     --endpoint <url>         Gateway endpoint (required unless --in-memory or --seeds):
-                               kiseki://host:9103   ADR-042 native TCP-framed (preferred)
-                               http(s)://host:9000  S3 listener (one HTTP RTT per FUSE op)
+                               kiseki://host:9103
     --seeds host1,host2,...  Multi-seed dial; takes precedence over --endpoint.
                              First seed that accepts wins. Native (kiseki://) only.
     --ca <file>              The cluster's CA, for a cluster that has TLS;
@@ -954,6 +947,7 @@ fn bytes_of(text: &str) -> Option<u64> {
     digits.parse::<u64>().ok()?.checked_mul(1 << shift)
 }
 
+#[cfg(feature = "native")]
 fn format_bytes(bytes: u64) -> String {
     const KIB: u64 = 1024;
     const MIB: u64 = 1024 * KIB;
@@ -970,160 +964,6 @@ fn format_bytes(bytes: u64) -> String {
         format!("{:.1} KiB", bytes as f64 / KIB as f64)
     } else {
         format!("{bytes} B")
-    }
-}
-
-// ---------------------------------------------------------------------------
-// whoami / quota / topology — minimal scrapers over HTTP.
-//
-// These commands hit the server's admin HTTP surface on port 9090. They
-// take an optional --endpoint flag pointing at the metrics HTTP URL
-// (defaults to KISEKI_ENDPOINT or http://localhost:9090). The client
-// CLI is stdlib-only just like kiseki-admin — no extra deps for
-// these read-only operations.
-// ---------------------------------------------------------------------------
-
-fn default_admin_endpoint() -> String {
-    std::env::var("KISEKI_ENDPOINT").unwrap_or_else(|_| "http://localhost:9090".to_string())
-}
-
-fn parse_admin_endpoint(args: &[String]) -> String {
-    let mut i = 0;
-    while i < args.len() {
-        if args[i] == "--endpoint" && i + 1 < args.len() {
-            return args[i + 1].clone();
-        }
-        if let Some(v) = args[i].strip_prefix("--endpoint=") {
-            return v.to_string();
-        }
-        i += 1;
-    }
-    default_admin_endpoint()
-}
-
-fn handle_whoami(args: &[String]) {
-    let endpoint = parse_admin_endpoint(args);
-    // Preferred: ask the server for the authenticated principal via
-    // `/admin/whoami`. The server reports the SAN extracted from the
-    // request's mTLS handshake when available, plus any
-    // server-resolved tenant/workload mapping (ADR-038 §D4).
-    //
-    // Fallback chain when the dedicated endpoint is unavailable
-    // (older server, plain HTTP listener): scrape `/cluster/info`
-    // for node id only and merge the env tenant.
-    let env_tenant = std::env::var("KISEKI_TENANT_ID").ok();
-    let body_result = http_get_admin(&endpoint, "/admin/whoami")
-        .or_else(|_| http_get_admin(&endpoint, "/cluster/info"));
-    match body_result {
-        Ok(body) => {
-            let rendered = format_whoami(&body, &endpoint, env_tenant.as_deref());
-            print!("{rendered}");
-        }
-        Err(e) => {
-            eprintln!("Error: {e}");
-            std::process::exit(1);
-        }
-    }
-}
-
-/// Render the `whoami` block from a JSON body (either `/admin/whoami`
-/// or `/cluster/info`). The SAN-aware output takes precedence over the
-/// env tenant fallback when the server surfaces a `san` field.
-fn format_whoami(body: &str, endpoint: &str, env_tenant: Option<&str>) -> String {
-    use std::fmt::Write as _;
-    let mut out = String::new();
-    let _ = writeln!(out, "Endpoint:   {endpoint}");
-    let node_id = json_u64(body, "node_id").unwrap_or(0);
-    let _ = writeln!(out, "Connected:  node {node_id}");
-
-    let san = json_str(body, "san");
-    let tenant_from_body = json_str(body, "tenant_id");
-    let workload_from_body = json_str(body, "workload_id");
-
-    match san {
-        Some(s) if !s.is_empty() => {
-            // The server saw an mTLS SAN — use it as the principal.
-            let _ = writeln!(out, "Principal:  {s}");
-        }
-        _ => {
-            // No SAN — the connection isn't mTLS-authenticated.
-            let _ = writeln!(
-                out,
-                "Principal:  (no SAN) — connection is not mTLS-authenticated"
-            );
-        }
-    }
-
-    let tenant_display = tenant_from_body
-        .map(str::to_string)
-        .or_else(|| env_tenant.map(str::to_string))
-        .unwrap_or_else(|| "unknown".to_string());
-    let _ = writeln!(out, "Tenant:     {tenant_display}");
-
-    if let Some(wl) = workload_from_body {
-        if !wl.is_empty() {
-            let _ = writeln!(out, "Workload:   {wl}");
-        }
-    }
-    out
-}
-
-/// Extract a string value for `key` from a flat JSON object. Mirrors
-/// `kiseki-admin`'s parser — stdlib only.
-fn json_str<'a>(json: &'a str, key: &str) -> Option<&'a str> {
-    let pattern = format!("\"{key}\"");
-    let idx = json.find(&pattern)?;
-    let after_key = &json[idx + pattern.len()..];
-    let after_colon = after_key.trim_start().strip_prefix(':')?;
-    let after_ws = after_colon.trim_start();
-    let stripped = after_ws.strip_prefix('"')?;
-    let end = stripped.find('"')?;
-    Some(&stripped[..end])
-}
-
-fn handle_quota(args: &[String]) {
-    let endpoint = parse_admin_endpoint(args);
-    // Quotas live on the gRPC ControlService.SetQuota path; there's
-    // no read-only quota endpoint over HTTP today. Scrape the gateway
-    // bytes counters as a usage proxy.
-    match http_get_admin(&endpoint, "/metrics") {
-        Ok(body) => {
-            let mut bytes_written = 0u64;
-            let mut bytes_read = 0u64;
-            for line in body.lines() {
-                if line.starts_with("kiseki_gateway_bytes_written_total ") {
-                    if let Some(v) = line.split_whitespace().nth(1).and_then(|v| v.parse().ok()) {
-                        bytes_written = v;
-                    }
-                } else if line.starts_with("kiseki_gateway_bytes_read_total ") {
-                    if let Some(v) = line.split_whitespace().nth(1).and_then(|v| v.parse().ok()) {
-                        bytes_read = v;
-                    }
-                }
-            }
-            println!("Tenant usage (from gateway counters, no per-tenant breakdown today):");
-            println!("  Bytes written: {}", format_bytes(bytes_written));
-            println!("  Bytes read:    {}", format_bytes(bytes_read));
-            println!("Note: per-tenant quota query is not yet exposed over HTTP — see followups.");
-        }
-        Err(e) => {
-            eprintln!("Error: {e}");
-            std::process::exit(1);
-        }
-    }
-}
-
-fn handle_topology(args: &[String]) {
-    let endpoint = parse_admin_endpoint(args);
-    match http_get_admin(&endpoint, "/admin/topology/shards") {
-        Ok(body) => {
-            print!("{body}");
-            println!();
-        }
-        Err(e) => {
-            eprintln!("Error: {e}");
-            std::process::exit(1);
-        }
     }
 }
 
@@ -1425,85 +1265,6 @@ fn handle_bench(_args: &[String]) {
     std::process::exit(1);
 }
 
-// --- HTTP helpers (stdlib only, mirrors kiseki-admin's helpers) ---
-
-fn http_get_admin(endpoint: &str, path: &str) -> Result<String, String> {
-    use std::io::{Read, Write};
-    use std::net::TcpStream;
-    use std::time::Duration;
-    let host_port = endpoint
-        .strip_prefix("http://")
-        .or_else(|| endpoint.strip_prefix("https://"))
-        .and_then(|rest| rest.split('/').next())
-        .ok_or("invalid endpoint URL")?;
-    let mut stream = TcpStream::connect(host_port)
-        .map_err(|e| format!("connection failed ({host_port}): {e}"))?;
-    stream.set_read_timeout(Some(Duration::from_secs(10))).ok();
-    stream.set_write_timeout(Some(Duration::from_secs(5))).ok();
-    let req = format!("GET {path} HTTP/1.1\r\nHost: {host_port}\r\nConnection: close\r\n\r\n");
-    stream
-        .write_all(req.as_bytes())
-        .map_err(|e| format!("write failed: {e}"))?;
-    let mut buf = Vec::new();
-    stream
-        .read_to_end(&mut buf)
-        .map_err(|e| format!("read failed: {e}"))?;
-    let text = String::from_utf8_lossy(&buf);
-    let body_start = text
-        .find("\r\n\r\n")
-        .map(|i| i + 4)
-        .ok_or("malformed HTTP response")?;
-    let body = &text[body_start..];
-    if text[..body_start]
-        .to_ascii_lowercase()
-        .contains("transfer-encoding: chunked")
-    {
-        Ok(decode_chunked(body))
-    } else {
-        Ok(body.to_string())
-    }
-}
-
-fn decode_chunked(input: &str) -> String {
-    let mut result = String::new();
-    let mut remaining = input;
-    loop {
-        let trimmed = remaining.trim_start();
-        if trimmed.is_empty() {
-            break;
-        }
-        let line_end = trimmed.find("\r\n").unwrap_or(trimmed.len());
-        let size = usize::from_str_radix(trimmed[..line_end].trim(), 16).unwrap_or(0);
-        if size == 0 {
-            break;
-        }
-        let data_start = line_end + 2;
-        if data_start + size <= trimmed.len() {
-            result.push_str(&trimmed[data_start..data_start + size]);
-            remaining = &trimmed[data_start + size..];
-            if remaining.starts_with("\r\n") {
-                remaining = &remaining[2..];
-            }
-        } else {
-            result.push_str(&trimmed[data_start..]);
-            break;
-        }
-    }
-    result
-}
-
-fn json_u64(json: &str, key: &str) -> Option<u64> {
-    let pattern = format!("\"{key}\"");
-    let idx = json.find(&pattern)?;
-    let after_key = &json[idx + pattern.len()..];
-    let after_colon = after_key.trim_start().strip_prefix(':')?;
-    let after_ws = after_colon.trim_start();
-    let end = after_ws
-        .find(|c: char| !c.is_ascii_digit() && c != '.')
-        .unwrap_or(after_ws.len());
-    after_ws[..end].parse().ok()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1546,69 +1307,5 @@ mod tests {
             assert!(refused(e), "{e}");
         }
         assert!(unmountable(None).is_some());
-    }
-
-    #[test]
-    fn parse_admin_endpoint_picks_flag_value() {
-        let args = vec!["--endpoint".to_string(), "http://x:9090".to_string()];
-        assert_eq!(parse_admin_endpoint(&args), "http://x:9090");
-    }
-
-    #[test]
-    fn parse_admin_endpoint_falls_back_to_default() {
-        let args: Vec<String> = vec![];
-        // Default may be overridden by KISEKI_ENDPOINT in the env;
-        // verify it's an http(s) URL.
-        let ep = parse_admin_endpoint(&args);
-        assert!(ep.starts_with("http://") || ep.starts_with("https://"));
-    }
-
-    #[test]
-    fn json_u64_extracts_simple_value() {
-        let body = r#"{"node_id": 42, "other": "x"}"#;
-        assert_eq!(json_u64(body, "node_id"), Some(42));
-    }
-
-    // --- D6: SAN identity is surfaced in whoami when the server reports it ---
-
-    #[test]
-    fn whoami_san_from_body_preferred_over_env() {
-        // `/admin/whoami` response. When `san` is present, the CLI MUST
-        // print it as the authenticated principal. The env fallback
-        // only fires when the server didn't report one.
-        let body = r#"{"node_id": 1, "san": "spiffe://kiseki/tenant/acme/wl/trainer", "tenant_id": "acme", "workload_id": "trainer"}"#;
-        let rendered = format_whoami(body, "http://localhost:9090", Some("env-fallback"));
-        assert!(
-            rendered.contains("spiffe://kiseki/tenant/acme/wl/trainer"),
-            "SAN principal missing from output: {rendered}"
-        );
-        assert!(rendered.contains("acme"), "tenant missing: {rendered}");
-        assert!(rendered.contains("trainer"), "workload missing: {rendered}");
-    }
-
-    #[test]
-    fn whoami_falls_back_to_env_when_san_absent() {
-        let body = r#"{"node_id": 7}"#;
-        let rendered = format_whoami(body, "http://localhost:9090", Some("env-fallback"));
-        assert!(
-            rendered.contains("env-fallback"),
-            "env tenant fallback missing: {rendered}"
-        );
-        // We should signal that no mTLS SAN was negotiated.
-        assert!(
-            rendered.contains("none")
-                || rendered.contains("not authenticated")
-                || rendered.contains("(no SAN)"),
-            "absent-SAN marker missing: {rendered}"
-        );
-    }
-
-    #[test]
-    fn whoami_handles_no_env_fallback() {
-        let body = r#"{"node_id": 7}"#;
-        let rendered = format_whoami(body, "http://localhost:9090", None);
-        // Tolerant of either explicit `unknown` or empty: just check
-        // the helper doesn't panic and emits node info.
-        assert!(rendered.contains("node 7"), "node line missing: {rendered}");
     }
 }

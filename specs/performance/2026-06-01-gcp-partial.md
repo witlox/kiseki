@@ -66,7 +66,7 @@ Top sched-switch sources, aggregated by thread + state:
 | `kiseki-data` in D | 0.24% | negligible |
 
 This pins one of the three pre-registered hypotheses
-(`docs/performance/roadmap.md` §"The 41 ms mystery"): **the wait is
+(`specs/performance/roadmap-2026-06.md` §"The 41 ms mystery"): **the wait is
 real I/O on the local Raft-log fsync**, not tokio scheduling
 congestion and not lock convoy. The committer threads enter D state
 (uninterruptible kernel I/O) waiting for fjall's WAL fsync on the
@@ -131,7 +131,7 @@ aggregate at PUT 64 KB.
 
 ## Where the targets stand
 
-Updated from `docs/performance/competitive-targets.md`:
+Updated from `specs/performance/competitive-targets.md`:
 
 | Op | Today (Pass 2 partial) | kiseki target | Realistic post-route-fix¹ | Note |
 |---|---:|---:|---:|---|

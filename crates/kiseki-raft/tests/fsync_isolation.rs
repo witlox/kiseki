@@ -4,7 +4,7 @@
 //! Context. The write path tops out around 250 op/s and the budget
 //! attributed ~3-4 ms of an ~8 ms per-write floor to fjall WAL fsync —
 //! but that figure came from an aggregate off-CPU profile, never from
-//! isolation. `docs/performance/roadmap.md` §W5 reasons that the
+//! isolation. `specs/performance/roadmap-2026-06.md` §W5 reasons that the
 //! `fjall::Database` boundary *is* the fsync coalescing domain (because
 //! `Database::persist(SyncAll)` is per-Database) and that the per-shard
 //! layout which landed in ADR-022 rev-6 is therefore "the wrong end of
@@ -365,7 +365,7 @@ fn durability_barrier_dominates_the_cost_of_an_append() {
 // see. Added 2026-12-14.
 //
 // Probes 1-3 drive both layouts from ONE thread (`for s in 0..shards`),
-// so the journal mutex is never contended. `docs/performance/roadmap.md`
+// so the journal mutex is never contended. `specs/performance/roadmap-2026-06.md`
 // §W5 records the consequence: the amortisation they measure is real,
 // but "the probes measured 30 rounds on an idle journal with no ingress
 // load, so they could not see journal-mutex contention". Meanwhile
