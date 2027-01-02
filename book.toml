@@ -19,6 +19,8 @@ additional-css = ["theme/kiseki-figures.css"]
 command = "mdbook-mermaid"
 
 [output.html.redirect]
+# mdBook names the page of a README.md index.html, and links to it README.html.
+"/performance/README.html" = "index.html"
 "/guide/getting-started.html" = "../install/try-it.html"
 "/operations/capacity.html" = "../install/planning.html"
 "/admin/deployment.html" = "../install/storage-nodes.html"
