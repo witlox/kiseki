@@ -449,30 +449,69 @@ theorem witness_meets_bridge_hypotheses :
   ⟨⟨fun _ h => (by cases h), Nat.le_refl 0, Nat.le_refl 0⟩,
    Kiseki.Protocols.DecoupledAckRaft.st3_quorum_invariant⟩
 
-/-! ## Not a bridge: the quorum theorem against the model's majority
+/-! ## Not a bridge: the module's quorum theorem against the model's count
 
 `acked_write_survives_in_every_recovery_quorum` is about the static
 `writeDurableOn`, and has no abstract lemma to target; its step-level form,
-`acked_intent_held_by_live_replica`, is what `bridge_I_L2` uses. The two
-facts below show only that the model's `Cfg.maj` meets the module's quorum
-hypothesis. -/
+`acked_intent_held_by_live_replica`, is what `bridge_I_L2` uses. The theorem
+below says what the two numbers of `Cfg.quorum` mean for voters with names. -/
 
-/-- The model's majority satisfies the module's `hMajority`. -/
-theorem maj_meets_quorum_hypothesis (cfg : Cfg) (t : Nat) (g : Group) :
-    cfg.size t g < cfg.maj t g + cfg.maj t g := cfg.size_lt_maj t g
+theorem noDup_filter (p : Nat → Bool) {l : List Nat} (h : NoDup l) : NoDup (l.filter p) := by
+  induction h with
+  | nil => exact .nil
+  | cons hn _ ih =>
+    rw [List.filter_cons]
+    split
+    · exact .cons (fun hm => hn (List.mem_filter.1 hm).1) ih
+    · exact ih
 
-/-- A write durable on `cfg.maj t g` of the `cfg.size t g` replicas that a
-    group has at step `t`, the old ones of a change included, intersects every recovery quorum of `cfg.maj t g` of them. -/
-theorem maj_acked_meets_every_maj_quorum (cfg : Cfg) (t : Nat) (g : Group)
-    (st : ShardProtocolState) (w : Nat) (qR : List Nat)
-    (hNdU : NoDup st.universeReplicas) (hU : st.universeReplicas.length = cfg.size t g)
-    (hM : st.minAcks = cfg.maj t g) (hAck : IsWriteAcked st w)
-    (hNdR : NoDup qR) (hSubR : ∀ r, r ∈ qR → r ∈ st.universeReplicas)
-    (hCardR : cfg.maj t g ≤ qR.length) :
-    ∃ r, r ∈ st.writeDurableOn w ∧ r ∈ qR := by
-  have hMaj : st.universeReplicas.length < st.minAcks + st.minAcks := by
-    rw [hU, hM]; exact maj_meets_quorum_hypothesis cfg t g
-  exact acked_write_survives_in_every_recovery_quorum st w qR hNdU hMaj hAck hNdR hSubR
-    (by rw [hM]; exact hCardR)
+/-- **A quorum meets every majority of either set** (G78). `held` are the replicas
+    that hold what the group has committed, whichever set they are in, `voters` and
+    `old` its two sets at step `t`, and the counts of the state are how many of
+    `held` are in each. Then nobody is elected without one of them: not by a
+    majority of the voters, and while they change not by one of the old voters
+    either. This holds for any two sets, also for one voter in for another and for
+    several at once. -/
+theorem quorum_meets_each_set {cfg : Cfg} {t : Nat} {g : Group} {S : Sys}
+    (hq : cfg.quorum t g S) (voters old held : List Nat)
+    (hN : NoDup voters) (hO : NoDup old) (hH : NoDup held)
+    (hv : voters.length = cfg.rf t g) (ho : old.length = cfg.rfOut t g)
+    (hc : (held.filter (voters.contains ·)).length = S.copies g)
+    (hc' : (held.filter (old.contains ·)).length = S.copiesOut g) :
+    (∀ q : List Nat, NoDup q → (∀ r, r ∈ q → r ∈ voters) → voters.length < 2 * q.length →
+      ∃ r, r ∈ held ∧ r ∈ q) ∧
+    (cfg.joint t g = true →
+      ∀ q : List Nat, NoDup q → (∀ r, r ∈ q → r ∈ old) → old.length < 2 * q.length →
+        ∃ r, r ∈ held ∧ r ∈ q) := by
+  have meets (u q : List Nat) (hU : NoDup u) (hd : NoDup q) (hsub : ∀ r, r ∈ q → r ∈ u)
+      (hm : u.length < (held.filter (u.contains ·)).length + q.length) :
+      ∃ r, r ∈ held ∧ r ∈ q := by
+    obtain ⟨r, h1, h2⟩ := Kiseki.Protocols.DecoupledAckRaft.quorum_intersection_nonempty hU
+      (noDup_filter _ hH) hd (fun r h => by simpa using (List.mem_filter.1 h).2) hsub hm
+    exact ⟨r, (List.mem_filter.1 h1).1, h2⟩
+  refine ⟨fun q hd hsub hm => meets voters q hN hd hsub ?_,
+    fun hj q hd hsub hm => meets old q hO hd hsub ?_⟩
+  · have h1 := hq.1; omega
+  · have h2 := hq.2 hj; omega
+
+/-- **One voter in for another is seen**, though both sets have three. Voters 1, 2
+    and 3, and 3's seat goes to 4. Copies on 2 and 4 alone are two of the new three
+    and one of the old: no quorum, for the old voters 1 and 3 could elect one of
+    them without a copy. One count for the group would call it a majority. -/
+theorem swap_is_seen (base : Cfg) (S : Sys) :
+    let cfg : Cfg := { base with
+      rf := fun _ _ => 3
+      rf_pos := fun _ _ => by decide
+      joint := fun _ _ => true
+      rfOut := fun _ _ => 3
+      rfOut_pos := fun _ _ _ => by decide }
+    let held := [2, 4]
+    let S' : Sys := { S with
+      copies := fun _ => (held.filter ([1, 2, 4].contains ·)).length
+      copiesOut := fun _ => (held.filter ([1, 2, 3].contains ·)).length }
+    (∀ r, r ∈ held → r ∉ [1, 3]) ∧ cfg.rf 0 .cp / 2 + 1 ≤ S'.copies .cp ∧
+    ¬ cfg.quorum 0 .cp S' :=
+  ⟨by decide, show 3 / 2 + 1 ≤ 2 by decide,
+    fun h => absurd (h.2 rfl) (show ¬ 3 / 2 + 1 ≤ 1 by decide)⟩
 
 end Kiseki.Theorem.BridgeDecoupledAckRaft

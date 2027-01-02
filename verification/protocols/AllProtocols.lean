@@ -76,7 +76,12 @@ theorem all_protocols_verified :
 #print axioms TopologyDrainAndMerge.stepMigration_preserves_rf_floor
 #print axioms TopologyDrainAndMerge.eviction_implies_all_shards_replaced_and_at_rf
 #print axioms TopologyDrainAndMerge.stepGrowth_keeps_majority
-#print axioms TopologyDrainAndMerge.promotion_has_majority
+#print axioms TopologyDrainAndMerge.change_has_majority
+#print axioms TopologyDrainAndMerge.replace_keeps_size
+#print axioms TopologyDrainAndMerge.stepGrowth_keeps_counts
+#print axioms TopologyDrainAndMerge.second_question
+#print axioms TopologyDrainAndMerge.promote_half
+#print axioms TopologyDrainAndMerge.replace_needs_the_second_question
 #print axioms TopologyDrainAndMerge.vote_before_catch_up_breaks_majority
 #print axioms TopologyDrainAndMerge.split_range_exact_partition
 #print axioms TopologyDrainAndMerge.mergeDeltasByHlc_preserves_sorted

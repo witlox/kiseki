@@ -120,7 +120,7 @@ consensus does". Today nothing there says so, and the drain relies on it already
 
 | Function | True if | Called by |
 |---|---|---|
-| `change_keeps_quorum(complete_after, voters_after)`, new `kiseki-raft/src/join_kernel.rs` | `2 * complete_after > voters_after` | `tend.rs::next`, for each promotion and removal. **Called twice for a promotion**: with the new node counted (safe, I-N9) and without it (A9, section 5) |
+| `change_keeps_quorum(complete_after, voters_after)`, new `kiseki-raft/src/join_kernel.rs` | `2 * complete_after > voters_after` | `tend.rs::next`, for each promotion and removal. **Called twice for a promotion and for a seat that is taken over**: with the new node counted (I-N9) and without it (F2 allows its loss right after the change; A9, section 5). The caller counts the complete voters by node, over the new set: one that is complete and goes does not count |
 | `learner_holds_all(matched, committed)`, same file | `matched >= committed` | `tend.rs::look`. `kiseki-raft` does not depend on `kiseki-control`, where its twin is |
 | `joining_node_may_activate(holds_control, reaches_audit, has_keys, unreached)`, `node_drain_kernel.rs` | all three, and `unreached == 0` | the leader, before `ActivateNode` |
 | `surplus_piece_may_go(rows_here, shards_silent, moved, live_rows, pieces_unseen, relied_on)`, `reclaim_fence_kernel.rs` | `rows_here == 0`, `shards_silent == 0`, `moved == 0`, `live_rows > 0`, `pieces_unseen == 0`, not `relied_on` | `SurplusSweep`, for each piece |
@@ -245,7 +245,7 @@ Two questions stay apart: **who can have something** (all) and **who may get som
 
 ### With a voter away (A9)
 
-`change_keeps_quorum(complete, voters_after)` is asked **without the new node** too. Then a change is made only if the group could go on, and take it back, should the new node die at once:
+`change_keeps_quorum(complete, voters_after)` is asked **without the new node** too, for a promotion and for each seat that is taken over. Then a change is made only if the group could go on, and take it back, should the new node die at once:
 
 | Voters, dead | Change | With the new one | Without it | |
 |---|---|---|---|---|
@@ -256,6 +256,7 @@ Two questions stay apart: **who can have something** (all) and **who may get som
 | 5, two | 5 → 6 | 4 of 6 | **3 of 6** | not made |
 | 2, one | 1, ~~2~~ → 1, 4 | 2 of 2 | 1 of 2 | not made, and cannot be: of the old two, both are needed. Forced removal is the way, as today |
 
+- **For a seat that is taken over the second question is one of safety, not only of going on.** Voters 1, 2, 3, of which 1 and 2 hold everything, and 4 takes the seat of 1. The first question says yes: 2 and 4 are two of three. If 4 then loses its disk, which F2 allows before the group is repaired, 3 and 4 are a majority that lacks what was committed. The second question says no (Lean: `second_question`, `replace_needs_the_second_question`). For a voter more it is about going on: without the new node those that lack something are never a majority (`promote_half`).
 - **The seat of a voter that goes is taken over in one change** (joint consensus: `ChangeMembers::ReplaceAllVoters`, for which each new voter has to be a learner already; openraft 0.10.0-alpha.21 makes one joint step of it; it needs the majority of the old set and of the new one). While it is under way, 1 and 2 are a majority of both sets, whether 4 lives or not. So nothing is worse than before.
 - **When:** the dead node drains or is removed by force (`Left`), and a learner holds everything. Without a drain: the learner waits, and `node add` and `nodes` say "node 4 is Active and does not vote, because node 3 does not answer. Bring node 3 back, or drain it: `kiseki-admin node drain 3`".
 - The same for a voter that is alive and drains: a learner takes its seat in one change. Without a learner the group shrinks, as today.
@@ -402,7 +403,7 @@ There is no limit of nine nodes any more. What limits the release is what was me
 | J1 | `ClusterNodes`; all readers take it, contents as today. A gate forbids `cfg.raft_peers` elsewhere | no. **Must be merged before S1**, both change `raft_shard_store.rs` |
 | J2 | The list, three commands, `Knows`, refusals (one node too), records, check of the setting against the list; cancelled numbers in `Left` | no |
 | J10a | Certificates bind to the list: `admit_node`, audit forward, key counts. Adversary first | no; **before J4** |
-| J3 | `join_kernel.rs` with unit and bridge; `tend` calls it, with and without the new node; the seat of a voter that goes is taken over in one change; cancel | no |
+| J3 | `join_kernel.rs` with unit and bridge; `tend` calls it, with and without the new node, for each promotion and each seat that is taken over, and counts over the new set by node; the seat of a voter that goes is taken over in one change; cancel | no |
 | J10b | At most 7 voters, odd; founding with more; audit log on its voters only, reads ask a voter | no |
 | J10c | The fence for holds has a time; a hold is acknowledged with nodes away. Adversary first | no |
 | J4 | `Joining` → `Active` with its kernel, closed ports, cancel, `nodes` | no to build; N5 to be of use |
@@ -459,7 +460,7 @@ row changed before the copy is checked; sweep frees on "no row found" (11); swee
 | A2 | reads go by the row's place; the index is a bounded hint for writes | 7.1, scenario 4 |
 | A7 | the mover renews its target after the change; frees within 60 s of the answer; `moved` in the kernel | 7.4 |
 | A8 | a cancelled number goes into `Left` in both groups | 5, 8 |
-| A9 | the kernel is asked without the new node too; the seat of a dead voter is taken over in one change; `Active` does not need a vote | 1 (I-N10), 5 |
+| A9 | the kernel is asked without the new node too, for a promotion and for each seat that is taken over; the seat of a dead voter is taken over in one change; `Active` does not need a vote | 1 (I-N10), 5 |
 | A10 | one node: refused, in every profile, and the docs say so | 3 |
 | A11 | one rule for extra copies; the owner has answered (14) | 7.4, 14 |
 | A12 | hypotheses with names | 2 |

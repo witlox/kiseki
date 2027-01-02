@@ -34,16 +34,16 @@ caller, and a caller does not imply a test that notices when it is gone.
 ## Formal verification
 
 `verification/`, `make verify-lean`. All figures come from `REPLAY_DECLS` in
-`verification/verify.sh` (201 entries) and from the gates.
+`verification/verify.sh` (211 entries) and from the gates.
 
 - **28 Anneal units** verify **169** functions of the production Rust in
   place. **161** of them are kernel functions that must be in a finished
   program, and all are: `make linked-kernels`, and CI on every PR. There is no
   list of exceptions. Owner's rule: a proven function is called by the running
   system, or it is not among the proofs.
-- **10 protocol modules** in Lean 4.35.0, **84** theorems. Each is bridged to
+- **10 protocol modules** in Lean 4.35.0, **89** theorems. Each is bridged to
   the theorem; none is bound to production Rust.
-- **The theorem** (`verification/theorem/`, 45 modules): 24 theorems and 93
+- **The theorem** (`verification/theorem/`, 45 modules): 25 theorems and 97
   bridges. `kiseki_safety` derives the clauses (T) (O) (D) (R) (I) (N) (A) and
   (Z) from the 52 lemmas. (P), progress, is stated and not proved.
 - **Assumed, not proved:** the lemmas themselves, that the symbolic reading of
