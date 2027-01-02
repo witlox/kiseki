@@ -1,11 +1,11 @@
---- a/crates/kiseki-control/src/grpc/control_service.rs
-+++ b/crates/kiseki-control/src/grpc/control_service.rs
-@@ -460,7 +460,7 @@
- #[allow(clippy::result_large_err)] // As every answer here.
- fn proto_quota(q: Option<&pb::Quota>) -> Result<Quota, Status> {
-     let limits = |q: &pb::Quota| [q.capacity_bytes, q.iops, q.metadata_ops_per_sec];
--    if q.is_some_and(|q| limits(q).into_iter().flatten().any(|limit| limit != 0)) {
-+    if q.is_some_and(|q| limits(q).into_iter().flatten().any(|limit| limit != 0) && false) {
+--- a/crates/kiseki-control/src/grpc/organizations.rs
++++ b/crates/kiseki-control/src/grpc/organizations.rs
+@@ -74,7 +74,7 @@
+         .into_iter()
+         .flatten()
+         .flatten()
+-        .any(|limit| limit != 0)
++        .any(|limit| limit != 0 && false)
+     {
          return Err(Status::unimplemented(
              "nothing is created with a quota; a tenant's is set with SetQuota",
-         ));

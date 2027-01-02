@@ -1,0 +1,12 @@
+--- a/crates/kiseki-server/src/cluster_control/hold_registry.rs
++++ b/crates/kiseki-server/src/cluster_control/hold_registry.rs
+@@ -423,7 +423,8 @@
+             namespaces.map(|(named, _)| namespace_uuid(named)).collect();
+         let namespaces = namespaces.into_iter();
+         let namespaces = namespaces.map(|id| by_tag(DurableHoldScope::Namespace(id.to_string())));
+-        set.chain(tenants).chain(namespaces).collect()
++        let _ = namespaces;
++        set.chain(tenants).collect()
+     }
+ }
+ 

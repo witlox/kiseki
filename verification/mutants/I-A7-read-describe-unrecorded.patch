@@ -1,14 +1,13 @@
-diff --git a/crates/kiseki-server/src/web/tenant_reads.rs b/crates/kiseki-server/src/web/tenant_reads.rs
-index d52b6417..0fd461dd 100644
---- a/crates/kiseki-server/src/web/tenant_reads.rs
-+++ b/crates/kiseki-server/src/web/tenant_reads.rs
-@@ -395,7 +395,8 @@ async fn describe(state: &UiState, params: DescribeParams) -> Result<Response, R
-     let owner = tenant_id(&org).ok_or_else(|| Box::new(refusal("the object names no tenant")))?;
-     permit
-         .record(state, owner, audit_text![kind, " ", Typed(&id)])
--        .await?;
-+        .await
-+        .ok();
-     Ok(axum::Json(row).into_response())
+--- a/crates/kiseki-server/src/web/api.rs
++++ b/crates/kiseki-server/src/web/api.rs
+@@ -893,9 +893,7 @@
+         return composition_not_found(&state, &comp_id_str).into_response();
+     };
+     let what = kiseki_audit::audit_text!["the record of object ", comp.id];
+-    if let Err(refused) = permit.record(&state, comp.tenant_id, what).await {
+-        return *refused;
+-    }
++    permit.record(&state, comp.tenant_id, what).await.ok();
+     axum::Json(composition_row(&state, &comp)).into_response()
  }
  

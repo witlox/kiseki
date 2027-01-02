@@ -11,10 +11,6 @@ pub enum ControlError {
     #[error("{0} not found")]
     NotFound(String),
 
-    /// Quota validation failed.
-    #[error("quota: {0}")]
-    QuotaExceeded(String),
-
     /// Operation rejected (e.g., maintenance mode, policy violation).
     #[error("{0}")]
     Rejected(String),

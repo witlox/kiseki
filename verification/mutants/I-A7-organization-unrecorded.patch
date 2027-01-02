@@ -1,0 +1,15 @@
+--- a/crates/kiseki-control/src/grpc/organizations.rs
++++ b/crates/kiseki-control/src/grpc/organizations.rs
+@@ -132,10 +132,8 @@
+             tenant,
+             policy: format!("compliance tags {tags:?}"),
+         };
+-        audited(recorder, actor, action, move || async move {
+-            kept.create(tenant, name, tags).await
+-        })
+-        .await?;
++        let _ = (recorder, actor, action);
++        kept.create(tenant, name, tags).await?;
+         Ok(Response::new(pb::CreateOrganizationResponse {
+             org_id: Some(pb::OrgId {
+                 value: tenant.0.to_string(),

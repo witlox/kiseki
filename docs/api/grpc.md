@@ -88,11 +88,11 @@ shipped server it shares the data-path listener) · **Provider**: `kiseki-contro
 
 | Group | RPCs |
 |---|---|
-| Tenant lifecycle | `CreateOrganization`, `CreateProject`, `CreateWorkload`, `GetOrganization`, `ListOrganizations` |
-| Namespace | `CreateNamespace` |
-| IAM | `RequestAccess`, `ApproveAccess`, `DenyAccess` |
+| Organizations | `CreateOrganization`, `ListOrganizations` (for a cluster admin), `GetOrganization` (also for the tenant's own admin), see [`kiseki-admin tenant`](cli.md#tenant) |
+| Namespaces | `ListNamespaces` (for the tenant's admin, and with its approval for a cluster admin) |
+| Access to what is a tenant's | `RequestAccess` (for a cluster admin), `ApproveAccess`, `DenyAccess` (for the tenant's admin), `ListAccessRequests` (for both), see [`kiseki-admin access`](cli.md#access) |
 | Quota | `GetTenantUsage`, `SetQuota` (for the tenant's admin, and with a tenant for a cluster admin), `ListQuotaCeilings` (for a cluster admin, see [`kiseki-admin quota`](cli.md#quota)) |
-| Policy | `SetComplianceTags`, `SetRetentionHold`, `ReleaseRetentionHold` |
+| Policy | `SetComplianceTags`, `SetRetentionHold`, `ReleaseRetentionHold`, `ListRetentionHolds` |
 | Flavor | `ListFlavors`, `MatchFlavor` |
 | Federation | `RegisterPeer`, `ListPeers` |
 | Maintenance | `SetMaintenanceMode` |
@@ -105,11 +105,16 @@ shipped server it shares the data-path listener) · **Provider**: `kiseki-contro
 | S3 access keys | `CreateAccessKey`, `ListAccessKeys`, `RevokeAccessKey` |
 
 `SetComplianceTags` returns `UNIMPLEMENTED` (2026-12-21). It used to
-answer OK and store nothing. So does `SetQuota` in a cluster of one node. An organization, project or
-workload that is created with a quota is refused the same way: set an
-organization's with `SetQuota`; the other two have none. Compliance tags can be set
-only when an organization or project is created. No RPC sets a
-namespace's tags.
+answer OK and store nothing. So does `SetQuota` in a cluster of one node. An organization that is created with
+a quota or a dedup policy is refused the same way: set its quota with `SetQuota`. Compliance
+tags can be set only when an organization is created. No RPC sets a
+namespace's tags. `CreateProject` and `CreateWorkload` return `UNIMPLEMENTED`: nothing that a client sends names one.
+
+An organization is a record that the whole cluster keeps (ADR-025). A tenant needs none: its certificate says who it is.
+`CreateOrganization` goes to the node that leads the control plane; the others return `FAILED_PRECONDITION`. A name that is taken is
+`ALREADY_EXISTS`. Any node answers the three that read, with all that was committed when it was asked, or `UNAVAILABLE`.
+`ListNamespaces` has 10,000 at once; `more` says that there are others after the last id. To a cluster admin it gives no names, and it is
+recorded in the tenant's audit trail before it is answered. A server without a control plane returns `FAILED_PRECONDITION` for all four.
 
 Every RPC above that changes something is recorded in the audit log first, and refused if it cannot be (I-A7). A caller
 has one such change in progress at a time on a node. Its next one waits, and
@@ -118,7 +123,9 @@ returns `DEADLINE_EXCEEDED` and may still take effect.
 
 `RequestAccess` stores the level and duration asked for; unstated means
 read-only for 24 hours, and the longest window is 720 hours. An approval holds
-on every node and past a restart. Giving the same answer twice is safe.
+on every node and past a restart. `ListNamespaces` takes it from the admin who asked and from nobody else. The certificate says who asks and who answers; over TLS
+`requester_id`, `approved_by` and `denied_by` decide nothing. Giving the same answer twice is safe. A request of another tenant is answered
+as one that does not exist.
 `tenant_id` must be a tenant's id, and an `org`
 scope must name the same tenant. `SetMaintenanceMode` applies to every
 namespace and refuses a `shard_id` scope.

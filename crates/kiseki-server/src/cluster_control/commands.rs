@@ -442,6 +442,16 @@ pub enum ControlCommand {
         /// What is set.
         change: kiseki_control::crypto_boundary::Change,
     },
+    /// An organization: what a cluster admin calls a tenant, and the tags it starts with (`I-K9`).
+    CreateOrganization {
+        /// The tenant. The leader draws its id.
+        tenant_id: OrgId,
+        /// Judged when the entry is applied, and not when it is read: an entry must always be
+        /// readable.
+        name: kiseki_control::organizations::OrganizationName,
+        /// They apply to all that the tenant has.
+        tags: Vec<kiseki_composition::namespace::ComplianceTag>,
+    },
     // New commands go here, at the end: the Raft log is postcard, which
     // encodes a variant by its position.
 }
@@ -725,6 +735,13 @@ impl std::fmt::Display for ControlCommand {
             Self::SetCryptoBoundary {
                 namespace, change, ..
             } => write!(f, "SetCryptoBoundary(ns={}, {change:?})", namespace.0),
+            // Not its name.
+            Self::CreateOrganization {
+                tenant_id, tags, ..
+            } => {
+                let (org, tags) = (tenant_id.0, tags.len());
+                write!(f, "CreateOrganization(org={org}, tags={tags})")
+            }
             Self::SetReadStaleness {
                 namespace_id,
                 max_age_ms,

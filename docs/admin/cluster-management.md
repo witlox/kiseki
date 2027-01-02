@@ -52,33 +52,36 @@ kiseki-admin --endpoint http://node2:9090 status
 
 ## Tenant management
 
-The `kiseki-admin tenant` family talks to the in-process tenant store
-shared with `ControlService`. Reads work over HTTP; writes beyond
-`create-org` require the gRPC `ControlService` (see
-`docs/api/grpc.md`).
+A tenant exists by its certificate: the SAN `spiffe://kiseki/tenant/<id>`. It can make buckets, set
+rights and store data without anything having been set up for it. To give it a name in lists, or the
+compliance tags that hold from its first byte, make a record of it before you issue the certificate:
 
 ```bash
-kiseki-admin tenant list                  # orgs
-kiseki-admin tenant list --type project --access-request <request-id>
-kiseki-admin tenant list --type workload --access-request <request-id>
-kiseki-admin tenant list --type namespace --access-request <request-id>
-kiseki-admin tenant create-org "Acme Corp"
-kiseki-admin tenant create-project <org-id> "ml-research"
-kiseki-admin tenant create-workload <project-id> "trainer"
-kiseki-admin tenant create-namespace <workload-id> "ns-a"
-kiseki-admin tenant describe <id> [--access-request <request-id>]
-                                          # auto-detects org/project/workload/namespace
+kiseki-admin tenant create-org "Acme Corp" --tag hipaa    # prints the id for its certificate
+kiseki-admin tenant list
+kiseki-admin tenant describe <tenant-id>
 ```
 
-Projects, workloads and namespaces are the tenant's. Reading them needs an
-access request the tenant's admin approved, and each read is recorded in the
-tenant's audit trail
-([REST API](../api/rest.md#reads-of-a-tenants-data)).
+These commands go over gRPC with a cluster admin's certificate (`--control`, `--ca`, `--cert`, `--key`).
+All nodes keep the same records, also after a restart.
 
-Create verbs hit `POST /admin/tenants/{projects,workloads,namespaces}`.
-`tenant describe` resolves the id against each store in order and
-returns the matching record. A tenant cannot be deleted yet. Its admin can
-destroy its key ([crypto-shred](key-management.md#crypto-shred)).
+- **Upgrade all nodes before the first `create-org`.** An older node does not know the command, and its control plane stops
+  at it. Until somebody uses it, nothing of it is in the cluster's state, and an upgrade can be taken back.
+- Organizations that an older version had were in the memory of one node, and are gone when it is restarted. Their tags are
+  not: `tenant list` shows such a tenant without a name.
+- Tags cannot be taken back. A name cannot be changed, and a record cannot be removed.
+- A tenant cannot be deleted. Its admin can destroy its key ([crypto-shred](key-management.md#crypto-shred)).
+
+What a tenant has is its own. To see its namespaces, or the record of an object, ask its admin:
+
+```bash
+kiseki-admin access request <tenant-id> --hours 4         # as a cluster admin
+kiseki-admin access approve <request-id>                  # as the tenant's admin
+kiseki-admin tenant namespaces <tenant-id> --access-request <request-id>
+```
+
+Only who asked can use the approval for that list, and each use is in the tenant's audit trail. More in the
+[CLI reference](../api/cli.md#tenant).
 
 ## Drain (ADR-035 §5)
 

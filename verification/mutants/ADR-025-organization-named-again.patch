@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/organizations.rs
++++ b/crates/kiseki-server/src/cluster_control/organizations.rs
+@@ -72,7 +72,7 @@
+         }
+         match self.organizations.get(&tenant.0) {
+             Some(there) if there.name == *name => return ControlResponse::Applied,
+-            Some(_) => return refused("the tenant has another name already".into()),
++            Some(_) => {}
+             None => {}
+         }
+         if self.organizations.values().any(|there| there.name == *name) {

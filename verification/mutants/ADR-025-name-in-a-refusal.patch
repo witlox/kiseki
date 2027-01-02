@@ -1,0 +1,11 @@
+--- a/crates/kiseki-control/src/grpc/organizations.rs
++++ b/crates/kiseki-control/src/grpc/organizations.rs
+@@ -124,7 +124,7 @@
+             .any(|o| o.name.as_ref() == Some(&name))
+         {
+             return Err(Status::already_exists(
+-                "CreateOrganization: another organization has this name; nothing was created",
++                format!("CreateOrganization: {} is taken", name.shown()),
+             ));
+         }
+         let tenant = OrgId(uuid::Uuid::new_v4());

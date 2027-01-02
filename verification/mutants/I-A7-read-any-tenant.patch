@@ -1,12 +1,11 @@
-diff --git a/crates/kiseki-server/src/web/tenant_reads.rs b/crates/kiseki-server/src/web/tenant_reads.rs
---- a/crates/kiseki-server/src/web/tenant_reads.rs
-+++ b/crates/kiseki-server/src/web/tenant_reads.rs
-@@ -88,7 +88,7 @@
-                         let named = uuid::Uuid::new_v5(dns, r.scope_target.as_bytes());
-                         r.covers_namespace(n) || named.to_string() == n
-                     });
--                in_scope && r.can_access(&owner.0.to_string())
-+                in_scope
-             }
-             Self::OptIn(tenant) => tenant.is_none_or(|t| t == owner),
-         }
+--- a/crates/kiseki-control/src/iam.rs
++++ b/crates/kiseki-control/src/iam.rs
+@@ -226,7 +226,7 @@
+     /// reach.
+     #[must_use]
+     pub fn reaches(&self, tenant: OrgId, namespace: Option<NamespaceId>) -> bool {
+-        self.covers(namespace) && self.can_access(&tenant.0.to_string())
++        { let _ = tenant; self.covers(namespace) && self.can_access(&self.tenant_id) }
+     }
+ 
+     /// Whether `namespace` of its tenant is in what it asks for. That says nothing of an approval:

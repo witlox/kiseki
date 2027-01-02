@@ -1408,6 +1408,7 @@ impl OpenRaftControlStore {
             // The leader asks the state machine each hour.
             | ControlCommand::RecordKeyCount { .. }
             | ControlCommand::RecordTenantTags { .. }
+            | ControlCommand::CreateOrganization { .. }
             | ControlCommand::SetReadStaleness { .. }
             // The state machine tells the hook all of it.
             | ControlCommand::SetMaintenance { .. } => {}

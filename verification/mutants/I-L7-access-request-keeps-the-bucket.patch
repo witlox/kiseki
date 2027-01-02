@@ -1,0 +1,11 @@
+--- a/crates/kiseki-control/src/grpc/control_service.rs
++++ b/crates/kiseki-control/src/grpc/control_service.rs
+@@ -427,7 +427,7 @@
+     };
+     let (scope, target) = match &req.scope {
+         Some(pb::access_request::Scope::Namespace(ns)) => {
+-            (iam::AccessScope::Namespace, id_of(&ns.value)?)
++            (iam::AccessScope::Namespace, ns.value.clone())
+         }
+         Some(pb::access_request::Scope::Org(org)) if org_id_of(&org.value) != Some(tenant) => {
+             return Err(Status::invalid_argument(

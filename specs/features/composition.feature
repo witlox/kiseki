@@ -17,4 +17,3 @@ Feature: Composition — Tenant-scoped data assembly and namespace management
     When the Control Plane approves (quota, policy check)
     Then a new shard is created for "genomics"
     And the namespace is associated with the tenant and shard
-    And compliance tags from the org level are inherited

@@ -1,5 +1,6 @@
 //! gRPC service implementations for the control plane.
 
+mod access_requests;
 mod advisory_policy;
 pub mod authz;
 pub mod cache_policy;
@@ -9,6 +10,7 @@ mod crypto_boundary;
 mod first_shards;
 mod kept_shards;
 mod operation_records;
+mod organizations;
 mod own_keys;
 pub mod providers;
 mod quotas;

@@ -83,6 +83,7 @@ pub struct KisekiWorld {
     /// ADR-058: the access keys that a scenario has made.
     pub s3_keys: steps::s3_keys::S3Keys,
     pub compressing: steps::compression::Compressing,
+    pub organizations: steps::organizations::Made,
     pub bounded: steps::quotas::Bounded,
     pub by_itself: steps::by_itself::ByItself,
     pub votes: steps::votes::Votes,
@@ -179,6 +180,7 @@ impl KisekiWorld {
             auth1_certs: None,
             s3_keys: Default::default(),
             compressing: Default::default(),
+            organizations: Default::default(),
             bounded: Default::default(),
             by_itself: steps::by_itself::ByItself::default(),
             votes: steps::votes::Votes::default(),
@@ -235,27 +237,7 @@ impl KisekiWorld {
         ));
         self.tenant_ids.insert(name.to_owned(), id);
 
-        // Also populate control-plane tenant store (ADR-027 migration).
-        self.ensure_control_tenant(name);
-
         id
-    }
-
-    /// Ensure a tenant exists in the control-plane store.
-    pub fn ensure_control_tenant(&mut self, name: &str) {
-        use kiseki_control::tenant::Organization;
-        let org = Organization {
-            id: name.to_owned(),
-            name: name.to_owned(),
-            compliance_tags: vec![ComplianceTag::Hipaa, ComplianceTag::Gdpr],
-            dedup_policy: DedupPolicy::CrossTenant,
-            quota: Quota {
-                capacity_bytes: 500_000_000_000_000,
-                iops: 100_000,
-                metadata_ops_per_sec: 10_000,
-            },
-        };
-        let _ = self.control.tenant_store.create_org(org);
     }
 
     /// Get or create a namespace by name.

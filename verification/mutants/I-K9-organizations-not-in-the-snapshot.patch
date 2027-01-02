@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/state_machine.rs
++++ b/crates/kiseki-server/src/cluster_control/state_machine.rs
+@@ -529,7 +529,7 @@
+             cache: self.cache.clone(),
+             key_shares: self.key_shares.clone(),
+             crypto_boundaries: self.crypto_boundaries.clone(),
+-            organizations: self.organizations.clone(),
++            organizations: std::collections::BTreeMap::new(),
+         }
+     }
+ 

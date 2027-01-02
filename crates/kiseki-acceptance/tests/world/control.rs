@@ -3,13 +3,9 @@
 
 use kiseki_control::federation::FederationRegistry;
 use kiseki_control::iam::AccessRequest;
-use kiseki_control::namespace::NamespaceStore;
 use kiseki_control::storage_admin::StorageAdminService;
-use kiseki_control::tenant::TenantStore;
 
 pub struct ControlState {
-    pub tenant_store: TenantStore,
-    pub namespace_store: NamespaceStore,
     pub last_error: Option<String>,
     pub last_access_req: Option<AccessRequest>,
     pub plane_up: bool,
@@ -23,8 +19,6 @@ pub struct ControlState {
 impl ControlState {
     pub fn new() -> Self {
         Self {
-            tenant_store: TenantStore::new(),
-            namespace_store: NamespaceStore::new(),
             last_error: None,
             last_access_req: None,
             plane_up: true,

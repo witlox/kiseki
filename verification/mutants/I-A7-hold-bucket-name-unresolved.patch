@@ -1,11 +1,20 @@
 --- a/crates/kiseki-server/src/cluster_control/state_machine.rs
 +++ b/crates/kiseki-server/src/cluster_control/state_machine.rs
-@@ -2075,7 +2075,7 @@
+@@ -2101,7 +2101,7 @@
      pub async fn namespace_tenant(&self, named: &str) -> Option<OrgId> {
          let id = namespace_uuid(named);
          let inner = self.inner.read().await;
--        if let Some(ns) = [named, &id.to_string()]
-+        if let Some(ns) = [named]
+-        let by_name = [named, &id.to_string()]
++        let by_name = [named]
              .iter()
-             .find_map(|n| inner.namespaces.get(*n))
-         {
+             .find_map(|n| inner.namespaces.get(*n));
+         // An old entry may have it under its bucket.
+@@ -2111,7 +2111,7 @@
+                 .iter()
+                 .find(|(n, _)| namespace_uuid(n) == id)
+         };
+-        if let Some(ns) = by_name.or_else(|| old().map(|(_, ns)| ns)) {
++        if let Some(ns) = { let _ = old; by_name } {
+             return Some(ns.tenant_id);
+         }
+         (id == bootstrap_namespace().0).then_some(BOOTSTRAP_NAMESPACE.1)

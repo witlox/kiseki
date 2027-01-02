@@ -1,0 +1,11 @@
+--- a/crates/kiseki-control/src/grpc/organizations.rs
++++ b/crates/kiseki-control/src/grpc/organizations.rs
+@@ -200,7 +200,7 @@
+                 let still = now.is_some_and(|a| a.can_access(&tenant.0.to_string()));
+                 still.then_some(()).ok_or_else(no_approval)
+             })
+-            .await?;
++            .await.ok();
+         }
+         let covered = |approval: &AccessRequest, id| approval.covers(Some(id));
+         let mut listed = kept.namespaces(tenant, after).await?;

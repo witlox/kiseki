@@ -11,7 +11,6 @@ use kiseki_control::access_keys::{
 use kiseki_control::control_audit::{AuditPhase, ControlAuditAction, ControlAuditRecorder};
 use kiseki_control::grpc::authz::{AuthenticatedRole, CallerRole};
 use kiseki_control::grpc::ControlGrpc;
-use kiseki_control::tenant::TenantStore;
 use kiseki_proto::v1::control_service_server::ControlServiceServer;
 use tonic::transport::{Certificate, Identity, Server, ServerTlsConfig};
 use tonic::{Request, Status};
@@ -93,7 +92,7 @@ impl Cluster {
                 kept: Mutex::default(),
             });
             all.push(Arc::clone(&keys));
-            let service = ControlGrpc::new(Arc::new(TenantStore::new()))
+            let service = ControlGrpc::new()
                 .with_audit_recorder(Arc::new(NoAudit))
                 .with_access_keys(keys);
             // The server reads the role from the certificate; that has its

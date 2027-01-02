@@ -44,6 +44,7 @@ pub mod merges;
 pub mod metrics;
 pub(crate) mod opener;
 pub mod operation_records;
+pub(crate) mod organizations;
 mod passes;
 pub(crate) mod policies;
 pub mod profile_watch;

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-control/src/grpc/organizations.rs
++++ b/crates/kiseki-control/src/grpc/organizations.rs
+@@ -80,7 +80,7 @@
+             "nothing is created with a quota; a tenant's is set with SetQuota",
+         ));
+     }
+-    if ask.dedup_policy != 0 {
++    if false && ask.dedup_policy != 0 {
+         return Err(Status::unimplemented(
+             "a tenant has no dedup policy to choose; nothing was created",
+         ));

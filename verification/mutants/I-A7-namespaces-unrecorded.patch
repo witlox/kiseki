@@ -1,0 +1,17 @@
+--- a/crates/kiseki-control/src/grpc/organizations.rs
++++ b/crates/kiseki-control/src/grpc/organizations.rs
+@@ -195,11 +195,12 @@
+             };
+             // The record may have taken a while.
+             let (requests, id) = (Arc::clone(&self.access_requests), approval.id.clone());
+-            audited(recorder, actor, action, move || async move {
++            let _ = (recorder, actor, action);
++            (move || async move {
+                 let now = requests.get(&id).await;
+                 let still = now.is_some_and(|a| a.can_access(&tenant.0.to_string()));
+                 still.then_some(()).ok_or_else(no_approval)
+-            })
++            })()
+             .await?;
+         }
+         let covered = |approval: &AccessRequest, id| approval.covers(Some(id));

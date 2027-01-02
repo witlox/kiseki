@@ -1,12 +1,11 @@
-diff --git a/crates/kiseki-server/src/storage_admin.rs b/crates/kiseki-server/src/storage_admin.rs
 --- a/crates/kiseki-server/src/storage_admin.rs
 +++ b/crates/kiseki-server/src/storage_admin.rs
-@@ -2787,7 +2787,7 @@
-         | C::AnswerForcedRemoval { .. }
+@@ -2810,7 +2810,7 @@
+         | C::CreateOrganization { .. }
          // Tags and read bounds are set at the leader, by an admin.
          | C::RecordTenantTags { .. }
 -        | C::SetReadStaleness { .. } => false,
-+        | C::SetReadStaleness { .. } => true, // MUTANT: every command crosses the RPC
++        | C::SetReadStaleness { .. } => true,
      }
  }
  

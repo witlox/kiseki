@@ -22397,6 +22397,7 @@ One list, in the order of what it may cost. The details are in the entries of th
 3. *S3 and NFS details:* user metadata is dropped without a word; a PUT of 5 GiB is held in memory; `Content-MD5` is not looked at; an upload across a key rotation (D35b); an NFSv4 lock outlives a `write` right that was withdrawn; no reply cache for NFSv3.
 4. *Cost with many objects:* lists of a namespace read all rows of a shard; pages of the native `ListObjects`.
    Also: scrub that reads and checks the bytes; recall of pNFS layouts (I-PN5); a shred that releases its references to chunks (ADR-017); fill levels by kind of disk (I-C5); checksum of the superblock (ADR-029).
+   Also: nothing rotates a tenant's key, except one of its own at a provider; a read of one composition by an approval is still over HTTP, where the token does not say who asks; a node that passes on an access request or its answer is believed; nothing but the upgrade notes stops a new command of the control plane while some nodes are older, and it ends their control plane.
 5. *Never run:* CXI hardware, RDMA, nodes of two versions, tlshd and rpc.gssd, real load on real machines since 2026-05.
 6. *Open issues on GitHub:* 53, each checked on 2027-01-01 (see below).
 
@@ -22484,3 +22485,16 @@ Four tests were missing. The code was right each time:
 - `access …` (step 4) comes in the same piece of work, because reads inside a tenant need an approval that no tool can give today.
 
 **The release workflow in parts (2027-01-01).** The slow unit tests, all scenarios and the end-to-end suite are workflows of their own, which `release.yml` calls and waits for. The keyserver is in the package. The end-to-end suite can be run for a branch now (`e2e/<name>`); first run 53207593184. Locally it cannot run before the machine is started again: the modules of the running kernel (7.3.9) are gone since an update, and Docker needs one of them. The six places that skip tests of kernel mounts on GitHub make that local run necessary too.
+
+**Steps 3 and 4, built (implementer, 2027-01-02).** *Lemmas:* `I-K9` and `I-A7`, verdicts unchanged. *Unit or bridge:* none moved. ADR-025, amendment of 2027-01-02; G76.
+- *Organizations* are a command of the control plane, `CreateOrganization`, and a field of its snapshot that is absent until the first one. The tags go into `tenant_tags` with the same entry. `TenantStore`, `NamespaceStore`, the routes below `/admin/tenants`, `ControlService.CreateNamespace` and `kiseki-client namespaces` are gone.
+- *`ListNamespaces`* reads the replicated map. A cluster admin needs an approved request that it made itself; the HTTP route before it could not check whose it was. Recorded first.
+- *`kiseki-admin tenant`, `access` and `retention-hold list`*, over gRPC with the admin's certificate. New RPCs: `ListNamespaces`, `ListAccessRequests`, `ListRetentionHolds`.
+- *Found on the way, and fixed:* `ApproveAccess` and `DenyAccess` told a request of another tenant and one that does not exist apart (`I-T1`), and judged by a copy of the requests that could lag behind. The Python stubs of the end-to-end suite were older than the protos, and the script that makes them left out `advisory.proto`, without which the new ones cannot be imported.
+- *The gate `absent-producers`* had a row for a quota's refusal, by the name of a function that nothing called. That refusal exists since `I-T2` was built and is recorded once a window (G63). The row is gone, and so is the one of `NamespaceStore`.
+- *Limits:* `GET /admin/composition/{id}` still takes the approval of any cluster admin's request, because a token does not say who has it. A server alone keeps no organizations.
+- *Review (adversary, 2027-01-02):* no critical or high finding, five medium and eight low. Repaired:
+  - *What is asked for has to exist.* `swiss-residency` is refused for a new tenant, because nothing keeps data in one country. A request for access that writes is refused, because an approval opens nothing that writes: approved today, it might open more one day. The column that said whether a namespace takes writes is gone, because nothing stops them.
+  - *No bucket's name in the trail* (`I-L7`): an access request and a hold keep the id of the namespace, also when they are asked for with its name.
+  - Each tag that can be given is tested from its number to the retention that it implies (`I-K5`). An approval is looked at again right before the list is read. The id of a hold has 128 bytes at most, and the name of an organization nothing that cannot be seen. A hold by the HIPAA tag is described as it is: six years from the end of each object.
+  - *Left, in the backlog:* a storage node may pass on an admin's approval, and is believed (D26c: nodes are within the boundary of trust); nothing stops one `create-org` in a cluster that is upgraded by half.

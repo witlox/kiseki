@@ -817,3 +817,24 @@ The surface is 47 RPCs.
 *Limits:* `SplitShard.pivot_key` and `TriggerScrub.pool_name` are in the messages and nothing acts on them, so the tool does not offer them. `ClusterStatus` has no command: `status` and `capacity` show more, over HTTP with the token. Tenants, projects, workloads and namespaces are still made over HTTP.
 
 The surface is 49 RPCs.
+
+### Amendment (2027-01-02): organizations, access requests, and the list of holds
+
+*ist before this:* organizations, projects, workloads and one kind of namespace were in the memory of one node. They were gone after a restart, and the other nodes did not know them. They were made over HTTP with a token, so the audit log did not say by whom. Only the tags were kept by the cluster. No tool could make an access request or answer one, though refusals said to make one.
+
+- **A tenant exists by its certificate** (G76). No path to data and no setting asks for a record of it, and none may. A record gives it a name in lists, and the tags that it starts with (`I-K9`).
+- **`CreateOrganization`** is a command of the control plane: the id, which the server draws, the name and the tags, in one entry. So there are never tags without their organization, if it was made by this version. It is made at the leader only and is not forwarded: no node speaks for a person. A name has 1 to 128 bytes, no control characters and no space at either end, and is unique byte by byte. There are 4096 records at most. Both are judged when the entry is applied, so to change them is an upgrade of all nodes.
+- *The name* is in clear in the control plane and its snapshot, as the id is. It is in no audit record, log or error.
+- *No delete, no new name.* A record that is removed would stop nothing. What ends a tenant is the destruction of its key.
+- *Reads* are answered by any node, with all that was committed when it was asked; a node that cannot catch up says so. `ListOrganizations` has a tenant with tags and no record too, without a name, so that no tag binds a tenant unseen.
+- **`ListNamespaces` is new, and `CreateNamespace` of this service is gone**: it made a row in the memory of one node, and no bucket. The list is that of the replicated map. The tenant's admin sees its own, with the names of the buckets. A cluster admin sees ids only, with an approved request *that it made itself* and whose time is not over, and the tenant's trail has it first (`I-T4`, `I-A7`). `KISEKI_AUDIT_CROSS_TENANT_READ` opens nothing here.
+- *Limit:* `GET /admin/composition/{id}` takes an approval too. It is asked with a token, which does not say who has it, so any cluster admin can use the approval there. The record in the tenant's trail has the id of the request and who made it.
+- **`ListAccessRequests`**: a cluster admin sees what it asked for, a tenant's admin what its tenant is asked. `ApproveAccess` and `DenyAccess` tell an id of another tenant and one that does not exist apart no more (`I-T1`), and look at a copy that has caught up. Who asks and who answers is what the certificates say; over TLS the fields of the messages decide nothing.
+- **`ListRetentionHolds`**, for a cluster admin: the holds that were set, and those that the HIPAA tag makes (ADR-010 §2), which cannot be released.
+- *`CreateProject` and `CreateWorkload`* answer `UNIMPLEMENTED`. Nothing that a client sends names one (G53, G62); kept, they would look like a boundary.
+- *A server without a control plane* keeps no organizations and answers `FAILED_PRECONDITION`. Its tenants work.
+- The HTTP routes below `/admin/tenants` are gone. `kiseki-admin` has `tenant`, `access` and `retention-hold list`, over gRPC with the admin's certificate. `kiseki-client namespaces` is gone: the client's certificate does not reach the control plane (`I-Auth6`).
+
+*Corrects above:* `dedup_policy` is no parameter of `CreateOrganization` ("Per-tenant tuning") and `workload.quota` none of `CreateWorkload` ("Per-workload tuning"). Both are refused.
+
+*Upgrade:* all nodes before the first `CreateOrganization`. An older node stops its control plane at the entry, and at the new field of the snapshot, which is absent until then. Nothing issues the command by itself.

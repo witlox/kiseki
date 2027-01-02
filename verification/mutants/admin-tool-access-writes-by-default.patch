@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/bin/admin/access.rs
++++ b/crates/kiseki-server/src/bin/admin/access.rs
+@@ -164,7 +164,7 @@
+             Scope::Namespace(pb::NamespaceId { value })
+         }),
+         duration_hours: hours,
+-        access_level: pb::AccessLevel::ReadOnly.into(),
++        access_level: pb::AccessLevel::ReadWrite.into(),
+         // The certificate says it.
+         requester: String::new(),
+     }

@@ -1,13 +1,11 @@
-diff --git a/crates/kiseki-control/src/grpc/control_service.rs b/crates/kiseki-control/src/grpc/control_service.rs
-index 3d2e5aa3..8dd02b3c 100644
---- a/crates/kiseki-control/src/grpc/control_service.rs
-+++ b/crates/kiseki-control/src/grpc/control_service.rs
-@@ -348,7 +348,7 @@ impl ControlService for ControlGrpc {
-                          compliance tags in; nothing was created",
-                     ));
-                 };
--                registry.record_tags(id, &org.compliance_tags).await?;
-+                let _ = registry.record_tags(id, &org.compliance_tags).await;
-             }
-             tenants.create_org(org).map_err(|e| to_status(&e))
-         })
+--- a/crates/kiseki-server/src/cluster_control/organizations.rs
++++ b/crates/kiseki-server/src/cluster_control/organizations.rs
+@@ -88,7 +88,7 @@
+         self.organizations.insert(tenant.0, record);
+         if !tags.is_empty() {
+             let kept = self.staleness.tenant_tags.entry(tenant.0).or_default();
+-            kept.extend(tags.iter().cloned());
++            let _ = (kept, tags);
+         }
+         ControlResponse::Applied
+     }

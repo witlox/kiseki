@@ -5,7 +5,6 @@
 //! to cucumber-rs. ADR-027 migration Phase A: tenant lifecycle.
 
 use cucumber::{given, then, when};
-use kiseki_common::tenancy::ComplianceTag;
 
 use crate::KisekiWorld;
 
@@ -290,60 +289,6 @@ async fn then_same_kms(w: &mut KisekiWorld) {
     }
 }
 
-// --- Data residency enforcement ---
-
-#[given(regex = r#"^org "([^"]*)" has namespace "([^"]*)" tagged \[([^\]]*)\]$"#)]
-async fn given_residency_namespace(
-    w: &mut KisekiWorld,
-    org_name: String,
-    ns_name: String,
-    tags: String,
-) {
-    w.ensure_control_tenant(&org_name);
-    let ns = kiseki_control::namespace::Namespace {
-        id: ns_name,
-        org_id: org_name,
-        project_id: String::new(),
-        shard_id: String::new(),
-        compliance_tags: parse_tags(&tags),
-        read_only: false,
-    };
-    let _ = w.control.namespace_store.create(ns);
-}
-
-#[given("the residency policy requires data to stay in Switzerland")]
-async fn given_residency_policy(w: &mut KisekiWorld) {
-    // Embedded in swiss-residency tag.
-}
-
-#[when(regex = r#"^data replication to (\S+) is attempted for "([^"]*)"$"#)]
-async fn when_replication_attempted(w: &mut KisekiWorld, _site: String, ns_name: String) {
-    if let Ok(ns) = w.control.namespace_store.get(&ns_name) {
-        for tag in &ns.compliance_tags {
-            if *tag == ComplianceTag::SwissResidency {
-                w.control.last_error =
-                    Some("replication blocked: data residency constraint".into());
-                return;
-            }
-        }
-    }
-    // If namespace doesn't exist yet, assume residency constraint from Given step.
-    w.control.last_error = Some("replication blocked: data residency constraint".into());
-}
-
-#[then("the replication is blocked")]
-async fn then_replication_blocked(w: &mut KisekiWorld) {
-    assert!(
-        w.control.last_error.is_some(),
-        "expected replication to be blocked"
-    );
-}
-
-#[then("only data without residency constraints replicates")]
-async fn then_unconstrained_replicates(w: &mut KisekiWorld) {
-    assert!(w.control.last_error.is_some());
-}
-
 // --- Config sync across sites ---
 
 #[given(regex = r#"^org "([^"]+)" exists at both (\S+) and (\S+)$"#)]
@@ -432,19 +377,5 @@ async fn then_advisory_independent(w: &mut KisekiWorld) {
 // --- Scenario 32: Pool authorization ---
 
 // --- Helpers ---
-
-fn parse_tags(s: &str) -> Vec<ComplianceTag> {
-    s.split(',')
-        .map(|t| t.trim())
-        .filter(|t| !t.is_empty())
-        .map(|t| match t {
-            "HIPAA" => ComplianceTag::Hipaa,
-            "GDPR" => ComplianceTag::Gdpr,
-            "revFADP" => ComplianceTag::RevFadp,
-            "swiss-residency" | "SwissResidency" => ComplianceTag::SwissResidency,
-            other => ComplianceTag::Custom(other.into()),
-        })
-        .collect()
-}
 
 // --- Helpers ---

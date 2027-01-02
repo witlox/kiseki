@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/state_machine.rs
++++ b/crates/kiseki-server/src/cluster_control/state_machine.rs
+@@ -280,7 +280,7 @@
+     pub crypto_boundaries: std::collections::BTreeMap<uuid::Uuid, Boundary>,
+     /// ADR-025: what a cluster admin calls the tenants, by their id. Until the first is made a node
+     /// of the version before can read the snapshots.
+-    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
++    #[serde(default)]
+     pub organizations: std::collections::BTreeMap<uuid::Uuid, OrganizationRecord>,
+ }
+ 

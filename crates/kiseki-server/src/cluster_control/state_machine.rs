@@ -50,6 +50,7 @@ use super::forced::{ForcedRemoval, ForcedRemovals};
 use super::key_counts::KeyCounts;
 use super::merges::{MergedShard, PreparedMerge};
 use super::operation_records::Switches;
+use super::organizations::OrganizationRecord;
 use super::quotas::QuotaRecords;
 use super::splits::PreparedSplit;
 use super::store::ApplyHook;
@@ -277,6 +278,10 @@ pub struct ControlSnapshot {
     /// `I-NG6c`: in which buckets clients may get keys.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub crypto_boundaries: std::collections::BTreeMap<uuid::Uuid, Boundary>,
+    /// ADR-025: what a cluster admin calls the tenants, by their id. Until the first is made a node
+    /// of the version before can read the snapshots.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub organizations: std::collections::BTreeMap<uuid::Uuid, OrganizationRecord>,
 }
 
 /// The rights that tenants' admins set. All of it is sealed, each record under its
@@ -434,6 +439,8 @@ pub(crate) struct StateMachineInner {
     key_shares: KeyShares,
     /// See [`ControlSnapshot::crypto_boundaries`].
     crypto_boundaries: std::collections::BTreeMap<uuid::Uuid, Boundary>,
+    /// See [`ControlSnapshot::organizations`].
+    pub(super) organizations: std::collections::BTreeMap<uuid::Uuid, OrganizationRecord>,
     /// [`ControlStateMachine::capacity_of`] as it was worked out last, by tenant.
     pub(crate) capacity_kept: parking_lot::Mutex<HashMap<uuid::Uuid, Arc<CapacityTerms>>>,
     pub(crate) last_applied_log: Option<LogIdOf<C>>,
@@ -483,6 +490,7 @@ impl StateMachineInner {
             cache: CachePolicies::default(),
             key_shares: KeyShares::new(),
             crypto_boundaries: std::collections::BTreeMap::new(),
+            organizations: std::collections::BTreeMap::new(),
             capacity_kept: parking_lot::Mutex::default(),
             last_applied_log: None,
             last_membership: StoredMembershipOf::<C>::default(),
@@ -521,6 +529,7 @@ impl StateMachineInner {
             cache: self.cache.clone(),
             key_shares: self.key_shares.clone(),
             crypto_boundaries: self.crypto_boundaries.clone(),
+            organizations: self.organizations.clone(),
         }
     }
 
@@ -940,6 +949,11 @@ impl StateMachineInner {
                 kept.extend(tags.iter().cloned());
                 ControlResponse::Applied
             }
+            ControlCommand::CreateOrganization {
+                tenant_id,
+                name,
+                tags,
+            } => self.create_organization(*tenant_id, name, tags),
             ControlCommand::RecordAccessKey {
                 tenant_id,
                 id,
@@ -1542,6 +1556,7 @@ impl ControlStateMachine {
             | ControlCommand::SetCryptoBoundary { .. }
             | ControlCommand::SetAdvisoryPolicy { .. }
             | ControlCommand::RecordKeyCount { .. }
+            | ControlCommand::CreateOrganization { .. }
             | ControlCommand::SetReadStaleness { .. } => {}
         }
     }
@@ -1733,7 +1748,13 @@ impl ControlStateMachine {
         use super::commands::RetentionHoldScope as Scope;
         use kiseki_composition::namespace::ComplianceTag::Hipaa;
         let inner = self.inner.read().await;
+        // An old entry may have it under its bucket.
+        let by_bucket = || {
+            let mut all = inner.namespaces.iter();
+            all.find(|(named, _)| namespace_uuid(named) == namespace.0)
+        };
         let own = inner.namespaces.get(&namespace.0.to_string());
+        let own = own.or_else(|| by_bucket().map(|(_, n)| n));
         let own = own.is_some_and(|n| n.fidelity.compliance_tags.contains(&Hipaa));
         let mut holds = inner.retention_holds.values().map(|hold| &hold.scope);
         own || inner.has_hipaa(tenant)
@@ -2080,10 +2101,17 @@ impl ControlStateMachine {
     pub async fn namespace_tenant(&self, named: &str) -> Option<OrgId> {
         let id = namespace_uuid(named);
         let inner = self.inner.read().await;
-        if let Some(ns) = [named, &id.to_string()]
+        let by_name = [named, &id.to_string()]
             .iter()
-            .find_map(|n| inner.namespaces.get(*n))
-        {
+            .find_map(|n| inner.namespaces.get(*n));
+        // An old entry may have it under its bucket.
+        let old = || {
+            inner
+                .namespaces
+                .iter()
+                .find(|(n, _)| namespace_uuid(n) == id)
+        };
+        if let Some(ns) = by_name.or_else(|| old().map(|(_, ns)| ns)) {
             return Some(ns.tenant_id);
         }
         (id == bootstrap_namespace().0).then_some(BOOTSTRAP_NAMESPACE.1)
@@ -2365,6 +2393,7 @@ impl RaftStateMachine<C> for ControlStateMachine {
             inner.merging = snap.merging;
             inner.key_shares = snap.key_shares;
             inner.crypto_boundaries = snap.crypto_boundaries;
+            inner.organizations = snap.organizations;
             inner.shard_bounds = snap.shard_bounds;
             inner.cache = snap.cache;
             inner.capacity_kept.get_mut().clear();
@@ -2909,6 +2938,7 @@ pub(super) mod tests {
             cache: CachePolicies::default(),
             key_shares: KeyShares::new(),
             crypto_boundaries: std::collections::BTreeMap::new(),
+            organizations: std::collections::BTreeMap::new(),
         };
         let bytes = serde_json::to_vec(&snap).expect("serialize");
         let parsed: ControlSnapshot = serde_json::from_slice(&bytes).expect("deserialize");
@@ -3186,6 +3216,7 @@ pub(super) mod tests {
             cache: CachePolicies::default(),
             key_shares: KeyShares::new(),
             crypto_boundaries: std::collections::BTreeMap::new(),
+            organizations: std::collections::BTreeMap::new(),
         };
         let bytes = serde_json::to_vec(&snap).expect("serialize");
         let parsed: ControlSnapshot = serde_json::from_slice(&bytes).expect("deserialize");
@@ -3742,6 +3773,7 @@ mod split_rule_tests {
     /// ADR-010 §3: a tag of the tenant is on all its namespaces, and so is a
     /// hold. One of a namespace is on that one, by its name or its id.
     #[tokio::test]
+    #[allow(clippy::too_many_lines)] // One case after the other, on one state.
     async fn a_tenants_namespaces_are_told_apart_by_tag_and_hold() {
         use super::super::commands::{RetentionHoldRecord, RetentionHoldScope as Scope};
         use kiseki_composition::namespace::ComplianceTag::{Custom, Gdpr, Hipaa, RevFadp};
@@ -3800,6 +3832,13 @@ mod split_rule_tests {
         .await;
         assert!(sm.is_held(org(6), id).await);
         assert!(!sm.is_held(org(6), NamespaceId(plain)).await);
+        // An old entry, under its bucket.
+        let health = NamespaceId(namespace_uuid("health"));
+        assert!(sm.is_held(org(7), health).await);
+        let owner = sm.namespace_tenant(&health.0.to_string()).await;
+        assert_eq!(owner, Some(org(7)));
+        let people = NamespaceId(namespace_uuid("people"));
+        assert!(!sm.is_held(org(7), people).await);
         let tags = vec![Hipaa];
         let tenant_id = org(6);
         apply(vec![ControlCommand::RecordTenantTags { tenant_id, tags }]).await;
