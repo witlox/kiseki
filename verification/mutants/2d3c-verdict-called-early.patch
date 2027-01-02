@@ -8,4 +8,4 @@
 +        true,
          kiseki_common::profile::Profile::from_env()?.is_production(),
      )?;
-     // Which nodes there are, and where. Whoever needs to know asks each time.
+     if let Some(dir) = &cfg.data_dir {

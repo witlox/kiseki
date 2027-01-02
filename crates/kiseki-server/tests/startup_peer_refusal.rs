@@ -17,8 +17,15 @@ fn exits_with(env: &[(&str, &str)]) -> String {
 /// [`exits_with`], with shell `ulimit` settings applied before the server
 /// starts (e.g. `ulimit -l 0`).
 fn exits_with_limits(env: &[(&str, &str)], ulimits: &str) -> String {
+    exits_on(&data_dir(), env, ulimits)
+}
+
+fn data_dir() -> tempfile::TempDir {
     let base = std::env::var_os("TMPDIR").map_or_else(std::env::temp_dir, Into::into);
-    let dir = tempfile::tempdir_in(base).expect("tempdir");
+    tempfile::tempdir_in(base).expect("tempdir")
+}
+
+fn exits_on(dir: &tempfile::TempDir, env: &[(&str, &str)], ulimits: &str) -> String {
     let log = dir.path().join("out.log");
     let out = std::fs::File::create(&log).expect("log");
     let mut cmd = Command::new("sh");
@@ -59,6 +66,21 @@ fn exits_with_limits(env: &[(&str, &str)], ulimits: &str) -> String {
         .expect("read log");
     assert!(!status.success(), "exited cleanly ({status}); output:\n{s}");
     s
+}
+
+/// A node whose chunks are named with the other hash than this start would take: the setting got
+/// lost, or the programs are of the other build.
+#[test]
+fn a_node_does_not_start_with_another_hash_for_its_chunks() {
+    let other = if kiseki_crypto::approved::FIPS {
+        "blake3"
+    } else {
+        "sha256"
+    };
+    let dir = data_dir();
+    std::fs::write(dir.path().join("chunk-names"), other).expect("record");
+    let out = exits_on(&dir, &[("KISEKI_PROFILE", "dev")], "");
+    assert!(out.contains("would be stored again"), "{out}");
 }
 
 /// D32a, D39c: under production, voters listed by IP stop the node.

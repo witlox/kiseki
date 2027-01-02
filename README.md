@@ -46,7 +46,9 @@ from other tenants, **not from somebody who has taken over a running storage nod
 - InfiniBand, RoCE and Slingshot: there is code, but no program that we ship uses it. All traffic is TCP.
 - Reads directly into the memory of a GPU.
 - FIPS-validated cryptography in the normal build.
-- Rotation of a tenant's key. The system's keys can be rotated.
+- **Files of 4 GiB and more over NFS or a mount.** [Write them over S3](docs/clients/fuse-mount.md#large-files), in parts.
+- **NFS for more than one tenant**, or for another bucket than `default`. The others use S3 or a mount.
+- Sealing older data again after a [rotation of a tenant's key](docs/secure/keys.md#rotation-of-a-tenants-key).
 - Reading and writing from the C and Python libraries. Programs use a mount or S3.
 - Measurements of the present version on a cluster. [The old ones](docs/performance/README.md)
 

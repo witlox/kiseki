@@ -253,7 +253,11 @@ Each call of `StorageAdminService` is a span `StorageAdminService.<RpcName>` and
 
 ```
 kiseki-admin keys status                  # the system key epochs the node holds
+kiseki-admin keys status --tenant <tenant-id>
+                                          # the epochs of a tenant's key, on the keyserver
 kiseki-admin keys rotate --reason TEXT    # a new epoch, on the keyserver
+kiseki-admin keys rotate-tenant <tenant-id> --reason TEXT
+                                          # a new key for what the tenant stores from now on
 kiseki-admin keys retire <--up-to EPOCH | --cancel ID> --reason TEXT
                                           # seal again what older epochs sealed
 kiseki-admin keys destroy --retirement ID --reason TEXT [--yes]
@@ -275,6 +279,16 @@ later.
 `keys status` shows the epochs with which the node seals (the current one)
 and opens data. After a rotation a node follows at its next check
 (`KISEKI_MASTER_KEY_POLL_SECS`, 30 s by default).
+
+`keys rotate-tenant` gives a tenant a new key. Only the tenant's own admin may (a
+certificate with the tenant's SAN and `OU=tenant-admin`), 24 times in a day at most.
+The same holds for `keys status --tenant`.
+What was stored before stays under the earlier keys, and whoever has one of them can
+still use it: read [what a rotation protects](../secure/keys.md#rotation-of-a-tenants-key)
+before you rotate because a key was read. The nodes follow within
+`KISEKI_TENANT_KEY_TTL_SECS`. If it fails with anything but a refusal, look at
+`keys status --tenant` before you ask again. It asks the keyserver. If it shows
+no new epoch, one may still come: wait a minute and look again.
 
 `keys retire --up-to EPOCH` has the storage nodes seal again, under the current
 epoch, the chunks that are sealed under `EPOCH` or an earlier one. It destroys

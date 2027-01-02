@@ -82,6 +82,7 @@ pub struct KisekiWorld {
     pub auth1_certs: Option<std::sync::Arc<steps::mtls_certs::MtlsCerts>>,
     /// ADR-058: the access keys that a scenario has made.
     pub s3_keys: steps::s3_keys::S3Keys,
+    pub rotated: steps::tenant_rotation::Rotated,
     pub compressing: steps::compression::Compressing,
     pub organizations: steps::organizations::Made,
     pub bounded: steps::quotas::Bounded,
@@ -179,6 +180,7 @@ impl KisekiWorld {
             cluster_info_rev2: steps::native_gateway::ClusterInfoRev2State::default(),
             auth1_certs: None,
             s3_keys: Default::default(),
+            rotated: Default::default(),
             compressing: Default::default(),
             organizations: Default::default(),
             bounded: Default::default(),

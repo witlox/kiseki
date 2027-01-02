@@ -133,10 +133,29 @@ replicated like the data. See [Audit records](audit.md).
 
 ## FIPS
 
-The normal build is **not** a FIPS build. The cryptography is AWS-LC, for which there is a validated
-module; the feature `fips` of the crate `kiseki-crypto` links it, no release has it, and it has not
-been tried as a whole. `KISEKI_CHUNK_HASH=sha256` replaces BLAKE3, which FIPS does not know, as the hash for the
-ids of chunks. Decide that before anything is stored.
+The released programs are **not** FIPS builds. You can [build them yourself](../develop/build-and-test.md#a-fips-build)
+with the feature `fips`. CI tests that build. Each program then
+
+- links the FIPS module of AWS-LC in the place of AWS-LC, and does not start if the module's tests of itself fail;
+- offers only algorithms that FIPS approves over TLS, and does not start if it was built without that;
+- names chunks with SHA-256 in the place of BLAKE3, and does not start with `KISEKI_CHUNK_HASH=blake3`. So a cluster that
+  has stored data with the normal build stays with the normal build, unless it had `KISEKI_CHUNK_HASH=sha256` from the start.
+  Each node has on record what its chunks are named with, and does not start with anything else;
+- takes no Kerberos ticket with SHA-1. The KDC has to give out `aes256-cts-hmac-sha384-192` or `aes128-cts-hmac-sha256-128`, for the service and for the session.
+
+**This is no claim that Kiseki complies with FIPS 140-3:**
+
+- **The encryption of what is stored.** FIPS approves AES-GCM only if the module draws the nonce itself. It does so for keys that are wrapped.
+  For the content of files and for names Kiseki derives the key and the nonce together, for instance those of a chunk from its content, so that
+  the same content is stored once. No key and nonce are used for two contents, but
+  the [policy of the module](https://csrc.nist.gov/projects/cryptographic-module-validation-program/certificate/5596) does not count that as approved.
+- **The platform.** The module (certificate 5596) was tested as version 4.0.0 on Amazon Linux 2023 and three processors. Kiseki links
+  a later 4.x, and you run it on something else.
+- **The rest.** Nobody has audited Kiseki for it. S3 takes SHA-1 as a checksum of an upload, which protects nothing.
+  The client's cache on disk makes its own nonces too, and the [C and Python libraries](../clients/python-and-c.md) do not check the module when they start.
+
+If you need no certificate, the normal build is the better one: the same AES-256-GCM, faster hashing, and
+corrections of AWS-LC arrive sooner.
 
 ## What has been proven
 

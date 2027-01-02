@@ -511,9 +511,22 @@ mod tests {
         Etype::Aes256Sha384,
     ];
 
+    /// Those of them that this build takes.
+    fn taken() -> impl Iterator<Item = Etype> {
+        ALL.into_iter()
+            .filter(|kind| Etype::of(kind.number().into()).is_some())
+    }
+
+    /// The kind that most sites have, where a FIPS build takes it.
+    const USUAL: Etype = if kiseki_crypto::approved::FIPS {
+        Etype::Aes256Sha384
+    } else {
+        Etype::Aes256Sha1
+    };
+
     #[test]
     fn a_ticket_says_who_shows_it_and_makes_a_context() {
-        for etype in ALL {
+        for etype in taken() {
             let keys = [service_key(&nfs(), 2, etype), service_key(&nfs(), 3, etype)];
             let mut asks = Asks::new(&alice(), etype, NOW);
             let own = || Some(Key::random(Etype::Aes256Sha384).unwrap());
@@ -557,7 +570,7 @@ mod tests {
 
     /// Changes one thing at a time.
     fn changed(cases: &[(&str, Change, Option<NoContext>)]) {
-        let key = service_key(&nfs(), 2, Etype::Aes256Sha1);
+        let key = service_key(&nfs(), 2, USUAL);
         for (what, change, why) in cases {
             let mut asks = Asks::new(&alice(), Etype::Aes128Sha256, NOW);
             change(&mut asks);
@@ -602,7 +615,7 @@ mod tests {
     /// What says until when it counts is after now, so nobody has to ask which is larger.
     #[test]
     fn a_context_ends_with_its_ticket_and_after_12_h() {
-        let key = [service_key(&nfs(), 2, Etype::Aes256Sha1)];
+        let key = [service_key(&nfs(), 2, USUAL)];
         let until = |change: fn(&mut Asks)| {
             let mut asks = Asks::new(&alice(), Etype::Aes128Sha256, NOW);
             change(&mut asks);
@@ -631,8 +644,8 @@ mod tests {
 
     #[test]
     fn a_token_has_a_limit() {
-        let key = [service_key(&nfs(), 2, Etype::Aes256Sha1)];
-        let mut asks = Asks::new(&alice(), Etype::Aes256Sha1, NOW);
+        let key = [service_key(&nfs(), 2, USUAL)];
+        let mut asks = Asks::new(&alice(), USUAL, NOW);
         let refused = |asks: &Asks| accept(&key, &asks.token(&key[0]), NOW).err();
         asks.transited = Vec::new();
         asks.filling = 60_000;
@@ -662,12 +675,8 @@ mod tests {
     #[test]
     fn only_a_key_of_nfs_vouches_for_somebody() {
         for service in ["mallory", "host/node-1.example.org", "nfs", "nfs/a/b"] {
-            let key = [service_key(
-                &principal(service, REALM),
-                2,
-                Etype::Aes256Sha1,
-            )];
-            let asks = Asks::new(&alice(), Etype::Aes256Sha1, NOW);
+            let key = [service_key(&principal(service, REALM), 2, USUAL)];
+            let asks = Asks::new(&alice(), USUAL, NOW);
             let there = accept(&key, &asks.token(&key[0]), NOW);
             assert_eq!(there.err(), Some(NoContext::NoKey), "{service}");
         }
@@ -750,8 +759,8 @@ mod tests {
 
     #[test]
     fn only_a_key_of_that_service_and_version_opens_it() {
-        let key = service_key(&nfs(), 2, Etype::Aes256Sha1);
-        let asks = Asks::new(&alice(), Etype::Aes256Sha1, NOW);
+        let key = service_key(&nfs(), 2, USUAL);
+        let asks = Asks::new(&alice(), USUAL, NOW);
         let token = asks.token(&key);
         let with = |change: fn(&mut ServiceKey)| {
             let mut key = key.clone();
@@ -769,11 +778,11 @@ mod tests {
             Some(NoContext::NoKey)
         );
         assert_eq!(
-            with(|k| k.key = Key::random(Etype::Aes256Sha384).unwrap()),
+            with(|k| k.key = Key::random(Etype::Aes128Sha256).unwrap()),
             Some(NoContext::NoKey)
         );
         assert_eq!(
-            with(|k| k.key = Key::random(Etype::Aes256Sha1).unwrap()),
+            with(|k| k.key = Key::random(USUAL).unwrap()),
             Some(NoContext::Forged)
         );
         assert_eq!(accept(&[], &token, NOW).err(), Some(NoContext::NoKey));
@@ -802,6 +811,7 @@ mod tests {
     /// Made by `tests/mit_kerberos/run.sh`, whose KDC is gone.
     #[test]
     fn tickets_of_mit_kerberos_are_taken() {
+        let mut taken_ones = 0;
         for (text, etype) in [
             (
                 include_str!("mit/aes256-cts-hmac-sha384-192.txt"),
@@ -821,24 +831,44 @@ mod tests {
             ),
             // As `rpc.gssd` asks, that wants nothing of the server.
             (include_str!("mit/no-answer.txt"), Etype::Aes256Sha384),
+            // Of a KDC that gives out SHA-2 for the session too (`FIPS=1`).
+            (
+                include_str!("mit/sha2-only-aes256.txt"),
+                Etype::Aes256Sha384,
+            ),
+            (
+                include_str!("mit/sha2-only-aes128.txt"),
+                Etype::Aes128Sha256,
+            ),
         ] {
             let mut lines = text.lines();
             let at: u64 = lines.next().unwrap().parse().unwrap();
             let mut bytes = || hex(lines.next().unwrap());
             let keytab = Keytab::read(&bytes()).unwrap();
+            if !taken().any(|kind| kind == etype) {
+                assert!(keytab.keys.is_empty());
+                continue;
+            }
             assert_eq!(keytab.keys[0].key.etype(), etype);
             let token = bytes();
-            let there = accept(&keytab.keys, &token, at).unwrap();
+            let there = match accept(&keytab.keys, &token, at) {
+                // The other KDC gave out keys of the session with SHA-1, whatever the service's key was.
+                Err(NoContext::NotServed) if kiseki_crypto::approved::FIPS => continue,
+                there => there.unwrap(),
+            };
             assert_eq!(there.client, alice());
             assert!(there.logged_in <= at && there.until > at + 3600);
             let late = accept(&keytab.keys, &token, at + CLOCKS + 1);
             assert_eq!(late.err(), Some(NoContext::Clock));
+            taken_ones += 1;
         }
+        let all = if kiseki_crypto::approved::FIPS { 2 } else { 7 };
+        assert_eq!(taken_ones, all);
     }
 
     #[test]
     fn a_log_gets_no_names() {
-        let shown = format!("{:?}", service_key(&nfs(), 2, Etype::Aes256Sha1));
+        let shown = format!("{:?}", service_key(&nfs(), 2, USUAL));
         assert!(!shown.contains("nfs") && !shown.contains(REALM), "{shown}");
     }
 }

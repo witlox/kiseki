@@ -39,7 +39,18 @@ The features of `kiseki-client`. None is on by default:
 | `python` | the [Python module](../clients/python-and-c.md) |
 | `remote-http`, `remote-nfs` | clients over S3 and NFS, for tests and measurements |
 
-`kiseki-crypto` has a feature `fips`. Nothing turns it on, and CI checks only that it compiles.
+### A FIPS build
+
+It needs Go and CMake besides what the normal one needs, and takes some minutes longer. What it is good for: [Security Model](../secure/model.md#fips).
+
+```bash
+cargo build --release --locked -p kiseki-server -p kiseki-keymanager --bins \
+  --features kiseki-server/fips,kiseki-keymanager/fips
+cargo build --release --locked -p kiseki-client --bin kiseki-client --features native,fuse,remote-http,fips
+```
+
+The servers say `FIPS build` and the module's version in their log when they start. All nodes, keyservers and mounts of a cluster have to be of
+the same kind.
 
 ## Test
 

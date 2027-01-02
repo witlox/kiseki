@@ -852,9 +852,22 @@ enum Command {
     },
     /// `keys status`
     KeysStatus,
+    /// `keys status --tenant <tenant-id>`: the epochs of the tenant's key, as the
+    /// keyserver has them.
+    KeysTenantStatus {
+        tenant_id: uuid::Uuid,
+        keyserver: ServerTarget,
+    },
     /// `keys rotate --reason TEXT`: the keyserver's `RotateSystemKey`, over
     /// mTLS with the operator's own certificate.
     KeysRotate {
+        reason: String,
+        keyserver: ServerTarget,
+    },
+    /// `keys rotate-tenant <tenant-id> --reason TEXT`: a new key for what the
+    /// tenant stores from now on, as the tenant's admin.
+    KeysRotateTenant {
+        tenant_id: uuid::Uuid,
         reason: String,
         keyserver: ServerTarget,
     },
@@ -1136,6 +1149,10 @@ fn print_usage() {
          \x20     with --control, --ca, --cert, --key as for access-key\n\
          \x20 keys status                    System key epochs the node holds\n\
          \x20 keys rotate --reason TEXT      New system key epoch, on the keyserver\n\
+         \x20 keys rotate-tenant <tenant-id> --reason TEXT\n\
+         \x20     New key for what the tenant stores from now on, as the tenant's admin.\n\
+         \x20     What it stored before stays under its earlier keys\n\
+         \x20 keys status --tenant <tenant-id>   Epochs of the tenant's key, as the keyserver has them\n\
          \x20 keys retire <--up-to EPOCH | --cancel ID> --reason TEXT\n\
          \x20                                Seal again what is under old epochs, on the keyserver\n\
          \x20 keys destroy --retirement ID --reason TEXT [--yes]\n\
@@ -1149,7 +1166,7 @@ fn print_usage() {
          \x20 keys break-glass respond <request-id> --acknowledge|--object [--without-hold-check]\n\
          \x20 keys break-glass execute <request-id> [--yes]   (IRREVERSIBLE)\n\
          \x20     who approves or acknowledges says --without-hold-check if the proposal does\n\
-         \x20     rotate, retire, destroy, shred and break-glass each with --keyserver HOST:PORT[,HOST:PORT...]\n\
+         \x20     all but `keys status` of a node with --keyserver HOST:PORT[,HOST:PORT...]\n\
          \x20     --ca PEM --cert PEM --key PEM\n\
          \x20     (or KISEKI_KEYSERVER, KISEKI_ADMIN_CA/_CERT/_KEY)\n\
          \x20 own-key mark <tenant-id>       The tenant takes a key of its own, in its Vault; before\n\
@@ -1749,11 +1766,13 @@ fn parse_drain(rest: &[String]) -> Result<Command, String> {
 
 fn parse_keys(rest: &[String]) -> Result<Command, String> {
     let sub = rest.first().ok_or(
-        "keys requires a subcommand (status, rotate, retire, destroy, shred, break-glass)",
+        "keys requires a subcommand (status, rotate, rotate-tenant, retire, destroy, shred, \
+         break-glass)",
     )?;
     match sub.as_str() {
-        "status" => Ok(Command::KeysStatus),
+        "status" => parse_keys_status(&rest[1..]),
         "rotate" => parse_keys_rotate(&rest[1..]),
+        "rotate-tenant" => parse_keys_rotate_tenant(&rest[1..]),
         "retire" => parse_keys_retire(&rest[1..]),
         "destroy" => parse_keys_destroy(&rest[1..]),
         "break-glass" => parse_break_glass(&rest[1..]),
@@ -2040,6 +2059,60 @@ fn parse_keys_rotate(rest: &[String]) -> Result<Command, String> {
             .filter(|r| !r.trim().is_empty())
             .ok_or("keys rotate requires --reason TEXT")?,
         keyserver: flags.target("keys rotate")?,
+    })
+}
+
+fn a_tenant(id: &str) -> Result<uuid::Uuid, String> {
+    id.parse()
+        .map_err(|_| format!("{id} is no tenant's id, which is a UUID"))
+}
+
+fn parse_keys_status(rest: &[String]) -> Result<Command, String> {
+    if rest.is_empty() {
+        return Ok(Command::KeysStatus);
+    }
+    let mut flags = ServerFlags::keyservers();
+    let mut tenant = None;
+    let mut i = 0;
+    while i < rest.len() {
+        if !flags.take(rest, &mut i)? {
+            match rest[i].as_str() {
+                "--tenant" => tenant = Some(a_tenant(&flag_value(rest, &mut i)?)?),
+                other => return Err(format!("unknown keys status option: {other}")),
+            }
+        }
+        i += 1;
+    }
+    Ok(Command::KeysTenantStatus {
+        tenant_id: tenant.ok_or("keys status asks a keyserver only with --tenant <tenant-id>")?,
+        keyserver: flags.target("keys status --tenant")?,
+    })
+}
+
+fn parse_keys_rotate_tenant(rest: &[String]) -> Result<Command, String> {
+    let tenant_id = rest
+        .first()
+        .filter(|id| !id.starts_with("--"))
+        .ok_or("keys rotate-tenant requires <tenant-id>")?;
+    let tenant_id = a_tenant(tenant_id)?;
+    let mut flags = ServerFlags::keyservers();
+    let mut reason = None;
+    let mut i = 1;
+    while i < rest.len() {
+        if !flags.take(rest, &mut i)? {
+            match rest[i].as_str() {
+                "--reason" => reason = Some(flag_value(rest, &mut i)?),
+                other => return Err(format!("unknown keys rotate-tenant option: {other}")),
+            }
+        }
+        i += 1;
+    }
+    Ok(Command::KeysRotateTenant {
+        tenant_id,
+        reason: reason
+            .filter(|r| !r.trim().is_empty())
+            .ok_or("keys rotate-tenant requires --reason TEXT")?,
+        keyserver: flags.target("keys rotate-tenant")?,
     })
 }
 
@@ -2632,6 +2705,116 @@ fn run_keys_rotate(reason: &str, ks: &ServerTarget, json: bool) -> Result<String
     })
 }
 
+/// A new key for what the tenant stores from now on.
+fn run_keys_rotate_tenant(
+    tenant_id: uuid::Uuid,
+    reason: &str,
+    ks: &ServerTarget,
+    json: bool,
+) -> Result<String, String> {
+    use kiseki_proto::v1 as pb;
+    let epoch = on_key_leader(ks, |channel| async move {
+        let request = pb::RotateTenantKeyRequest {
+            tenant_id: Some(pb::OrgId {
+                value: tenant_id.to_string(),
+            }),
+            reason: reason.to_owned(),
+        };
+        let done = pb::tenant_key_store_service_client::TenantKeyStoreServiceClient::new(channel)
+            .rotate_tenant_key(request)
+            .await;
+        let done = done.map_err(|e| may_have_rotated(e, tenant_id))?;
+        Ok(done.into_inner().new_epoch)
+    })?;
+    Ok(tenant_key_rotated(tenant_id, epoch, json))
+}
+
+/// Without an answer there may be a new epoch, or one may still come: then it says where to look.
+fn may_have_rotated(e: tonic::Status, tenant_id: uuid::Uuid) -> tonic::Status {
+    use tonic::Code;
+    let is_open = matches!(
+        e.code(),
+        Code::DeadlineExceeded
+            | Code::Unavailable
+            | Code::Internal
+            | Code::Unknown
+            | Code::Cancelled
+    );
+    let said = e.message();
+    if !is_open || said == kiseki_keymanager::grpc::NOT_LEADER || said.contains("was not attempted")
+    {
+        return e;
+    }
+    tonic::Status::new(
+        e.code(),
+        format!(
+            "{said}. A new epoch may be there, or may still come: wait a minute and look at \
+             `keys status --tenant {tenant_id}` before you ask again"
+        ),
+    )
+}
+
+/// It says what the command does not do, too: who rotates because a key was read must not take the
+/// old data for safe.
+fn tenant_key_rotated(tenant_id: uuid::Uuid, epoch: u64, json: bool) -> String {
+    if json {
+        format!(
+            "{}\n",
+            serde_json::json!({
+                "tenant_id": tenant_id,
+                "epoch": epoch,
+                "earlier_data": "stays under the earlier keys, which can still open it",
+            })
+        )
+    } else {
+        format!(
+            "rotated the key of tenant {tenant_id}; the current epoch is {epoch}. Each node takes \
+             it when it next asks for the tenant's keys (KISEKI_TENANT_KEY_TTL_SECS: 60 s by \
+             default, 300 s at most), and what is stored from then on is under it.\n\
+             What was stored before stays under the earlier keys, which are kept: who has read one \
+             of them, and the system key, can open it still. The secret that names and access keys \
+             come from does not change.\n"
+        )
+    }
+}
+
+fn run_keys_tenant_status(
+    tenant_id: uuid::Uuid,
+    ks: &ServerTarget,
+    json: bool,
+) -> Result<String, String> {
+    use kiseki_proto::v1 as pb;
+    let epochs = on_key_leader(ks, |channel| async move {
+        let request = pb::TenantKeysRequest {
+            tenant_id: Some(pb::OrgId {
+                value: tenant_id.to_string(),
+            }),
+        };
+        let told = pb::tenant_key_store_service_client::TenantKeyStoreServiceClient::new(channel)
+            .get_tenant_key_epochs(request)
+            .await;
+        Ok(told?.into_inner().epochs)
+    })?;
+    let current = epochs.last().copied().unwrap_or(0);
+    Ok(if json {
+        let told = serde_json::json!({
+            "tenant_id": tenant_id,
+            "current_epoch": current,
+            "epochs": epochs,
+        });
+        format!("{told}\n")
+    } else {
+        let earlier = match epochs.len() {
+            0 | 1 => "It was never rotated.".to_owned(),
+            n => format!(
+                "{} earlier ones are kept, for what was stored under them.",
+                n - 1
+            ),
+        };
+        format!("tenant {tenant_id}: the current epoch of its key is {current}. {earlier}\n")
+    })
+}
+
 /// Ask that nothing needs the old epochs any more, or give that up (#365).
 fn run_keys_retire(
     step: RetireStep,
@@ -2913,6 +3096,10 @@ fn default_endpoint() -> String {
 // ---------------------------------------------------------------------------
 
 fn main() {
+    if let Err(e) = kiseki_crypto::approved::module(kiseki_transport::config::tls_is_fips()) {
+        eprintln!("{RED}error{RESET}: {e}");
+        std::process::exit(1);
+    }
     let args = match parse_args() {
         Ok(a) => a,
         Err(e) => {
@@ -3178,6 +3365,15 @@ fn main() {
         }
         Command::Rights { step, of, control } => rights::run(&step, &of, &control, json),
         Command::KeysRotate { reason, keyserver } => run_keys_rotate(&reason, &keyserver, json),
+        Command::KeysRotateTenant {
+            tenant_id,
+            reason,
+            keyserver,
+        } => run_keys_rotate_tenant(tenant_id, &reason, &keyserver, json),
+        Command::KeysTenantStatus {
+            tenant_id,
+            keyserver,
+        } => run_keys_tenant_status(tenant_id, &keyserver, json),
         Command::KeysRetire {
             step,
             reason,
@@ -4218,6 +4414,91 @@ mod tests {
     }
 
     // --- D4: keys shred ------------------------------------------------
+
+    /// One that forgets the tenant must not rotate the system's key instead.
+    #[test]
+    fn a_tenants_key_is_rotated_by_a_word_of_its_own() {
+        const ID: &str = "00000000-0000-0000-0000-000000000007";
+        let on = "--keyserver ks --ca a --cert c --key k";
+        let with = |line: &str| {
+            let words: Vec<_> = line.split(' ').chain(on.split(' ')).collect();
+            parse(&words)
+        };
+        let rotate = with(&format!("keys rotate-tenant {ID} --reason old")).unwrap();
+        let Command::KeysRotateTenant {
+            tenant_id, reason, ..
+        } = rotate
+        else {
+            panic!("expected KeysRotateTenant");
+        };
+        assert_eq!(
+            (tenant_id.to_string().as_str(), reason.as_str()),
+            (ID, "old")
+        );
+        let status = with(&format!("keys status --tenant {ID}")).unwrap();
+        assert!(matches!(status, Command::KeysTenantStatus { .. }));
+        assert!(matches!(
+            parse(&["keys", "status"]).unwrap(),
+            Command::KeysStatus
+        ));
+        for bad in [
+            "keys rotate-tenant --reason old".to_owned(),
+            "keys rotate-tenant acme --reason old".to_owned(),
+            format!("keys rotate-tenant {ID}"),
+            format!("keys rotate-tenant {ID} --yes --reason old"),
+            format!("keys rotate --tenant {ID} --reason old"),
+            "keys status".to_owned(),
+            "keys status --tenant acme".to_owned(),
+        ] {
+            assert!(with(&bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_rotation_says_that_the_earlier_keys_still_open_what_was_stored() {
+        let said = tenant_key_rotated(uuid::Uuid::from_u128(7), 2, false);
+        for what in [
+            "the current epoch is 2",
+            "300 s at most",
+            "stays under the earlier keys",
+            "can open it still",
+            "does not change",
+        ] {
+            assert!(said.contains(what), "{what}: {said}");
+        }
+        let said = tenant_key_rotated(uuid::Uuid::from_u128(7), 2, true);
+        let said: serde_json::Value = serde_json::from_str(&said).unwrap();
+        assert_eq!(said["epoch"], 2);
+        let earlier = said["earlier_data"].as_str().unwrap();
+        assert!(earlier.contains("under the earlier keys"), "{earlier}");
+    }
+
+    #[test]
+    fn a_rotation_without_an_answer_says_where_to_look() {
+        use tonic::Status;
+        let said = |e: Status| may_have_rotated(e, uuid::Uuid::from_u128(7));
+        for open in [
+            Status::deadline_exceeded("no answer in 10s; it may still take effect"),
+            Status::unavailable("key manager unavailable"),
+        ] {
+            let said = said(open.clone());
+            assert_eq!(said.code(), open.code());
+            assert!(said.message().starts_with(open.message()), "{said}");
+            assert!(said.message().contains("may still come"), "{said}");
+            assert!(
+                said.message().contains("keys status --tenant 0000"),
+                "{said}"
+            );
+        }
+        for closed in [
+            Status::unavailable(kiseki_keymanager::grpc::NOT_LEADER),
+            Status::unavailable("audit log: no quorum; the operation was not attempted"),
+            Status::permission_denied("no"),
+            Status::resource_exhausted("24 times in a day"),
+        ] {
+            assert_eq!(said(closed.clone()).message(), closed.message());
+        }
+    }
 
     #[test]
     fn keys_shred_names_a_tenant_and_a_keyserver() {

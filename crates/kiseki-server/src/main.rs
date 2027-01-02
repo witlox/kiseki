@@ -19,6 +19,7 @@ pub(crate) mod admin_grpc;
 pub(crate) mod audit_forward;
 mod bucket_maker;
 mod by_itself;
+mod chunk_names;
 mod cli;
 mod clock_watch;
 mod closing;
@@ -176,6 +177,14 @@ fn main() {
         std::process::exit(1);
     }
     tracing::info!(profile = profile.name(), "deployment profile");
+    match kiseki_crypto::approved::module(kiseki_transport::config::tls_is_fips()) {
+        Ok(None) => {}
+        Ok(Some(module)) => tracing::info!(module, "FIPS build"),
+        Err(e) => {
+            tracing::error!(error = %e, "kiseki-server: refusing to start");
+            std::process::exit(1);
+        }
+    }
 
     // I-O3 as amended by D26c: the node gateway holds tenant keys, so a
     // crash must not write them to a core file. The keys themselves are

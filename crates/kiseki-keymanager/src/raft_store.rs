@@ -224,6 +224,15 @@ impl KeyCommand {
     }
 }
 
+/// What the log and the group have of it in memory goes when they are done with it.
+impl Drop for KeyCommand {
+    fn drop(&mut self) {
+        for secret in self.secrets().into_iter().flat_map(|(_, secrets)| secrets) {
+            zeroize::Zeroize::zeroize(secret);
+        }
+    }
+}
+
 // I-K8: neither prints key material.
 impl std::fmt::Debug for KeyCommand {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

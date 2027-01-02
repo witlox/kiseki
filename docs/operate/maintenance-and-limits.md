@@ -75,7 +75,7 @@ Clients can tell the cluster what they are about to read ([ADR-020](../decisions
 
 | Limit | Value | To change it |
 |---|---|---|
-| Largest file written over NFS or a mount | half of `KISEKI_WRITE_MEMORY_MB`: a twelfth of a node's memory | [Memory for unstored writes](../reference/settings.md#memory-for-unstored-writes) |
+| Largest file written over NFS or a mount | 4 GiB less one byte, and no more than half of `KISEKI_WRITE_MEMORY_MB` (by default a twelfth of a node's memory) | [Memory for unstored writes](../reference/settings.md#memory-for-unstored-writes) |
 | Shards of a bucket, a tenant, the cluster | 64, 128, 192 for buckets that are made with several; 256 for splits | no |
 | Organizations with a name | 4096 | no |
 | Connections to the gRPC ports | **none** | Limit them in the firewall |

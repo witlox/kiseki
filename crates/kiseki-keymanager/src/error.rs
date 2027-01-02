@@ -26,6 +26,10 @@ pub enum KeyManagerError {
     #[error("rotation already in progress")]
     RotationInProgress,
 
+    /// A tenant's key is not rotated; the text says why.
+    #[error("not rotated: {0}")]
+    RotationRefused(String),
+
     /// The key group was configured in a way it refuses to run, such
     /// as a multi-member group without mTLS (GH #109). Retrying cannot
     /// help; the configuration must change.
@@ -86,6 +90,9 @@ impl From<KeyManagerError> for KisekiError {
             ),
             KeyManagerError::ShredRefused(why) => KisekiError::Permanent(
                 PermanentError::InvariantViolation(format!("break-glass shred refused: {why}")),
+            ),
+            KeyManagerError::RotationRefused(why) => KisekiError::Permanent(
+                PermanentError::InvariantViolation(format!("not rotated: {why}")),
             ),
             KeyManagerError::RetirementRefused(why) => KisekiError::Permanent(
                 PermanentError::InvariantViolation(format!("not retired: {why}")),

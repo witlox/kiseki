@@ -162,8 +162,8 @@ Severity scale: **P0** (cluster-wide outage), **P1** (tenant-wide outage),
 | **Description** | Attacker obtains a copy of a tenant KEK |
 | **Blast radius** | All data encrypted under that KEK is potentially compromised |
 | **Detection** | Out-of-band (audit, threat intel, tenant report) |
-| **Degradation** | Immediate key rotation (epoch-based). Tenant admin triggers full re-encryption as admin action. Old KEK invalidated. |
-| **Recovery** | Full re-encryption with new KEK. Incident response: audit log review, scope assessment. Crypto-shred old epoch keys after re-encryption completes. Where the tenant has a key of its own, its share cannot be renewed (ADR-028, "As built", P1): after a node was taken over, the tenant key group's half is what still protects the data. |
+| **Degradation** | Immediate key rotation (epoch-based). Tenant admin triggers full re-encryption as admin action. Old KEK invalidated. As built (2027-01-02): the rotation gives a new KEK to what is stored from then on. The old KEK stays valid for older data, and nothing is sealed again: that part is not built, and is a future feature (GH #718). |
+| **Recovery** | Full re-encryption with new KEK. As built (2027-01-02) there is none (GH #718). The remedy today is a new tenant: copy the data to it, and crypto-shred the old one. Incident response: audit log review, scope assessment. Crypto-shred old epoch keys after re-encryption completes. Where the tenant has a key of its own, its share cannot be renewed (ADR-028, "As built", P1): after a node was taken over, the tenant key group's half is what still protects the data. |
 | **Severity** | **P1** (security incident) |
 
 ### F-K4: Key compromise — system master key exposed

@@ -1052,6 +1052,9 @@ pub async fn run_main(
         cfg.tls.is_some(),
         kiseki_common::profile::Profile::from_env()?.is_production(),
     )?;
+    if let Some(dir) = &cfg.data_dir {
+        crate::chunk_names::stay_the_same(dir)?;
+    }
     // Which nodes there are, and where. Whoever needs to know asks each time.
     let data_addrs = parse_peer_data_addrs(std::env::var("KISEKI_PEER_DATA_ADDRS").ok().as_deref());
     let nodes = crate::cluster_nodes::as_set(&cfg, &data_addrs)?;

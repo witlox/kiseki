@@ -1,0 +1,12 @@
+--- a/crates/kiseki-keymanager/src/tenant_grpc/rotation.rs
++++ b/crates/kiseki-keymanager/src/tenant_grpc/rotation.rs
+@@ -43,7 +43,8 @@
+ /// Only the tenant's own admin. The key is the tenant's matter, and a cluster admin is kept out of
+ /// those (`I-T4`).
+ fn who_may<R>(request: &Request<R>, tenant: OrgId) -> Result<Caller, Status> {
+-    let (of, caller) = require_tenant_admin(request)?;
++    let (of, caller) = require_tenant_admin(request)
++        .or_else(|e| super::require_admin(request).map(|c| (tenant, c)).map_err(|_| e))?;
+     if of != tenant {
+         let why = "this is the certificate of another tenant's admin";
+         return Err(Status::permission_denied(why));

@@ -42,6 +42,11 @@ fn wrap_root(kek: &[u8; 32], tenant: OrgId, root: &[u8; 32]) -> Result<Vec<u8>, 
         .map_err(|_| KeyManagerError::KeyGenerationFailed)
 }
 
+/// A node fetches all KEKs of a tenant each time, and every member keeps them for good. A tenant's
+/// admin may rotate, so this is what one tenant can cost the others. At one rotation a week it
+/// lasts for 19 years.
+const MOST_KEKS: u64 = 1000;
+
 /// Its key opens the audit log's segments of every tenant, and no tenant could ask for it
 /// to be destroyed.
 fn not_the_cluster(tenant: OrgId) -> Result<(), KeyManagerError> {
@@ -346,14 +351,33 @@ impl TenantKeyGroup {
         self.fetch(tenant).await
     }
 
+    /// The tenant's keys as the group has committed them, if they can be rotated.
+    ///
+    /// # Errors
+    /// `RotationRefused` for the cluster's own tenant, and for one that has all the KEKs that it
+    /// can have; otherwise as [`Self::committed`].
+    pub async fn may_rotate(&self, tenant: OrgId) -> Result<TenantKeys, KeyManagerError> {
+        if tenant == OrgId::CLUSTER {
+            let why = "the key of the audit log is the cluster's own, and no tenant's";
+            return Err(KeyManagerError::RotationRefused(why.to_owned()));
+        }
+        let keys = self.committed(tenant).await?;
+        if keys.current_epoch() >= MOST_KEKS {
+            return Err(KeyManagerError::RotationRefused(format!(
+                "the tenant has {MOST_KEKS} keys, and cannot have more"
+            )));
+        }
+        Ok(keys)
+    }
+
     /// Rotate the tenant's KEK: a new current KEK, the root re-wrapped
     /// under it, earlier KEKs kept. Returns the new epoch.
     ///
     /// # Errors
-    /// `TenantShredded`, `TenantNotFound`; `RotationInProgress` when a
-    /// concurrent rotation took the epoch; `Unavailable` off the leader.
+    /// As [`Self::may_rotate`]; `RotationInProgress` when a concurrent
+    /// rotation took the epoch.
     pub async fn rotate_kek(&self, tenant: OrgId) -> Result<u64, KeyManagerError> {
-        let current = self.fetch(tenant).await?;
+        let current = self.may_rotate(tenant).await?;
         let root = current.unwrap_root()?;
         let epoch = current.current_epoch() + 1;
         let kek = random32()?;

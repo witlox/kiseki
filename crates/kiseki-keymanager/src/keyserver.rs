@@ -444,6 +444,10 @@ pub async fn run(
     let dumps = dumps.map_err(|e| e.to_string());
     kiseki_common::profile::core_dump_verdict(config.profile, dumps)
         .map_err(KeyserverError::Config)?;
+    let module = kiseki_crypto::approved::module(kiseki_transport::config::tls_is_fips());
+    if let Some(module) = module.map_err(KeyserverError::Config)? {
+        tracing::info!(module, "FIPS build");
+    }
     let ca = read(&config.ca_path)?;
     let cert = read(&config.cert_path)?;
     let key = read(&config.key_path)?;

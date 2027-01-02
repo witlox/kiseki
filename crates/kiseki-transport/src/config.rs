@@ -352,3 +352,9 @@ impl std::fmt::Debug for TlsConfig {
             .finish_non_exhaustive()
     }
 }
+
+/// Whether all that this program offers over TLS is of the FIPS module, and approved.
+#[must_use]
+pub fn tls_is_fips() -> bool {
+    rustls::crypto::aws_lc_rs::default_provider().fips()
+}
