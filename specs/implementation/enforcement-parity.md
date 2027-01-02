@@ -22513,6 +22513,8 @@ Four tests were missing. The code was right each time:
   - *Not run:* systemd units, separate disks, containers, the AWS command line, mounts with TLS or Kerberos in a real kernel, and the alert rules in a real Prometheus.
 
 **Found on the way, and added to the work:**
+
+- **Seven proven functions that no program calls (2027-01-02, found by the owner's question "161 of the 169 functions are decisions in files named?").** The owner's rule is that a proven function is called by the running system. `kernel-coverage` and `linked-kernels` read only `*_kernel.rs`, so "161 of 161" left out the 8 verified functions in other files. Read with `git grep` and `nm` on the debug server: `compute_shard_inline_threshold` is called and linked. Called by tests only: `CapacityThresholds::{nvme,hdd,health}`, `PoolHealth::{accepts_client_placements,accepts_internal_writes}` (`I-C5`), `should_auto_evacuate_flags` (`I-D3`), `check_version` (`I-CP3`, ADR-004). `I-C5` and `I-D3` are policy (Π), `I-CP3` refines `I-X3`; no lemma rests on them, so 30/22/0 stands. The admin API has a read-only limit of its own, 95 % (`storage_admin.rs` `READONLY_PCT`), and the spec says 92 % for SSD and 97 % for HDD. To do: the two gates cover every verified function, whatever its file is called; then wire the seven. `I-D3` needs something that reads SMART, which does not exist.
 - *The release is on hold (2027-01-02, 10:12).* The owner read on the first page of the docs what Kiseki does not have, and was surprised. The release run 53276311162 was cancelled in its first job; nothing was published. 
 
 ### Phase 32: what the product lacks (2027-01-02, owner's decisions)
