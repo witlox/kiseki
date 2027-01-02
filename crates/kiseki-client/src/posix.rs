@@ -18,6 +18,15 @@ use zeroize::Zeroizing;
 
 use crate::versions::Version;
 
+/// The namespace of a bucket: the rule by which the S3 gateway names one.
+#[must_use]
+pub fn namespace_of(bucket: &str) -> NamespaceId {
+    NamespaceId(uuid::Uuid::new_v5(
+        &uuid::Uuid::NAMESPACE_DNS,
+        bucket.as_bytes(),
+    ))
+}
+
 /// Why a verb has no answer to give.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CallError {
@@ -54,6 +63,16 @@ impl CallError {
     }
 }
 
+/// What is wrong between this program and the server, in words: a program of its own has a log for
+/// it, and one that uses a library has only the error.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Trouble {
+    /// Why there is no new connection.
+    pub connection: Option<String>,
+    /// Why the cluster does not take the token.
+    pub token: Option<String>,
+}
+
 /// Who answers the verbs: a server, or one inside this process.
 #[async_trait::async_trait]
 pub trait PosixServer: Send + Sync + 'static {
@@ -72,6 +91,11 @@ pub trait PosixServer: Send + Sync + 'static {
     /// the end of an answer that was read long ago. The next request opens
     /// new ones.
     fn let_go(&self) {}
+
+    /// What is wrong now.
+    fn trouble(&self) -> Trouble {
+        Trouble::default()
+    }
 }
 
 /// The native service over a gateway in this process: the code of a server,
@@ -99,7 +123,7 @@ impl Embedded {
 
     /// With rules of its own on what a client may keep.
     #[cfg(test)]
-    #[cfg(all(test, feature = "fuse"))]
+    #[cfg_attr(not(any(feature = "fuse", feature = "native")), allow(dead_code))]
     pub(crate) fn with_cache_rules(
         mut self,
         rules: Arc<dyn kiseki_gateway::cache_rules::CacheRules>,
@@ -328,11 +352,15 @@ impl Remote {
             Err((CallError::UnknownVerb, _)) => return Err(NoVersion::OldServer),
             Err((e, _)) => return Err(NoVersion::Errno(errno(e))),
         };
+        let data = Zeroizing::new(data);
+        if data.len() as u64 > length {
+            return Err(NoVersion::Errno(libc::EIO));
+        }
         let size = said.size;
         Ok(OfVersion {
             version: said.version.map(|number| Version { number, size }),
             may_keep: said.may_keep(),
-            data: Zeroizing::new(data),
+            data,
             sha256: said.sha256,
         })
     }
@@ -509,6 +537,41 @@ mod tests {
             assert!(asked.is_ok());
             let times = server.asked.load(std::sync::atomic::Ordering::Relaxed);
             assert!((least..most).contains(&times), "{times} for {length}");
+        }
+    }
+
+    /// Answers each question for a version with so many bytes.
+    struct Sends(usize);
+
+    #[async_trait::async_trait]
+    impl PosixServer for Sends {
+        async fn call(
+            &self,
+            _: &'static str,
+            _: Vec<u8>,
+            _: Vec<u8>,
+        ) -> Result<(Vec<u8>, Vec<u8>), CallError> {
+            let said = postcard::to_allocvec(&np::ReadVersionResponse::default()).unwrap();
+            Ok((said, vec![0x41; self.0]))
+        }
+
+        async fn tenant_key_state(&self, _: OrgId) -> Result<TenantKeyState, GatewayError> {
+            unreachable!()
+        }
+    }
+
+    /// Whoever asked has room for no more.
+    #[tokio::test]
+    async fn a_version_with_more_than_was_asked_for_is_refused() {
+        for (sent, had) in [
+            (3, Ok(3)),
+            (4, Ok(4)),
+            (5, Err(NoVersion::Errno(libc::EIO))),
+        ] {
+            let (_, mut remote) = refuses(PosixErrno::Again, 0);
+            remote.server = Arc::new(Sends(sent));
+            let answer = remote.read_version(np::Node::default(), (0, 4), None, true);
+            assert_eq!(answer.await.map(|answer| answer.data.len()), had, "{sent}");
         }
     }
 }

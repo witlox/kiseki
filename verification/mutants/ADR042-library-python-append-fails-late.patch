@@ -1,0 +1,10 @@
+--- a/crates/kiseki-client/src/python/file.py
++++ b/crates/kiseki-client/src/python/file.py
+@@ -100,6 +100,7 @@
+         self._open()
+         with self._moves:
+             wrote, self._at = self._put(data, self._at)
++            self._at = self.stat().size
+         return wrote
+ 
+     def seek(self, offset, whence=os.SEEK_SET):

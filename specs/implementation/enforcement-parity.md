@@ -22539,6 +22539,82 @@ Four tests were missing. The code was right each time:
    - *Shown on real servers:* three nodes and a keyserver over mTLS: the same content is the same chunk after the rotation, an upload that began before it ends with a part under each key, all is read on every node, also after all nodes start again, and a shred takes both epochs.
    - *Not run:* the rotation of a tenant with a key at its own provider, on real servers.
 3. *C and Python libraries:* "wire up python and c libs".
+   *Built (2027-01-02): the C and the Python library read and write.* Until now `kiseki_write` and its
+   neighbours answered "not connected", and the Python class had no read at all.
+
+   - *What they are made of.* The file system of the mount without the kernel in front of it
+     (`crates/kiseki-client/src/files.rs` over `KisekiFuse`). So the certificate, the token, the rights, the
+     barrier of `I-V3`, the retries and the key watch (`I-CC12`, `I-CC6`) are the same code. New is what the kernel does
+     for a mount: going along a path, and files that are open.
+   - *C* (`ffi.rs`, `include/kiseki_client.h`): `KisekiOptions` with its size in front, so that it can grow; files,
+     directories, staging; an errno and a text for each thread. The header says when data is stored. Two small C++ classes.
+   - *Python* (`python.rs`, `python/file.py`): the same, `File` is an `io.RawIOBase`, errors are `OSError`, and
+     other threads run while a call waits. One module for every Python from 3.9 on, not linked with one.
+   - *Found on the way.*
+     1. A node that goes away could end a C program by `SIGPIPE`: a Rust program ignores it, and a C program
+        does not. The library blocks it for the time of a call (`quiet.rs`).
+     2. No CI job ran the tests of the C library. The job `client-libraries` of `feature-matrix.yml` does now.
+     3. `l1_needs_eviction` was in a shipped program only through the C library's cache, which nothing filled. The pool
+        of the mount asks it now: the opened parts in memory are limited to 8 MiB and 64 parts, before to 8 parts.
+     4. A node takes 32 connections from one address and a mount uses 16. The library takes 2. With many processes on a
+        machine they still run out. Documented, not solved.
+   - *Architect defaults (the owner may reverse any):* 2 connections; no cache unless a directory is given; an unknown
+     cache mode is an error; a link that leads out of the bucket is `EXDEV`; a handle does not work after `fork`; a file
+     keeps at most 64 MiB that are not stored; `Client.write(path, data)` replaces the content and the C
+     `kiseki_write` writes at an offset; `kiseki_close` fails while files are open.
+   - *Gone:* Python's `declare_workflow` and `end_workflow` (no server heard of them), `wipe`, `cache_mode`,
+     `stage_status`, `release_all`.
+   - *Not built:* a Python package (wheel) and the module in a release; status of staged datasets from a program; making
+     symbolic links; changing rights from a program.
+   - *What a review found, and what was done (2027-01-02, second round).*
+     1. A node that answered a read with more than was asked for wrote past the buffer of a C program (seen: 68 bytes for 4).
+        It is `EIO` now where the answer arrives (`fuse_fs.rs` `fetch`, `posix.rs` `read_version`), so for a mount, too, and the C
+        side copies no more than there is room for. Of the other answers: a listing whose names do not go up, or that has a
+        name no file can have, is `EIO` (it could go on for ever), and so is a link's target over 4096 bytes. The parts of the
+        disk cache were compared with the length that was asked for already. Sizes and versions are numbers, and are checked where they are added.
+     2. In a forked child Python waited for the lock of a thread that is not there. The process is looked at before every lock.
+        In the C path that was so already. Left: three locks that the whole process shares (the list of locked pages, and those of
+        `std::env` and `tracing`). A thread of the parent would have to hold one in the very moment of the fork, and the child has to open a handle of its own.
+     3. Two programs that append to one file overwrite each other, as with two mounts. The rule stays, and the texts say it.
+     4. After a failed `fsync` or `close` the data "may be stored, in whole or in part, or not at all". It said "is lost", which who appends would
+        have had twice. The guide of the mount said it, too. Of a destroyed key it is known that nothing is left, and nothing more is said.
+     5. A cache directory made the whole program non-dumpable and locked its memory. `I-CC2` and `I-CC12` rest on the key. So its page is locked and
+        left out of core dumps (`LockedSecret32`), in a mount, too, and the library leaves the program alone. A mount guards its process as before.
+        *Architect default:* if the page cannot be locked, `open` with a cache directory fails with `EPERM`, since nobody would read a warning.
+        In a mount with all of its memory locked, the page that had a key is not locked any more after the key was forgotten.
+        What a core dump can contain is in the docs. ADR-031 K7 has the "as built".
+     6. `Client.write(path, data)` cuts first, as Python's `open(path, "wb")`. Documented, with how to replace a file safely.
+     7. `flush()` of an `io.BufferedWriter` stores nothing. Documented, and `File.buffered()` gives one that does.
+     8. An append asked for the size after the data was taken, and could fail then. The write itself says where it ends now, without a request.
+     9. A write that ends with `ENOSPC` or `EDQUOT` and had to store earlier ones says that those may not be stored.
+     10. The error says why the token is refused and why there is no new connection (an expired certificate). *Not told to a program:* that the policy
+        allows no cache, that no pool could be made or the staged one not be had, that its disk fails, and that a new token or certificate
+        cannot be read while the old one holds. The counters show the first ones. In the docs.
+     11. Under the tenant's request quota `fsync` and `close` wait for as long as that takes, as in a mount: to give up would lose data. Documented.
+        Ctrl-C ends a call that waits on Python's main thread (`interrupt.rs`), and after that `fsync` loses nothing and can be called again.
+        Python's own handler runs after the call, since it could use a file that is locked during it. `kiseki_cache_stats` fails in a fork.
+     - `CacheManager` and its policy (`src/cache.rs`, `src/policy.rs`, 1,671 lines) had no caller but their tests, and are gone.
+   - *Left:* a call that waits for another thread's `flush()` of the same file does not hear Ctrl-C until that is over. Handlers of signals other than
+     `SIGINT` run after the call.
+   - *With #719 (FIPS) merged:* `open` checks the module as the programs do when they start (`approved::module`), and fails with `EINVAL`. `docs/secure/model.md` said that the
+     libraries do not check it. CI's FIPS job runs the tests of `files.rs`, and not the programs in C and Python.
+   - *Left, and it costs:* a file that is written through the library is stored at the server each time that 64 MiB of it are unstored (`files.rs` `MOST_UNSTORED`), and the
+     server stores **the whole file again** each time (`nfs_ops.rs`, one buffer for a file). For a file of almost 4 GiB that is 64 times, and some 130 GiB that are cut, named and sealed (by arithmetic; parts that are there already take no room twice). A mount keeps all of it in memory until `close`
+     and stores it once. Nobody measured it. It is in the guide, with S3 for such files. Files of 4 GiB and more are `EFBIG`, as on a mount (#725).
+   - *Before the pull request (2027-01-02, on the whole branch with main in it):* `make` rc 0 (5,734 and 198 tests, 129 smoke scenarios); the slow tests of the client crate (2 of 2); all 405 scenarios in CI (run 53318296635, on the commit before this record was added). *Lemmas:* none moves; `lemma-obligations` 30 ENFORCED, 22 WIRED, 0 UNBUILT.
+   - *Seen to run after that merge:* the client with `ffi,fuse` (483), with `native,fuse,remote-http` (479) and with `ffi,fuse,remote-http,fips` (484), `kiseki-crypto` (101), the programs in
+     C, C++ and Python, clippy of both toolchains, all gates, 161 of 161. A library of which a part only is FIPS opens nothing (`a_fips_build_of_a_part_opens_nothing`, seen in
+     such a build; no CI job makes one). Planted bugs: that check, and `I-Auth1-nobody-chooses-the-cryptography` planted anew; both caught.
+     Clippy of the *tests* with the feature `fuse` has findings in `disk_cache/tests*` and `tests/fuse_o_direct.rs`, which are main's: no gate runs it.
+   - *Seen to run in the second round before that merge* (on main with #721, without #719): the client's tests with `ffi,fuse` (483, with the programs in C and C++) and
+     with `native,fuse,remote-http` (478), those of `kiseki-crypto` (98), the program in Python, clippy of both toolchains, all gates,
+     161 of 161 proven functions in the programs. 11 new planted bugs, 9 that no longer fitted and were planted anew, and the other 12 of the library and its cache:
+     all caught. One of them survived first (the length of a cached read), and has a test of its own since. *Not repeated:* Python against a real
+     `kiseki-server`, and no scenario or Lean run (no kernel moved).
+   - *Seen to run in the first round:* 508 tests of the client crate with `ffi,fuse`, programs in C, C++ and Python over TLS to a node in the
+     test, the Python library against a real `kiseki-server` (dev profile, no TLS: what S3 stored it read, and the other way round),
+     161 of 161 proven functions in the programs. Eleven new planted bugs and three that were planted anew, all caught.
+     `ADR043-read-says-not-found` and `ADR043-write-says-ok` are gone with their code.
 4. *Backup:* "a future feature, file it as such": GH #715. The release does not wait for it.
 6. *Three nodes per shard, and no more (D28g, stage 2).* The owner, 2027-01-02: "Every node holds the names and the small files of the whole cluster?? that is wrong". It is: ADR-026 says 3 of N, and the owner confirmed it on 2026-12-18 in two stages. Stage 2 ("later") was in no list of open work. It comes before the release, and is designed together with item 1: without it a new node gives no room for names or small files.
    *The join's design (2027-01-02; read, not yet reviewed by an adversary):* steps J0 to J11. J0 is specs and Lean: five invariants, and G78, the theorem's group size is constant, so no proof covers a control plane that grows from 3 to 4. J1 to J6 do not need stage 2, J7 (freeing a surplus piece), J8 (seats in shards) and J9 (production) do. **`ReclaimSweep` and `OrphanSweep` decide from the shards that a node hosts: they have to ask members before the first learner is dropped, or they free live chunks while the proofs stay green.**
@@ -22563,7 +22639,8 @@ Four tests were missing. The code was right each time:
    *Built (2027-01-02).* `fips` is a feature of all programs now and not of one crate: it links the FIPS module of AWS-LC, names chunks with SHA-256 and refuses `blake3`, leaves out ChaCha20 in TLS and the Kerberos kinds with SHA-1, and a program whose module is not in FIPS mode does not start. In every build the module draws the nonce for wrapped keys. The CI job "FIPS build" tests and builds it, asks the programs what they are, and runs the smoke scenarios with them.
    *Lemmas:* none moves. *Seen:* 466 tests of cryptography, keys and TLS in both builds; 129 smoke scenarios on FIPS servers (their log says nothing at the level that the harness uses, so the programs were asked directly); `make` rc 0 (5,725 + 198 tests, 129 scenarios). *Planted bugs, all caught:* BLAKE3 as the default, the kinds with SHA-1 taken, `blake3` not refused, the feature left out of TLS.
    *The review (adversary, 2027-01-02): one high, three medium, three low; nothing against the normal build.* High: the programs of the FIPS build over the data of a normal cluster started, and named chunks with the other hash from then on, so that equal content was stored again. Each node has the hash on record now (`chunk-names` in its data directory) and does not start with another, in every build. Medium: a build with the feature in `kiseki-crypto` alone called itself a FIPS build and offered ChaCha20 (the program asks its TLS now); the client brought `ring` along; CI did not test the client as the docs build it. Low: no ticket of a real KDC had been taken by a FIPS build. MIT Kerberos on this machine gave out two with SHA-2 for the session (`FIPS=1 tests/mit_kerberos/run.sh`), which are samples of the unit test now. The client and the server run their tests in the FIPS build too, which found one test that stored a key with SHA-1.
-   *Left:* nodes of one cluster do not compare their hashes with each other (the join, step J2, asks the new node); the C and Python libraries do not check the module.
+   *Left:* nodes of one cluster do not compare their hashes with each other (the join, step J2, asks the new node); the C and Python libraries did not check the module, and do since item 3 was built.
+   *After the merge (#719):* full local `make` on its commit: 5,744 and 198 tests, 129 smoke scenarios, rc 0. Two bugs planted by hand in `crates/kiseki-server/src/chunk_names.rs`, both caught: the comparison with the record left out (`a_node_keeps_to_what_it_began_with`), and data without a record taken for SHA-256 (`data_without_a_record_is_not_taken_for_sha256`). They are not among the patch files.
    *On the way:* `a_member_that_was_away_erases_when_it_is_back` failed twice in 14 runs on a full machine, by its limit of 20 s; its siblings took 13 to 21 s then. The limit is raised with the rotation's branch.
 - *`a_repeat_is_judged_too` failed once on main (2027-01-02, after #712), and the test was at fault.* It makes two changes at once while the server does not see what the log took, and expected both in the log. The second to come waits until the server sees the first, so it is not in the log, and the client is told to ask again. With the flush 300 ms later it failed each time with the values of CI. Each change has a cluster of its own now: six runs and the late flush pass, and the planted bug `I-NG18-a-repeat-is-not-judged` is caught by it alone.
 - *A directory's NFSv4 `change` attribute never changes* (`nfs_ops.rs::directory_attrs`; #556). A kernel client goes by it, and so can show an old listing for as long as it likes. Step 1b, a bug.

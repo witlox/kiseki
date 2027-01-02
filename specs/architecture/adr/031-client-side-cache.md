@@ -326,8 +326,9 @@ session establishment, consistent with I-WA18.
 ### 6. Staging API
 
 *Superseded for a mount by §12 K10, which is built (2027-01-01): parts of files in place of chunks, no
-manifest, a socket for the handover, and nothing that can be resumed. The Rust, Python and C interfaces
-below are not built.*
+manifest, a socket for the handover, and nothing that can be resumed. The C and Python libraries stage into
+their own pool (2027-01-02): `kiseki_stage` and `kiseki_release`, and the same as methods of `kiseki.Client`.
+The Rust interface and the two for the status below are not built.*
 
 Client-local operation for pre-populating the cache with a dataset's
 chunks in pinned mode. Pull-based — the client fetches from canonical.
@@ -580,6 +581,11 @@ node after a crash.
 
 ### 10. Configuration surface
 
+*As built (2027-01-02): a mount has the options of §12. C has `KisekiOptions`, Python the parameters of
+`kiseki.Client`: `cache_dir`, `cache_mode`, `cache_max_bytes` and `cache_pool_id`. What they do not say comes
+from `KISEKI_CACHE_DIR`, `KISEKI_CACHE_MODE`, `KISEKI_CACHE_L2_MAX` and `KISEKI_CACHE_POOL_ID`. A mode that is
+unknown is an error.*
+
 | Linkage mode | Configuration mechanism |
 |-------------|----------------------|
 | FUSE mount | Mount options: `-o cache_mode=organic,cache_l2_max=50G,cache_dir=/tmp/kiseki` |
@@ -624,7 +630,7 @@ decided nothing. What the mount has instead is the kernel's page cache, which it
 
 **What it is for.** Data that is read again and does not fit into memory, and data that is fetched before a job starts. What fits into memory
 the kernel keeps already, so for a mount *the kernel is L1*. This section builds L2 for the mount, the policy, and the staging. The C and Python libraries
-have no cache until they have verbs.
+have the same L2 since 2027-01-02, if the program names a directory. They have no L1, as there is no kernel in front of them.
 
 **K1. What is kept.** Parts of one version of a file, not chunks: the key is (namespace, file, version, number of the part). A part is 1 MiB, the last
 one shorter. `Attr.version` is another number for each version of the content, so a part never changes, as a chunk does not. The client holds no
@@ -678,6 +684,7 @@ The directory and all above it must belong to the user of the mount or to root, 
 **K7. The files are sealed.** §1 keeps plaintext. A process that is killed leaves it there, also after a shred, until something wipes it, and an SSD keeps overwritten data (CC-ADV-1, CC-ADV-10). So each file is sealed with AES-256-GCM
 under a key that is only in the memory of the process that has the pool. The tenant, whose pool it is (K8), what the part is (K1) and its length are authenticated. The nonce is a counter under that key. The CRC32 of `I-CC13` stays, before the seal.
 The process writes no core dump, and no other process of the user can read its memory unless the system allows that to root. With a pool it locks its memory, or says in a warning that it may not, and that a swap that is not encrypted can get the key. *This makes I-CC2 and I-CC12 stronger.* What a file on the disk held needs no overwriting then: without the key it says nothing.
+*As built (2027-01-02), in the C and Python libraries:* the program is somebody else's, so the library neither forbids its core dumps nor locks its memory. The page of the key is locked and left out of core dumps, here and in a mount. That is what I-CC2 and I-CC12 rest on. If it cannot be locked, `open` with a cache directory fails, since nobody would read a warning.
 
 `can_serve_chunk_from_cache` decides twice: whether a part that was fetched is kept (did its hash match), and whether one is served (did it open, does its CRC match, has the pool been wiped meanwhile).
 
@@ -689,7 +696,7 @@ A process of the same user that means harm is outside this model: it could as we
 - `--scrub` also cleans a directory that is not safe in the sense of K6. It follows no link, and leaves a directory alone that has anything in it that a pool does not have.
 - Any error of the cache is a miss (`I-CC7`): the read goes to the server. A disk that gives no answer for 2 s is one, and is left alone for 30 s. The end of a mount waits until the files are gone, but no longer than 5 s without one going; what stays is sealed, and the next mount removes it.
 - Files are read, opened and written on at most 16 threads of their own, with at most 256 waiting. Beyond that it is a miss, or the part is not kept.
-- Opening a part takes 0.70 ms on one thread, and eight threads open 6.1 GiB in a second (release build, NVMe, 2026-12-31). A program that reads in steps of 128 KiB has the kernel ask eight times for each part. So the content of the last eight opened parts stays in memory, and goes with the key (K11). A program that reads 4 KiB here and there still has a whole part opened each time.
+- Opening a part takes 0.70 ms on one thread, and eight threads open 6.1 GiB in a second (release build, NVMe, 2026-12-31). A program that reads in steps of 128 KiB has the kernel ask eight times for each part. So the content of the parts that were opened last stays in memory, 8 MiB of it and at most 64 parts (`l1_needs_eviction`), and goes with the key (K11). A program that reads 4 KiB here and there still has a whole part opened each time.
 
 **K9. What is worth keeping.** A part is fetched whole once more than half of it was asked for within the last minute, counted over all reads, if the part before it was read last, or if it is the first part of a file that is read from its start. Else a program that reads 4 KiB here and there would fetch 256 times what it asks for.
 One fetch is under way for each part, and other reads of it wait for that one. The bytes go to the kernel first, and to the disk afterwards, with at most 64 MiB waiting, counted from the start of a fetch; beyond that only what was asked for is fetched, and not kept. After a part found no room, or the disk failed, nothing is fetched whole for 5 s. A file of which a part could not be had within 10 s is left out for as long. The error of a whole part is not told to a program that wanted some bytes of it: they are asked for.
@@ -726,7 +733,7 @@ the caller goes on once all is staged. It runs as the user of the mount, not as 
 
 **Upgrading.** All nodes first, then the first policy: an older node does not know the command and stops its control plane. After a step back nobody knows an "off", so it is not done.
 
-**Not built:** L1 in the library (a mount has the eight parts of K8 and the kernel's pages), a cache for C and Python, the levels below a tenant, a policy for the two times of §7 (options of the mount, as today), use counts in the LRU, a message at a shred (the check every 30 s decides), the counters of §11 in the workflow telemetry, namespaces in TrustedCompute (when there are any, they are a *no* of K4, F-NG5).
+**Not built:** L1 in the library (a mount has the opened parts of K8 and the kernel's pages), the levels below a tenant, a policy for the two times of §7 (options of the mount, as today), use counts in the LRU, a message at a shred (the check every 30 s decides), the counters of §11 in the workflow telemetry, namespaces in TrustedCompute (when there are any, they are a *no* of K4, F-NG5).
 
 **In three parts:** the verb and the policy (server); the pool and the mount; the staging.
 

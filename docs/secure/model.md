@@ -152,7 +152,7 @@ with the feature `fips`. CI tests that build. Each program then
 - **The platform.** The module (certificate 5596) was tested as version 4.0.0 on Amazon Linux 2023 and three processors. Kiseki links
   a later 4.x, and you run it on something else.
 - **The rest.** Nobody has audited Kiseki for it. S3 takes SHA-1 as a checksum of an upload, which protects nothing.
-  The client's cache on disk makes its own nonces too, and the [C and Python libraries](../clients/python-and-c.md) do not check the module when they start.
+  The client's cache on disk makes its own nonces too. The [C and Python libraries](../clients/python-and-c.md) check the module when they open a bucket.
 
 If you need no certificate, the normal build is the better one: the same AES-256-GCM, faster hashing, and
 corrections of AWS-LC arrive sooner.

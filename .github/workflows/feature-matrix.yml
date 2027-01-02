@@ -69,6 +69,11 @@ jobs:
             # builds the crate without the feature. They mount for real, and
             # KISEKI_REQUIRE_FUSE turns "cannot mount here" into a failure.
             cmd: cargo check -p kiseki-client --features fuse --locked && KISEKI_REQUIRE_FUSE=1 cargo test -p kiseki-client --features fuse,native --locked
+          - name: client-libraries
+            # Programs in C, C++ and Python, built against the libraries as a user would and run
+            # against a node with TLS. It needs cc, c++, nm and python3, which the runner has.
+            # The Python module is not linked with a Python, so no development package is needed.
+            cmd: cargo test -p kiseki-client --features ffi --test c_abi_link --test c_library --locked && cargo test -p kiseki-client --features native --test python_library --locked -- --ignored
           - name: server-default
             cmd: cargo check -p kiseki-server --locked
           - name: transport-verbs

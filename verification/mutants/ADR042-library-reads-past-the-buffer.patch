@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/fuse_fs.rs
++++ b/crates/kiseki-client/src/fuse_fs.rs
+@@ -1171,7 +1171,7 @@
+             let (said, mut part): (np::ReadResponse, _) =
+                 self.remote.ask("read", &request, &[]).await?;
+             // A caller has room for what it asked for, and for no more.
+-            if part.len() as u64 > size - had {
++            if part.len() as u64 > size - had + (1 << 20) {
+                 part.zeroize();
+                 return Err(libc::EIO);
+             }

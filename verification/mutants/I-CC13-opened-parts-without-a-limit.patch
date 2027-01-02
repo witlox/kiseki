@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/pool.rs
++++ b/crates/kiseki-client/src/pool.rs
+@@ -161,7 +161,7 @@
+         }
+         let len = |content: &Content| content.len() as u64;
+         let mut bytes: u64 = self.opened.iter().map(|(_, content)| len(content)).sum();
+-        while self.opened.len() >= OPENED || l1_needs_eviction(bytes, len(content), OPENED_BYTES) {
++        while self.opened.len() >= OPENED {
+             let Some((_, first)) = self.opened.pop_front() else {
+                 // It is larger than all that is remembered.
+                 return;

@@ -1,0 +1,10 @@
+--- a/crates/kiseki-client/src/fuse_fs.rs
++++ b/crates/kiseki-client/src/fuse_fs.rs
+@@ -1290,7 +1290,6 @@
+                 unsent.clear();
+             }
+             // Nobody was told that it failed, so it is still to be sent, and to the same place.
+-            Err(libc::EINTR) => {}
+             // Whether it arrived is not known, or it cannot be stored.
+             Err(_) => self.lose(&mut unsent),
+         }

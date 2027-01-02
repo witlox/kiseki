@@ -16,6 +16,7 @@ use super::{
     Part, Pool, Remote, State, UnixListener, Version, PART, TRIES,
 };
 use crate::client_cache_kernel::staging_within_bounds;
+use crate::fuse_fs::goes_on;
 use crate::key_watch::{CacheLimits, PlaintextCache};
 use crate::pool::{answer, check_dir, guard_memory, question, Asks, Dataset, Says};
 use crate::posix::PosixServer;
@@ -49,6 +50,10 @@ pub enum NotStaged {
     Changes(String),
     /// An errno of a file.
     Failed(String, i32),
+    /// Whoever asked gave it less time.
+    TooSlow,
+    /// Whoever asked does not want it any more.
+    Stopped,
     /// The tenant's key, or the policy.
     Dropped,
 }
@@ -67,13 +72,15 @@ impl std::fmt::Display for NotStaged {
                  files and as many directories"
             ),
             Self::NoRoom => f.write_str(
-                "there is no room: in the cache, whose size --cache-max and the policy limit, or \
+                "there is no room: in the cache, whose size its options and the policy limit, or \
                  on its disk",
             ),
             Self::Changes(path) => write!(f, "{path:?} is being written"),
             Self::Failed(path, e) => {
                 write!(f, "{path:?}: {}", std::io::Error::from_raw_os_error(*e))
             }
+            Self::TooSlow => f.write_str("it took longer than it was given"),
+            Self::Stopped => f.write_str("it was stopped"),
             Self::Dropped => f.write_str(
                 "the cache was dropped: the tenant's key is gone or was not confirmed, or it may \
                  not be kept any more",
@@ -111,13 +118,60 @@ impl DiskCache {
     /// this path before and is not there any more goes.
     pub(crate) async fn stage(&self, path: &str) -> Result<(), NotStaged> {
         let _one = self.0.staging.lock().await;
-        self.stage_one(path).await
+        let stop = std::future::pending();
+        self.stage_one(path, Duration::MAX, stop).await
+    }
+
+    /// The same for a program that reads from this cache itself, and may be the first thing that it
+    /// asks for. Nothing of it stays if it takes longer than `within`, or if `stop` is done first.
+    #[cfg_attr(not(feature = "native"), allow(dead_code))]
+    pub(crate) async fn stage_here(
+        &self,
+        path: &str,
+        within: Duration,
+        stop: impl Future<Output = ()>,
+    ) -> Result<(), NotStaged> {
+        tokio::pin!(stop);
+        let began = Instant::now();
+        let first = async {
+            self.begin().await?;
+            Ok(self.0.staging.lock().await)
+        };
+        let _one = tokio::select! {
+            first = tokio::time::timeout(within, first) => {
+                first.unwrap_or(Err(NotStaged::TooSlow))?
+            }
+            () = &mut stop => return Err(NotStaged::Stopped),
+        };
+        let left = within.saturating_sub(began.elapsed());
+        self.stage_one(path, left, stop).await
+    }
+
+    /// Gives up what was staged with this path. `false`: nothing was.
+    ///
+    /// # Errors
+    /// Why not now.
+    #[cfg_attr(not(feature = "native"), allow(dead_code))]
+    pub(crate) fn release_here(&self, path: &str) -> Result<bool, String> {
+        let pool = self.0.state.lock().pool.clone();
+        let Some(pool) = pool else { return Ok(false) };
+        match self.release(&pool, Some(path)) {
+            Says::NoSuch => Ok(false),
+            Says::Refused(why) => Err(why),
+            Says::Staged(_) | Says::HandedOver(..) => Ok(true),
+        }
     }
 
     /// With `staging` locked.
-    async fn stage_one(&self, path: &str) -> Result<(), NotStaged> {
+    async fn stage_one(
+        &self,
+        path: &str,
+        within: Duration,
+        stop: impl Future<Output = ()>,
+    ) -> Result<(), NotStaged> {
         let (pool, is_allowed) = self.stages_into()?;
-        let staged = self.fetch_below(&pool, path, is_allowed).await;
+        let staged = self.fetch_below(&pool, path, is_allowed, within, stop);
+        let staged = staged.await;
         let (staged, result) = match staged {
             Ok(dataset) => (Some(dataset), Ok(())),
             Err(e) => (None, Err(e)),
@@ -146,13 +200,23 @@ impl DiskCache {
         pool: &Arc<Pool>,
         path: &str,
         is_allowed: bool,
+        within: Duration,
+        stop: impl Future<Output = ()>,
     ) -> Result<Dataset, NotStaged> {
         if !staging_within_bounds(is_allowed, 0, MOST_LEVELS, 0, MOST_FILES) {
             return Err(NotStaged::NotAllowed);
         }
-        let found = self.files_below(path, is_allowed).await?;
         let parts = Arc::new(Semaphore::new(AT_ONCE));
-        let fetched = self.fetch_files(pool, path, found, &parts).await;
+        let fetched = async {
+            let found = self.files_below(path, is_allowed).await?;
+            self.fetch_files(pool, path, found, &parts).await
+        };
+        let fetched = tokio::select! {
+            fetched = tokio::time::timeout(within, fetched) => {
+                fetched.unwrap_or(Err(NotStaged::TooSlow))
+            }
+            () = stop => Err(NotStaged::Stopped),
+        };
         // What was given up may still be writing a part, which nobody would release.
         let all = u32::try_from(AT_ONCE).unwrap_or(u32::MAX);
         drop(parts.acquire_many(all).await);
@@ -272,10 +336,7 @@ impl DiskCache {
             };
             let asked = self.0.remote.ask("read_dir", &request, &[]);
             let (part, _): (np::ReadDirResponse, _) = asked.await?;
-            let more = part.more && !part.entries.is_empty();
-            if let Some(last) = part.entries.last() {
-                after.clone_from(&last.name);
-            }
+            let more = goes_on(&part, &mut after)?;
             let entries = part.entries.into_iter();
             names.extend(entries.filter_map(|entry| Some((entry.name, entry.node?))));
             if !more || names.len() as u64 > MOST_NAMES {
@@ -571,7 +632,11 @@ impl DiskCache {
         let _one = self.0.staging.blocking_lock();
         let staged = self.0.state.lock().staged.clone();
         for dataset in staged {
-            if let Err(e) = self.0.rt.block_on(self.stage_one(&dataset.path)) {
+            if let Err(e) = self.0.rt.block_on(self.stage_one(
+                &dataset.path,
+                Duration::MAX,
+                std::future::pending(),
+            )) {
                 return Says::Refused(format!("{:?} is as it was: {e}", dataset.path));
             }
         }

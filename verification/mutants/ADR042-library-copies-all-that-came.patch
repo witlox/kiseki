@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/ffi.rs
++++ b/crates/kiseki-client/src/ffi.rs
+@@ -395,7 +395,7 @@
+ /// # Safety
+ /// `buf` has room for `len` bytes, and `part` is somewhere else.
+ unsafe fn copy_into((buf, len): (*mut u8, usize), at: usize, part: &[u8]) {
+-    let part = &part[..part.len().min(len.saturating_sub(at))];
++    let _ = len;
+     if !part.is_empty() {
+         // SAFETY: `at + part.len()` is at most `len`, and the caller says the rest.
+         unsafe { std::ptr::copy_nonoverlapping(part.as_ptr(), buf.add(at), part.len()) };

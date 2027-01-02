@@ -143,5 +143,7 @@ A signal ends the staging program, and all that it staged goes. If a pool in the
 later, nobody is told at that moment: the mount that asks for it says in its log that it is not to be
 had, and reads from the server.
 
-The [Python and C libraries](python-and-c.md) have a cache of their own, which has nothing to do
-with this one and which nothing fills.
+The [Python and C libraries](python-and-c.md) have the same cache if they are given a directory for it.
+They can stage into it themselves, or take the pool that `kiseki-client stage` has made. They keep the
+cache's key locked in memory and out of core dumps, and leave the rest of the program's memory as it is
+([what a core dump can contain](python-and-c.md#what-to-connect-with)).

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/files.rs
++++ b/crates/kiseki-client/src/files.rs
+@@ -276,7 +276,7 @@
+             }
+             // It starts threads of its own.
+             let _quiet = Quiet::of_all();
+-            let made = fs.with_cache_in_a_library(cache);
++            let made = fs.with_cache(cache);
+             fs = made.map_err(|e| match Failure::of_io("the cache directory", &e) {
+                 // What is wrong with it, and not that something is not connected.
+                 Failure { errno, why } if errno == libc::ENOTCONN => {

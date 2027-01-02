@@ -75,6 +75,8 @@ pub struct TokenFile {
     file: PathBuf,
     now: RwLock<Arc<Token>>,
     turn: AtomicU64,
+    /// Why the file could not be used when it was read last.
+    wrong: RwLock<Option<String>>,
 }
 
 /// Without the token.
@@ -109,6 +111,7 @@ impl TokenFile {
             file,
             now: RwLock::new(Arc::new(token)),
             turn: AtomicU64::new(1),
+            wrong: RwLock::default(),
         });
         let held = Arc::downgrade(&opened);
         tokio::spawn(async move {
@@ -119,7 +122,12 @@ impl TokenFile {
                     return;
                 };
                 // One that hangs keeps one thread, and the old token stays.
-                let again = tokio::task::spawn_blocking(move || held.read_again()).await;
+                let again = move || {
+                    let again = held.read_again();
+                    *held.wrong.write() = again.clone().err();
+                    again
+                };
+                let again = tokio::task::spawn_blocking(again).await;
                 let wrong = again.unwrap_or_else(|_| Err("reading it failed".to_owned()));
                 let wrong = wrong.err();
                 if let Some(why) = wrong.as_ref().filter(|_| wrong != last) {
@@ -139,6 +147,11 @@ impl TokenFile {
     /// The turn of [`Self::now`].
     pub(crate) fn turn(&self) -> u64 {
         self.turn.load(Ordering::Acquire)
+    }
+
+    /// Why there is no newer one than [`Self::now`], if the file was read and is no good.
+    pub(crate) fn wrong(&self) -> Option<String> {
+        self.wrong.read().clone()
     }
 
     fn read_again(&self) -> Result<(), String> {
@@ -182,6 +195,7 @@ pub(crate) mod tests {
             file: PathBuf::from("token"),
             now: RwLock::new(Arc::new(Token::of(text.as_bytes(), 1).ok().unwrap())),
             turn: AtomicU64::new(1),
+            wrong: RwLock::default(),
         }
     }
 

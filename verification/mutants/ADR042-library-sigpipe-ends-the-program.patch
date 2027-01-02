@@ -1,0 +1,14 @@
+--- a/crates/kiseki-client/src/quiet.rs
++++ b/crates/kiseki-client/src/quiet.rs
+@@ -62,7 +62,10 @@
+ impl Quiet {
+     /// For a call into the library: no `SIGPIPE`. Ctrl-C and the like come as always.
+     pub(crate) fn of_broken_pipes() -> Self {
+-        Self::of(&pipe())
++        let mut nothing = pipe();
++        // SAFETY: it is a set.
++        unsafe { libc::sigemptyset(&raw mut nothing) };
++        Self::of(&nothing)
+     }
+ 
+     /// While threads are started, which inherit this: the program's signals are for its own threads.

@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use kiseki_client::disk_cache::{CacheOptions, Ended, Source, Stager};
 use kiseki_client::pool::{ask, pools, Asks, Dataset, Says};
-use kiseki_common::ids::NamespaceId;
+use kiseki_client::posix::namespace_of;
 
 use super::{bytes_of, format_bytes, stopped, Cluster};
 
@@ -187,11 +187,7 @@ fn fetch(stage: Stage) -> Result<(), String> {
     let source = Source {
         server: Arc::new(server),
         tenant,
-        // The rule by which the S3 gateway names a bucket.
-        namespace: NamespaceId(uuid::Uuid::new_v5(
-            &uuid::Uuid::NAMESPACE_DNS,
-            stage.bucket.as_bytes(),
-        )),
+        namespace: namespace_of(&stage.bucket),
     };
     let options = CacheOptions {
         dir: stage.dir,

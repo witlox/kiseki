@@ -465,7 +465,8 @@ fn a_part_whose_crc_is_wrong_is_a_miss() {
     let len = text.len();
     text.extend_from_slice(&[0; TRAILER]);
     let bound = there.pool.bound(&this, len);
-    let sealed = Aead::new().seal_with_nonce(&key.bytes, Key::nonce(number), &text, &bound);
+    let sealed =
+        Aead::new().seal_with_nonce(key.bytes.as_zeroizing(), Key::nonce(number), &text, &bound);
     let file = there.files().pop().unwrap();
     std::fs::write(file, sealed.unwrap()).unwrap();
     assert!(there.pool.serve(&this).is_none());
@@ -485,12 +486,34 @@ fn half_a_part_is_none() {
     assert!(there.keep(part(1, 1, 0), false));
 }
 
+/// What is remembered is as much as it may be and no more, whether it is many small parts or a few.
+#[test]
+fn the_opened_parts_take_no_more_memory_than_they_may() {
+    let mut index = Index::default();
+    let mut remember = |number: u64, len: u64| {
+        let content = Arc::new(Zeroizing::new(vec![0; usize::try_from(len).unwrap()]));
+        index.remember(part(1, 1, number), &content);
+        let bytes: usize = index.opened.iter().map(|(_, content)| content.len()).sum();
+        (index.opened.len(), bytes as u64)
+    };
+    for number in 0..100 {
+        let n = (number + 1).min(64);
+        assert_eq!(remember(number, 10), (usize::try_from(n).unwrap(), 10 * n));
+    }
+    for number in 100..120 {
+        let (_, bytes) = remember(number, PART);
+        assert!(bytes <= OPENED_BYTES, "{bytes}");
+    }
+    assert_eq!(remember(120, PART), (8, OPENED_BYTES));
+    assert_eq!(remember(121, 1), (8, 7 * PART + 1));
+}
+
 /// Who reads on in small steps does not have the same part opened each time. What is remembered is
 /// not much, and goes with the key.
 #[test]
 fn the_last_parts_are_not_opened_again() {
     let there = there(1 << 30);
-    let last = OPENED as u64;
+    let last = 64;
     for number in 0..=last {
         assert!(there.keep(part(1, 1, number), false));
         assert!(there.pool.serve(&part(1, 1, number)).is_some());
@@ -508,4 +531,27 @@ fn the_last_parts_are_not_opened_again() {
     there.pool.wipe();
     assert_eq!(one.strong_count(), 0);
     assert!(there.pool.serve(&part(1, 1, 1)).is_none());
+}
+
+/// `I-CC2`: the key stays out of a swap and of core dumps whatever program has the pool.
+#[test]
+fn the_page_of_the_key_is_locked_and_in_no_core_dump() {
+    let there = there(1 << 30);
+    let key = there.pool.key.read().clone().unwrap();
+    let at = key.bytes.as_bytes().as_ptr() as usize;
+    let maps = std::fs::read_to_string("/proc/self/smaps").unwrap();
+    let mut is_in = false;
+    let flags = maps.lines().find_map(|line| {
+        let range = line
+            .split(' ')
+            .next()
+            .and_then(|range| range.split_once('-'));
+        let hex = |text| usize::from_str_radix(text, 16).ok();
+        if let Some((Some(from), Some(to))) = range.map(|(from, to)| (hex(from), hex(to))) {
+            is_in = (from..to).contains(&at);
+        }
+        line.strip_prefix("VmFlags:").filter(|_| is_in)
+    });
+    let flags: Vec<_> = flags.unwrap().split_whitespace().collect();
+    assert!(flags.contains(&"lo") && flags.contains(&"dd"), "{flags:?}");
 }

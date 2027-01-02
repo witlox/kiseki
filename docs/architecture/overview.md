@@ -58,7 +58,7 @@ map is
 | `kiseki-view` | View Materialization: stream processors, MVCC pins |
 | `kiseki-gateway` | Protocol Gateway: NFS, pNFS (ADR-038), S3, native data service (ADR-042) |
 | `kiseki-fuse-sys`, `kiseki-fuse` | FUSE bindings and session (ADR-043) |
-| `kiseki-client` | Native Client: FUSE mount, cache (ADR-031). Its C and Python libraries [read and write no objects yet](../clients/python-and-c.md) |
+| `kiseki-client` | Native Client: FUSE mount, cache (ADR-031). [C and Python libraries](../clients/python-and-c.md) of the same files |
 | `kiseki-keymanager` | System key manager (ADR-007) |
 | `kiseki-audit` | Append-only audit log, replicated (ADR-009) |
 | `kiseki-advisory` | Workflow advisory runtime (ADR-020, ADR-021) |

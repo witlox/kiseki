@@ -19,9 +19,9 @@ crate-type = ["lib", "cdylib"]
 
 [features]
 default = []
-ffi = []
+ffi = ["native"]
 fuse = ["dep:kiseki-fuse"]
-python = ["pyo3"]
+python = ["native", "dep:pyo3"]
 # The FIPS build of `kiseki-client` (`kiseki_crypto::approved`).
 fips = ["kiseki-crypto/fips", "kiseki-transport/fips", "rustls?/fips"]
 # Network attachment of FUSE/POSIX path to a running kiseki cluster.
@@ -81,7 +81,8 @@ kiseki-fuse = { workspace = true, optional = true }
 libc = { workspace = true }
 crc32fast = "1.5"
 rustix = { version = "1.1.6", features = ["event", "fs", "mm", "net", "process", "stdio"] }
-pyo3 = { version = "0.30", optional = true }
+# For every Python from 3.9 on, and not linked with one: the interpreter that loads it is there.
+pyo3 = { version = "0.30", features = ["abi3-py39", "extension-module"], optional = true }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-manual-roots-no-provider", "http2"], optional = true }
 serde = { version = "1", features = ["derive"] }
 tokio = { workspace = true }
@@ -97,12 +98,16 @@ name = "kiseki-client"
 path = "src/bin/kiseki_client.rs"
 
 [[test]]
-name = "native_abi"
+name = "c_abi_link"
 required-features = ["ffi"]
 
 [[test]]
-name = "c_abi_link"
+name = "c_library"
 required-features = ["ffi"]
+
+[[test]]
+name = "python_library"
+required-features = ["native"]
 
 [[test]]
 name = "per_peer_cap_collision"

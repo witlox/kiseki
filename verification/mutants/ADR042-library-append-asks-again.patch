@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/fuse_fs.rs
++++ b/crates/kiseki-client/src/fuse_fs.rs
+@@ -1227,7 +1227,7 @@
+                 Some(stored) => stored,
+                 None => self.wait(self.attr_to_store(node))?.size,
+             };
+-            unsent.stored = Some(stored);
++            unsent.stored = None;
+             stored.max(unsent.end())
+         };
+         let end = at.checked_add(data.len() as u64).ok_or(libc::EFBIG)?;

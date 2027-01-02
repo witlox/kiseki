@@ -17,12 +17,13 @@ use kiseki_client::client_cache_kernel::{
     CACHE_MODE_BYPASS, CACHE_MODE_ORGANIC, CACHE_MODE_PINNED,
 };
 
+#[cfg(feature = "native")]
+use kiseki_client::cluster::{connected, tls_and_tenant, WITHOUT_CERTIFICATE};
 #[cfg(all(feature = "fuse", feature = "native"))]
 use kiseki_client::disk_cache::CacheOptions;
 #[cfg(feature = "native")]
 use kiseki_client::native_remote::NativeRemoteGateway;
-#[cfg(feature = "native")]
-use kiseki_client::tls_files::TlsFiles;
+use kiseki_client::posix::namespace_of;
 #[cfg(feature = "native")]
 use kiseki_client::token_file::TokenFile;
 use kiseki_common::ids::OrgId;
@@ -34,7 +35,9 @@ mod get;
 #[path = "client/stage.rs"]
 mod stage;
 
-/// I-CC12: nothing that a tenant wrote or read stays in freed memory.
+/// I-CC12: nothing that a tenant wrote or read stays in freed memory. Built with one of the
+/// libraries, the crate brings it.
+#[cfg(not(any(feature = "ffi", feature = "python")))]
 #[global_allocator]
 static ALLOC: kiseki_client::overwriting_alloc::Overwriting<std::alloc::System> =
     kiseki_client::overwriting_alloc::Overwriting(std::alloc::System);
@@ -279,37 +282,6 @@ fn unmountable(endpoint: Option<&str>) -> Option<String> {
     None
 }
 
-/// What to connect with, and the tenant to mount: the certificate's, or
-/// `without` one the bootstrap tenant.
-#[cfg(feature = "native")]
-fn tls_and_tenant(
-    ca: Option<PathBuf>,
-    cert: Option<PathBuf>,
-    key: Option<PathBuf>,
-    without: OrgId,
-) -> Result<(Option<TlsFiles>, OrgId), String> {
-    let files = TlsFiles::of(ca, cert, key)?;
-    let tenant = files.as_ref().map_or(Ok(without), TlsFiles::tenant);
-    Ok((files, tenant.map_err(|e| e.to_string())?))
-}
-
-/// A pool of connections to `addr`, if that server answers on them.
-#[cfg(feature = "native")]
-async fn connected(
-    addr: String,
-    tls: Option<TlsFiles>,
-    tenant: OrgId,
-    pool: usize,
-    tokens: Option<std::sync::Arc<TokenFile>>,
-) -> std::io::Result<NativeRemoteGateway> {
-    let gw = match tls {
-        Some(files) => NativeRemoteGateway::connect_tls(addr, files, tenant, pool, tokens).await?,
-        None => NativeRemoteGateway::connect_plaintext(addr, pool).await?,
-    };
-    gw.accepted(tenant).await?;
-    Ok(gw)
-}
-
 /// The cluster, and with what a command connects to it.
 #[cfg(feature = "native")]
 struct Cluster {
@@ -368,8 +340,7 @@ impl Cluster {
             .ok_or("--endpoint kiseki://HOST:PORT is missing")?;
         let addr = endpoint.strip_prefix("kiseki://");
         let addr = addr.ok_or("--endpoint takes kiseki://HOST:PORT")?;
-        let without = OrgId(uuid::Uuid::from_u128(1));
-        let (tls, tenant) = tls_and_tenant(self.ca, self.cert, self.key, without)?;
+        let (tls, tenant) = tls_and_tenant(self.ca, self.cert, self.key, WITHOUT_CERTIFICATE)?;
         if self.token.is_some() && tls.is_none() {
             return Err("--token-file needs TLS: whoever sees a token can use it".into());
         }
@@ -489,10 +460,7 @@ fn rights(args: &[String]) -> Result<String, String> {
         ["group", path, who] => (Step::Group(who.into()), path),
         _ => return Err("takes show, set, apply, owner or group; see kiseki-client help".into()),
     };
-    let namespace = kiseki_common::ids::NamespaceId(uuid::Uuid::new_v5(
-        &uuid::Uuid::NAMESPACE_DNS,
-        bucket.as_bytes(),
-    ));
+    let namespace = namespace_of(&bucket);
     let runtime = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
     runtime.block_on(async {
         let (server, tenant) = cluster.connected().await?;
@@ -704,11 +672,7 @@ fn handle_mount(args: &[String]) {
     }
     #[cfg(not(all(feature = "fuse", feature = "native")))]
     let _ = (ca, cert, key, token);
-    // The rule by which the S3 gateway names a bucket.
-    let namespace = kiseki_common::ids::NamespaceId(uuid::Uuid::new_v5(
-        &uuid::Uuid::NAMESPACE_DNS,
-        bucket.as_bytes(),
-    ));
+    let namespace = namespace_of(&bucket);
 
     // Before anything is unmounted for this mount.
     #[cfg(feature = "fuse")]

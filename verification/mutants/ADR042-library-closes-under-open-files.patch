@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/files.rs
++++ b/crates/kiseki-client/src/files.rs
+@@ -374,7 +374,7 @@
+     pub fn close(&self) -> Result<(), Failure> {
+         self.is_forked()?;
+         let mut opened = self.opened.lock();
+-        if opened.files > 0 {
++        if opened.files > usize::MAX - 1 {
+             let why = format!("{} files are open: close them first", opened.files);
+             return Err(Failure::new(libc::EBUSY, why));
+         }

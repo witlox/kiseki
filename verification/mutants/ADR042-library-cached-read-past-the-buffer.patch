@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/posix.rs
++++ b/crates/kiseki-client/src/posix.rs
+@@ -353,7 +353,7 @@
+             Err((e, _)) => return Err(NoVersion::Errno(errno(e))),
+         };
+         let data = Zeroizing::new(data);
+-        if data.len() as u64 > length {
++        if data.len() as u64 > u64::MAX - length {
+             return Err(NoVersion::Errno(libc::EIO));
+         }
+         let size = said.size;

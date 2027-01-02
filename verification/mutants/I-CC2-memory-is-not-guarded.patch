@@ -1,10 +1,10 @@
 --- a/crates/kiseki-client/src/fuse_fs.rs
 +++ b/crates/kiseki-client/src/fuse_fs.rs
-@@ -548,7 +548,6 @@
-     #[cfg(target_os = "linux")]
-     pub fn with_cache(mut self, options: CacheOptions) -> std::io::Result<Self> {
+@@ -560,7 +560,6 @@
+     pub fn with_cache(self, options: CacheOptions) -> std::io::Result<Self> {
          crate::pool::check_dir(&options.dir)?;
+         // First, so that it holds for the threads, too. There is a key later.
 -        crate::pool::guard_memory();
-         let cache = DiskCache::new(self.remote.clone(), self.rt.clone(), options)?;
-         self.cache = Some(cache);
-         Ok(self)
+         self.with_cache_in_a_library(options)
+     }
+ 

@@ -25,6 +25,7 @@ use zeroize::Zeroize as _;
 
 #[cfg(target_os = "linux")]
 use crate::disk_cache::{Asking, CacheOptions, DiskCache, OfFile};
+use crate::interrupt::or_interrupted;
 use crate::posix::{Embedded, PosixServer, Remote};
 use crate::versions::{next_question, Handle, Question, Version, Versions};
 
@@ -508,6 +509,16 @@ impl KisekiFuse {
         })
         .join()
         .expect("FUSE runtime thread panicked");
+        Self::on(server, tenant, namespace, rt)
+    }
+
+    /// The same. `rt` runs the calls to the server, and has to outlive this.
+    pub(crate) fn on(
+        server: impl PosixServer,
+        tenant: OrgId,
+        namespace: NamespaceId,
+        rt: tokio::runtime::Handle,
+    ) -> Self {
         let root = Known {
             node: NodeId::ROOT,
             lookups: 1,
@@ -546,15 +557,31 @@ impl KisekiFuse {
     /// # Errors
     /// No pool can be made in the directory, or the threads for it cannot be started.
     #[cfg(target_os = "linux")]
-    pub fn with_cache(mut self, options: CacheOptions) -> std::io::Result<Self> {
+    pub fn with_cache(self, options: CacheOptions) -> std::io::Result<Self> {
         crate::pool::check_dir(&options.dir)?;
+        // First, so that it holds for the threads, too. There is a key later.
         crate::pool::guard_memory();
+        self.with_cache_in_a_library(options)
+    }
+
+    /// The same inside a program that is not ours, whose core dumps and memory are its own affair.
+    /// The cache's key is locked and left out of core dumps in any case.
+    ///
+    /// # Errors
+    /// As [`Self::with_cache`].
+    #[cfg(target_os = "linux")]
+    pub(crate) fn with_cache_in_a_library(
+        mut self,
+        options: CacheOptions,
+    ) -> std::io::Result<Self> {
+        crate::pool::check_dir(&options.dir)?;
         let cache = DiskCache::new(self.remote.clone(), self.rt.clone(), options)?;
         self.cache = Some(cache);
         Ok(self)
     }
 
-    #[cfg(all(target_os = "linux", feature = "fuse"))]
+    #[cfg(target_os = "linux")]
+    #[cfg_attr(not(feature = "fuse"), allow(dead_code))]
     pub(crate) fn cache(&self) -> Option<&DiskCache> {
         self.cache.as_ref()
     }
@@ -760,6 +787,13 @@ impl KisekiFuse {
         Ok(attr_of(ino, node, attr, end))
     }
 
+    /// How many nodes are known, the root among them.
+    #[cfg(test)]
+    #[cfg_attr(not(feature = "native"), allow(dead_code))]
+    pub(crate) fn known(&self) -> usize {
+        self.nodes().known.len()
+    }
+
     /// The kernel has forgotten `lookups` of the answers that gave it `ino`.
     pub(crate) fn forget(&self, ino: Ino, lookups: u64) {
         let mut nodes = self.nodes();
@@ -784,13 +818,13 @@ impl KisekiFuse {
 
     /// Wait for a call to the server; `EIO` as soon as the gate closes.
     fn wait<T>(&self, f: impl std::future::Future<Output = Result<T, i32>>) -> Result<T, i32> {
-        let f = self.gate.run(f);
+        let f = self.gate.run(or_interrupted(f));
         let done = if tokio::runtime::Handle::try_current().is_ok() {
             tokio::task::block_in_place(|| self.rt.block_on(f))
         } else {
             self.rt.block_on(f)
         };
-        done?
+        done??
     }
 
     /// Ask the server for something without content.
@@ -1136,6 +1170,11 @@ impl KisekiFuse {
             };
             let (said, mut part): (np::ReadResponse, _) =
                 self.remote.ask("read", &request, &[]).await?;
+            // A caller has room for what it asked for, and for no more.
+            if part.len() as u64 > size - had {
+                part.zeroize();
+                return Err(libc::EIO);
+            }
             if data.is_empty() {
                 *data = part;
             } else {
@@ -1163,6 +1202,17 @@ impl KisekiFuse {
         data: &[u8],
     ) -> Result<u32, i32> {
         let written = u32::try_from(data.len()).map_err(|_| libc::EINVAL)?;
+        self.write_to(ino, losses, at, data).map(|_| written)
+    }
+
+    /// The same. Returns where what was written ends.
+    pub(crate) fn write_to(
+        &self,
+        ino: Ino,
+        losses: u64,
+        at: Option<u64>,
+        data: &[u8],
+    ) -> Result<u64, i32> {
         let (node, unsent) = self.file(ino)?;
         let mut unsent = unsent.lock();
         // With the file locked: a wipe closes the gate and then locks it.
@@ -1180,11 +1230,11 @@ impl KisekiFuse {
             unsent.stored = Some(stored);
             stored.max(unsent.end())
         };
-        at.checked_add(data.len() as u64).ok_or(libc::EFBIG)?;
+        let end = at.checked_add(data.len() as u64).ok_or(libc::EFBIG)?;
         if !data.is_empty() {
             unsent.put(at, data);
         }
-        Ok(written)
+        Ok(end)
     }
 
     /// What the server says about a file.
@@ -1239,6 +1289,8 @@ impl KisekiFuse {
                 written.sent.store(count, Ordering::SeqCst);
                 unsent.clear();
             }
+            // Nobody was told that it failed, so it is still to be sent, and to the same place.
+            Err(libc::EINTR) => {}
             // Whether it arrived is not known, or it cannot be stored.
             Err(_) => self.lose(&mut unsent),
         }
@@ -1490,10 +1542,7 @@ impl KisekiFuse {
                 after: after.clone(),
             };
             let part: np::ReadDirResponse = self.ask("read_dir", &request)?;
-            if let Some(last) = part.entries.last() {
-                after.clone_from(&last.name);
-            }
-            let more = part.more && !part.entries.is_empty();
+            let more = goes_on(&part, &mut after)?;
             let part = part.entries.into_iter().filter_map(|entry| {
                 let node = NodeId::read(entry.node.as_ref()?)?;
                 Some(DirEntry {
@@ -1706,9 +1755,31 @@ impl KisekiFuse {
             node: Some(node.proto()),
         };
         let answer: np::ReadlinkResponse = self.ask("readlink", &request)?;
+        if answer.target.len() > LONGEST_TARGET {
+            return Err(libc::EIO);
+        }
         Ok(answer.target)
     }
 }
+
+/// Whether there is more of a listing, whose last name so far is `after`. The names go up, so a
+/// listing ends, and each is one that a file can have: a program may put it into a path of its own.
+///
+/// # Errors
+/// `EIO`: the node does not keep to that.
+pub(crate) fn goes_on(part: &np::ReadDirResponse, after: &mut String) -> Result<bool, i32> {
+    for entry in &part.entries {
+        let is_name = !["", ".", ".."].contains(&entry.name.as_str());
+        if !is_name || entry.name.contains(['/', '\0']) || entry.name <= *after {
+            return Err(libc::EIO);
+        }
+        after.clone_from(&entry.name);
+    }
+    Ok(part.more && !part.entries.is_empty())
+}
+
+/// `PATH_MAX`, which the kernel has room for. The server makes none that is longer.
+const LONGEST_TARGET: usize = 4096;
 
 fn nanos_now() -> u64 {
     let now = std::time::UNIX_EPOCH.elapsed().unwrap_or_default();

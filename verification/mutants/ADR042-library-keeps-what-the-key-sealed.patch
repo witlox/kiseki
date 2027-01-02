@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/files.rs
++++ b/crates/kiseki-client/src/files.rs
+@@ -133,8 +133,6 @@
+     fn wipe(&self, destroyed: bool) {
+         self.is_destroyed.fetch_or(destroyed, Ordering::SeqCst);
+         // In this order: no new plaintext, then what is here.
+-        self.fs.gate().set_closed(true);
+-        self.fs.wipe();
+         self.fs.let_go();
+     }
+ 
