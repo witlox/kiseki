@@ -2806,6 +2806,8 @@ const fn forwardable(cmd: &crate::cluster_control::ControlCommand) -> bool {
         // for a person (ADR-047 R3-13).
         | C::ProposeForcedRemoval { .. }
         | C::AnswerForcedRemoval { .. }
+        // So is the name of a tenant, with its tags (ADR-025).
+        | C::CreateOrganization { .. }
         // Tags and read bounds are set at the leader, by an admin.
         | C::RecordTenantTags { .. }
         | C::SetReadStaleness { .. } => false,
@@ -2858,6 +2860,10 @@ pub(crate) fn refused_by_control_plane(
         ))),
         R::NamespaceExists { namespace_id } => Err(Status::already_exists(format!(
             "{op}: namespace {namespace_id} already exists"
+        ))),
+        // It names neither the name nor whose it is.
+        R::OrganizationExists => Err(Status::already_exists(format!(
+            "{op}: another organization has this name; nothing was created"
         ))),
         R::HoldExists { hold_id } => Err(Status::already_exists(format!(
             "{op}: another hold has the id {hold_id:?}; nothing was changed"
@@ -6988,6 +6994,14 @@ mod tests {
                 false,
             ),
             (
+                C::CreateOrganization {
+                    tenant_id: OrgId(uuid::Uuid::from_u128(1)),
+                    name: kiseki_control::organizations::OrganizationName::new("a".into()),
+                    tags: Vec::new(),
+                },
+                false,
+            ),
+            (
                 C::SetAdvisoryPolicy {
                     tenant: None,
                     change: kiseki_control::advisory_policy::Change::Amounts(Vec::new()),
@@ -7036,7 +7050,7 @@ mod tests {
                 true,
             ),
         ];
-        assert_eq!(table.len(), 43, "one row per ControlCommand variant");
+        assert_eq!(table.len(), 44, "one row per ControlCommand variant");
         // The Raft log is postcard: a variant is its position, so a moved one
         // misreads every entry written before.
         let mut positions: Vec<(u8, String)> = table
@@ -7092,6 +7106,7 @@ mod tests {
             "SetCachePolicy",
             "RecordKeyShare",
             "SetCryptoBoundary",
+            "CreateOrganization",
         ];
         let want: Vec<(u8, String)> = (0u8..).zip(want.map(str::to_owned)).collect();
         assert_eq!(positions, want);

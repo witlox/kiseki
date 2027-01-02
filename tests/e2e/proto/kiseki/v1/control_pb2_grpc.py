@@ -41,16 +41,6 @@ class ControlServiceStub(object):
                 request_serializer=kiseki_dot_v1_dot_control__pb2.CreateOrganizationRequest.SerializeToString,
                 response_deserializer=kiseki_dot_v1_dot_control__pb2.CreateOrganizationResponse.FromString,
                 _registered_method=True)
-        self.CreateProject = channel.unary_unary(
-                '/kiseki.v1.ControlService/CreateProject',
-                request_serializer=kiseki_dot_v1_dot_control__pb2.CreateProjectRequest.SerializeToString,
-                response_deserializer=kiseki_dot_v1_dot_control__pb2.CreateProjectResponse.FromString,
-                _registered_method=True)
-        self.CreateWorkload = channel.unary_unary(
-                '/kiseki.v1.ControlService/CreateWorkload',
-                request_serializer=kiseki_dot_v1_dot_control__pb2.CreateWorkloadRequest.SerializeToString,
-                response_deserializer=kiseki_dot_v1_dot_control__pb2.CreateWorkloadResponse.FromString,
-                _registered_method=True)
         self.GetOrganization = channel.unary_unary(
                 '/kiseki.v1.ControlService/GetOrganization',
                 request_serializer=kiseki_dot_v1_dot_control__pb2.GetOrganizationRequest.SerializeToString,
@@ -61,10 +51,20 @@ class ControlServiceStub(object):
                 request_serializer=kiseki_dot_v1_dot_control__pb2.ListOrganizationsRequest.SerializeToString,
                 response_deserializer=kiseki_dot_v1_dot_control__pb2.ListOrganizationsResponse.FromString,
                 _registered_method=True)
-        self.CreateNamespace = channel.unary_unary(
-                '/kiseki.v1.ControlService/CreateNamespace',
-                request_serializer=kiseki_dot_v1_dot_control__pb2.CreateNamespaceRequest.SerializeToString,
-                response_deserializer=kiseki_dot_v1_dot_control__pb2.CreateNamespaceResponse.FromString,
+        self.CreateProject = channel.unary_unary(
+                '/kiseki.v1.ControlService/CreateProject',
+                request_serializer=kiseki_dot_v1_dot_control__pb2.CreateProjectRequest.SerializeToString,
+                response_deserializer=kiseki_dot_v1_dot_control__pb2.CreateProjectResponse.FromString,
+                _registered_method=True)
+        self.CreateWorkload = channel.unary_unary(
+                '/kiseki.v1.ControlService/CreateWorkload',
+                request_serializer=kiseki_dot_v1_dot_control__pb2.CreateWorkloadRequest.SerializeToString,
+                response_deserializer=kiseki_dot_v1_dot_control__pb2.CreateWorkloadResponse.FromString,
+                _registered_method=True)
+        self.ListNamespaces = channel.unary_unary(
+                '/kiseki.v1.ControlService/ListNamespaces',
+                request_serializer=kiseki_dot_v1_dot_control__pb2.ListNamespacesRequest.SerializeToString,
+                response_deserializer=kiseki_dot_v1_dot_control__pb2.ListNamespacesResponse.FromString,
                 _registered_method=True)
         self.RequestAccess = channel.unary_unary(
                 '/kiseki.v1.ControlService/RequestAccess',
@@ -81,10 +81,25 @@ class ControlServiceStub(object):
                 request_serializer=kiseki_dot_v1_dot_control__pb2.DenyAccessRequest.SerializeToString,
                 response_deserializer=kiseki_dot_v1_dot_control__pb2.DenyAccessResponse.FromString,
                 _registered_method=True)
+        self.ListAccessRequests = channel.unary_unary(
+                '/kiseki.v1.ControlService/ListAccessRequests',
+                request_serializer=kiseki_dot_v1_dot_control__pb2.ListAccessRequestsRequest.SerializeToString,
+                response_deserializer=kiseki_dot_v1_dot_control__pb2.ListAccessRequestsResponse.FromString,
+                _registered_method=True)
         self.SetQuota = channel.unary_unary(
                 '/kiseki.v1.ControlService/SetQuota',
                 request_serializer=kiseki_dot_v1_dot_control__pb2.SetQuotaRequest.SerializeToString,
                 response_deserializer=kiseki_dot_v1_dot_control__pb2.SetQuotaResponse.FromString,
+                _registered_method=True)
+        self.GetTenantUsage = channel.unary_unary(
+                '/kiseki.v1.ControlService/GetTenantUsage',
+                request_serializer=kiseki_dot_v1_dot_control__pb2.GetTenantUsageRequest.SerializeToString,
+                response_deserializer=kiseki_dot_v1_dot_control__pb2.GetTenantUsageResponse.FromString,
+                _registered_method=True)
+        self.ListQuotaCeilings = channel.unary_unary(
+                '/kiseki.v1.ControlService/ListQuotaCeilings',
+                request_serializer=kiseki_dot_v1_dot_control__pb2.ListQuotaCeilingsRequest.SerializeToString,
+                response_deserializer=kiseki_dot_v1_dot_control__pb2.ListQuotaCeilingsResponse.FromString,
                 _registered_method=True)
         self.SetComplianceTags = channel.unary_unary(
                 '/kiseki.v1.ControlService/SetComplianceTags',
@@ -100,6 +115,11 @@ class ControlServiceStub(object):
                 '/kiseki.v1.ControlService/ReleaseRetentionHold',
                 request_serializer=kiseki_dot_v1_dot_control__pb2.ReleaseRetentionHoldRequest.SerializeToString,
                 response_deserializer=kiseki_dot_v1_dot_control__pb2.ReleaseRetentionHoldResponse.FromString,
+                _registered_method=True)
+        self.ListRetentionHolds = channel.unary_unary(
+                '/kiseki.v1.ControlService/ListRetentionHolds',
+                request_serializer=kiseki_dot_v1_dot_control__pb2.ListRetentionHoldsRequest.SerializeToString,
+                response_deserializer=kiseki_dot_v1_dot_control__pb2.ListRetentionHoldsResponse.FromString,
                 _registered_method=True)
         self.ListFlavors = channel.unary_unary(
                 '/kiseki.v1.ControlService/ListFlavors',
@@ -121,6 +141,246 @@ class ControlServiceStub(object):
                 request_serializer=kiseki_dot_v1_dot_control__pb2.ListPeersRequest.SerializeToString,
                 response_deserializer=kiseki_dot_v1_dot_control__pb2.ListPeersResponse.FromString,
                 _registered_method=True)
+        self.CreateAccessKey = channel.unary_unary(
+                '/kiseki.v1.ControlService/CreateAccessKey',
+                request_serializer=kiseki_dot_v1_dot_control__pb2.CreateAccessKeyRequest.SerializeToString,
+                response_deserializer=kiseki_dot_v1_dot_control__pb2.CreateAccessKeyResponse.FromString,
+                _registered_method=True)
+        self.ListAccessKeys = channel.unary_unary(
+                '/kiseki.v1.ControlService/ListAccessKeys',
+                request_serializer=kiseki_dot_v1_dot_control__pb2.ListAccessKeysRequest.SerializeToString,
+                response_deserializer=kiseki_dot_v1_dot_control__pb2.ListAccessKeysResponse.FromString,
+                _registered_method=True)
+        self.RevokeAccessKey = channel.unary_unary(
+                '/kiseki.v1.ControlService/RevokeAccessKey',
+                request_serializer=kiseki_dot_v1_dot_control__pb2.RevokeAccessKeyRequest.SerializeToString,
+                response_deserializer=kiseki_dot_v1_dot_control__pb2.RevokeAccessKeyResponse.FromString,
+                _registered_method=True)
+        self.ListUnnamedObjects = channel.unary_unary(
+                '/kiseki.v1.ControlService/ListUnnamedObjects',
+                request_serializer=kiseki_dot_v1_dot_control__pb2.ListUnnamedObjectsRequest.SerializeToString,
+                response_deserializer=kiseki_dot_v1_dot_control__pb2.ListUnnamedObjectsResponse.FromString,
+                _registered_method=True)
+        self.NameUnnamedObject = channel.unary_unary(
+                '/kiseki.v1.ControlService/NameUnnamedObject',
+                request_serializer=kiseki_dot_v1_dot_control__pb2.NameUnnamedObjectRequest.SerializeToString,
+                response_deserializer=kiseki_dot_v1_dot_control__pb2.NameUnnamedObjectResponse.FromString,
+                _registered_method=True)
+        self.RemoveUnnamedObject = channel.unary_unary(
+                '/kiseki.v1.ControlService/RemoveUnnamedObject',
+                request_serializer=kiseki_dot_v1_dot_control__pb2.RemoveUnnamedObjectRequest.SerializeToString,
+                response_deserializer=kiseki_dot_v1_dot_control__pb2.RemoveUnnamedObjectResponse.FromString,
+                _registered_method=True)
+        self.GetNamespaceRights = channel.unary_unary(
+                '/kiseki.v1.ControlService/GetNamespaceRights',
+                request_serializer=kiseki_dot_v1_dot_control__pb2.GetNamespaceRightsRequest.SerializeToString,
+                response_deserializer=kiseki_dot_v1_dot_control__pb2.GetNamespaceRightsResponse.FromString,
+                _registered_method=True)
+        self.SetNamespaceRights = channel.unary_unary(
+                '/kiseki.v1.ControlService/SetNamespaceRights',
+                request_serializer=kiseki_dot_v1_dot_control__pb2.SetNamespaceRightsRequest.SerializeToString,
+                response_deserializer=kiseki_dot_v1_dot_control__pb2.SetNamespaceRightsResponse.FromString,
+                _registered_method=True)
+        self.GetNamespacePolicy = channel.unary_unary(
+                '/kiseki.v1.ControlService/GetNamespacePolicy',
+                request_serializer=kiseki_dot_v1_dot_control__pb2.GetNamespacePolicyRequest.SerializeToString,
+                response_deserializer=kiseki_dot_v1_dot_control__pb2.GetNamespacePolicyResponse.FromString,
+                _registered_method=True)
+        self.SetNamespacePolicy = channel.unary_unary(
+                '/kiseki.v1.ControlService/SetNamespacePolicy',
+                request_serializer=kiseki_dot_v1_dot_control__pb2.SetNamespacePolicyRequest.SerializeToString,
+                response_deserializer=kiseki_dot_v1_dot_control__pb2.SetNamespacePolicyResponse.FromString,
+                _registered_method=True)
+        self.GetTenantRights = channel.unary_unary(
+                '/kiseki.v1.ControlService/GetTenantRights',
+                request_serializer=kiseki_dot_v1_dot_control__pb2.GetTenantRightsRequest.SerializeToString,
+                response_deserializer=kiseki_dot_v1_dot_control__pb2.GetTenantRightsResponse.FromString,
+                _registered_method=True)
+        self.SetTenantRights = channel.unary_unary(
+                '/kiseki.v1.ControlService/SetTenantRights',
+                request_serializer=kiseki_dot_v1_dot_control__pb2.SetTenantRightsRequest.SerializeToString,
+                response_deserializer=kiseki_dot_v1_dot_control__pb2.SetTenantRightsResponse.FromString,
+                _registered_method=True)
+        self.ListIdentityProviders = channel.unary_unary(
+                '/kiseki.v1.ControlService/ListIdentityProviders',
+                request_serializer=kiseki_dot_v1_dot_control__pb2.ListIdentityProvidersRequest.SerializeToString,
+                response_deserializer=kiseki_dot_v1_dot_control__pb2.ListIdentityProvidersResponse.FromString,
+                _registered_method=True)
+        self.ChangeIdentityProviders = channel.unary_unary(
+                '/kiseki.v1.ControlService/ChangeIdentityProviders',
+                request_serializer=kiseki_dot_v1_dot_control__pb2.ChangeIdentityProvidersRequest.SerializeToString,
+                response_deserializer=kiseki_dot_v1_dot_control__pb2.ChangeIdentityProvidersResponse.FromString,
+                _registered_method=True)
+        self.GetLongestReadPin = channel.unary_unary(
+                '/kiseki.v1.ControlService/GetLongestReadPin',
+                request_serializer=kiseki_dot_v1_dot_control__pb2.GetLongestReadPinRequest.SerializeToString,
+                response_deserializer=kiseki_dot_v1_dot_control__pb2.GetLongestReadPinResponse.FromString,
+                _registered_method=True)
+        self.SetLongestReadPin = channel.unary_unary(
+                '/kiseki.v1.ControlService/SetLongestReadPin',
+                request_serializer=kiseki_dot_v1_dot_control__pb2.SetLongestReadPinRequest.SerializeToString,
+                response_deserializer=kiseki_dot_v1_dot_control__pb2.SetLongestReadPinResponse.FromString,
+                _registered_method=True)
+        self.GetCompression = channel.unary_unary(
+                '/kiseki.v1.ControlService/GetCompression',
+                request_serializer=kiseki_dot_v1_dot_control__pb2.GetCompressionRequest.SerializeToString,
+                response_deserializer=kiseki_dot_v1_dot_control__pb2.GetCompressionResponse.FromString,
+                _registered_method=True)
+        self.SetCompression = channel.unary_unary(
+                '/kiseki.v1.ControlService/SetCompression',
+                request_serializer=kiseki_dot_v1_dot_control__pb2.SetCompressionRequest.SerializeToString,
+                response_deserializer=kiseki_dot_v1_dot_control__pb2.SetCompressionResponse.FromString,
+                _registered_method=True)
+        self.GetCryptoBoundary = channel.unary_unary(
+                '/kiseki.v1.ControlService/GetCryptoBoundary',
+                request_serializer=kiseki_dot_v1_dot_control__pb2.GetCryptoBoundaryRequest.SerializeToString,
+                response_deserializer=kiseki_dot_v1_dot_control__pb2.GetCryptoBoundaryResponse.FromString,
+                _registered_method=True)
+        self.SetCryptoBoundary = channel.unary_unary(
+                '/kiseki.v1.ControlService/SetCryptoBoundary',
+                request_serializer=kiseki_dot_v1_dot_control__pb2.SetCryptoBoundaryRequest.SerializeToString,
+                response_deserializer=kiseki_dot_v1_dot_control__pb2.SetCryptoBoundaryResponse.FromString,
+                _registered_method=True)
+        self.GetKeptShards = channel.unary_unary(
+                '/kiseki.v1.ControlService/GetKeptShards',
+                request_serializer=kiseki_dot_v1_dot_control__pb2.GetKeptShardsRequest.SerializeToString,
+                response_deserializer=kiseki_dot_v1_dot_control__pb2.GetKeptShardsResponse.FromString,
+                _registered_method=True)
+        self.KeepShards = channel.unary_unary(
+                '/kiseki.v1.ControlService/KeepShards',
+                request_serializer=kiseki_dot_v1_dot_control__pb2.KeepShardsRequest.SerializeToString,
+                response_deserializer=kiseki_dot_v1_dot_control__pb2.KeepShardsResponse.FromString,
+                _registered_method=True)
+        self.GetShardBounds = channel.unary_unary(
+                '/kiseki.v1.ControlService/GetShardBounds',
+                request_serializer=kiseki_dot_v1_dot_control__pb2.GetShardBoundsRequest.SerializeToString,
+                response_deserializer=kiseki_dot_v1_dot_control__pb2.GetShardBoundsResponse.FromString,
+                _registered_method=True)
+        self.SetShardBounds = channel.unary_unary(
+                '/kiseki.v1.ControlService/SetShardBounds',
+                request_serializer=kiseki_dot_v1_dot_control__pb2.SetShardBoundsRequest.SerializeToString,
+                response_deserializer=kiseki_dot_v1_dot_control__pb2.SetShardBoundsResponse.FromString,
+                _registered_method=True)
+        self.MakeBucket = channel.unary_unary(
+                '/kiseki.v1.ControlService/MakeBucket',
+                request_serializer=kiseki_dot_v1_dot_control__pb2.MakeBucketRequest.SerializeToString,
+                response_deserializer=kiseki_dot_v1_dot_control__pb2.MakeBucketResponse.FromString,
+                _registered_method=True)
+        self.GetAdvisoryPolicy = channel.unary_unary(
+                '/kiseki.v1.ControlService/GetAdvisoryPolicy',
+                request_serializer=kiseki_dot_v1_dot_control__pb2.GetAdvisoryPolicyRequest.SerializeToString,
+                response_deserializer=kiseki_dot_v1_dot_control__pb2.GetAdvisoryPolicyResponse.FromString,
+                _registered_method=True)
+        self.SetAdvisoryState = channel.unary_unary(
+                '/kiseki.v1.ControlService/SetAdvisoryState',
+                request_serializer=kiseki_dot_v1_dot_control__pb2.SetAdvisoryStateRequest.SerializeToString,
+                response_deserializer=kiseki_dot_v1_dot_control__pb2.SetAdvisoryStateResponse.FromString,
+                _registered_method=True)
+        self.SetAdvisoryLimits = channel.unary_unary(
+                '/kiseki.v1.ControlService/SetAdvisoryLimits',
+                request_serializer=kiseki_dot_v1_dot_control__pb2.SetAdvisoryLimitsRequest.SerializeToString,
+                response_deserializer=kiseki_dot_v1_dot_control__pb2.SetAdvisoryLimitsResponse.FromString,
+                _registered_method=True)
+        self.SetAdvisoryBounds = channel.unary_unary(
+                '/kiseki.v1.ControlService/SetAdvisoryBounds',
+                request_serializer=kiseki_dot_v1_dot_control__pb2.SetAdvisoryBoundsRequest.SerializeToString,
+                response_deserializer=kiseki_dot_v1_dot_control__pb2.SetAdvisoryBoundsResponse.FromString,
+                _registered_method=True)
+        self.GetCachePolicy = channel.unary_unary(
+                '/kiseki.v1.ControlService/GetCachePolicy',
+                request_serializer=kiseki_dot_v1_dot_control__pb2.GetCachePolicyRequest.SerializeToString,
+                response_deserializer=kiseki_dot_v1_dot_control__pb2.GetCachePolicyResponse.FromString,
+                _registered_method=True)
+        self.SetCachePolicy = channel.unary_unary(
+                '/kiseki.v1.ControlService/SetCachePolicy',
+                request_serializer=kiseki_dot_v1_dot_control__pb2.SetCachePolicyRequest.SerializeToString,
+                response_deserializer=kiseki_dot_v1_dot_control__pb2.SetCachePolicyResponse.FromString,
+                _registered_method=True)
+        self.FillProposedKey = channel.unary_unary(
+                '/kiseki.v1.ControlService/FillProposedKey',
+                request_serializer=kiseki_dot_v1_dot_control__pb2.FillProposedKeyRequest.SerializeToString,
+                response_deserializer=kiseki_dot_v1_dot_control__pb2.ProposedKeyResponse.FromString,
+                _registered_method=True)
+        self.CheckProposedKey = channel.unary_unary(
+                '/kiseki.v1.ControlService/CheckProposedKey',
+                request_serializer=kiseki_dot_v1_dot_control__pb2.CheckProposedKeyRequest.SerializeToString,
+                response_deserializer=kiseki_dot_v1_dot_control__pb2.ProposedKeyResponse.FromString,
+                _registered_method=True)
+        self.RecordKeyShare = channel.unary_unary(
+                '/kiseki.v1.ControlService/RecordKeyShare',
+                request_serializer=kiseki_dot_v1_dot_control__pb2.RecordKeyShareRequest.SerializeToString,
+                response_deserializer=kiseki_dot_v1_dot_control__pb2.RecordKeyShareResponse.FromString,
+                _registered_method=True)
+        self.GetOwnKeyAtNode = channel.unary_unary(
+                '/kiseki.v1.ControlService/GetOwnKeyAtNode',
+                request_serializer=kiseki_dot_v1_dot_control__pb2.GetOwnKeyAtNodeRequest.SerializeToString,
+                response_deserializer=kiseki_dot_v1_dot_control__pb2.GetOwnKeyAtNodeResponse.FromString,
+                _registered_method=True)
+        self.GetOperationRecords = channel.unary_unary(
+                '/kiseki.v1.ControlService/GetOperationRecords',
+                request_serializer=kiseki_dot_v1_dot_control__pb2.GetOperationRecordsRequest.SerializeToString,
+                response_deserializer=kiseki_dot_v1_dot_control__pb2.GetOperationRecordsResponse.FromString,
+                _registered_method=True)
+        self.SetOperationRecords = channel.unary_unary(
+                '/kiseki.v1.ControlService/SetOperationRecords',
+                request_serializer=kiseki_dot_v1_dot_control__pb2.SetOperationRecordsRequest.SerializeToString,
+                response_deserializer=kiseki_dot_v1_dot_control__pb2.SetOperationRecordsResponse.FromString,
+                _registered_method=True)
+        self.ReadOperationRecords = channel.unary_stream(
+                '/kiseki.v1.ControlService/ReadOperationRecords',
+                request_serializer=kiseki_dot_v1_dot_control__pb2.ReadOperationRecordsRequest.SerializeToString,
+                response_deserializer=kiseki_dot_v1_dot_control__pb2.OperationRecordsPart.FromString,
+                _registered_method=True)
+        self.GetRecordLimits = channel.unary_unary(
+                '/kiseki.v1.ControlService/GetRecordLimits',
+                request_serializer=kiseki_dot_v1_dot_control__pb2.GetRecordLimitsRequest.SerializeToString,
+                response_deserializer=kiseki_dot_v1_dot_control__pb2.GetRecordLimitsResponse.FromString,
+                _registered_method=True)
+        self.SetRecordLimits = channel.unary_unary(
+                '/kiseki.v1.ControlService/SetRecordLimits',
+                request_serializer=kiseki_dot_v1_dot_control__pb2.SetRecordLimitsRequest.SerializeToString,
+                response_deserializer=kiseki_dot_v1_dot_control__pb2.SetRecordLimitsResponse.FromString,
+                _registered_method=True)
+        self.GetRecordHold = channel.unary_unary(
+                '/kiseki.v1.ControlService/GetRecordHold',
+                request_serializer=kiseki_dot_v1_dot_control__pb2.GetRecordHoldRequest.SerializeToString,
+                response_deserializer=kiseki_dot_v1_dot_control__pb2.RecordHold.FromString,
+                _registered_method=True)
+        self.SetRecordHold = channel.unary_unary(
+                '/kiseki.v1.ControlService/SetRecordHold',
+                request_serializer=kiseki_dot_v1_dot_control__pb2.SetRecordHoldRequest.SerializeToString,
+                response_deserializer=kiseki_dot_v1_dot_control__pb2.RecordHold.FromString,
+                _registered_method=True)
+        self.GetRecordPipeline = channel.unary_unary(
+                '/kiseki.v1.ControlService/GetRecordPipeline',
+                request_serializer=kiseki_dot_v1_dot_control__pb2.GetRecordPipelineRequest.SerializeToString,
+                response_deserializer=kiseki_dot_v1_dot_control__pb2.RecordPipeline.FromString,
+                _registered_method=True)
+        self.SetRecordPipeline = channel.unary_unary(
+                '/kiseki.v1.ControlService/SetRecordPipeline',
+                request_serializer=kiseki_dot_v1_dot_control__pb2.SetRecordPipelineRequest.SerializeToString,
+                response_deserializer=kiseki_dot_v1_dot_control__pb2.RecordPipeline.FromString,
+                _registered_method=True)
+        self.FetchOperationRecords = channel.unary_stream(
+                '/kiseki.v1.ControlService/FetchOperationRecords',
+                request_serializer=kiseki_dot_v1_dot_control__pb2.FetchOperationRecordsRequest.SerializeToString,
+                response_deserializer=kiseki_dot_v1_dot_control__pb2.OperationRecordsPart.FromString,
+                _registered_method=True)
+        self.ConfirmOperationRecords = channel.unary_unary(
+                '/kiseki.v1.ControlService/ConfirmOperationRecords',
+                request_serializer=kiseki_dot_v1_dot_control__pb2.ConfirmOperationRecordsRequest.SerializeToString,
+                response_deserializer=kiseki_dot_v1_dot_control__pb2.ConfirmOperationRecordsResponse.FromString,
+                _registered_method=True)
+        self.GiveUpRecords = channel.unary_unary(
+                '/kiseki.v1.ControlService/GiveUpRecords',
+                request_serializer=kiseki_dot_v1_dot_control__pb2.GiveUpRecordsRequest.SerializeToString,
+                response_deserializer=kiseki_dot_v1_dot_control__pb2.GiveUpRecordsResponse.FromString,
+                _registered_method=True)
+        self.ListWaitingRecords = channel.unary_unary(
+                '/kiseki.v1.ControlService/ListWaitingRecords',
+                request_serializer=kiseki_dot_v1_dot_control__pb2.ListWaitingRecordsRequest.SerializeToString,
+                response_deserializer=kiseki_dot_v1_dot_control__pb2.ListWaitingRecordsResponse.FromString,
+                _registered_method=True)
         self.SetMaintenanceMode = channel.unary_unary(
                 '/kiseki.v1.ControlService/SetMaintenanceMode',
                 request_serializer=kiseki_dot_v1_dot_control__pb2.SetMaintenanceModeRequest.SerializeToString,
@@ -134,26 +394,17 @@ class ControlServiceServicer(object):
     """
 
     def CreateOrganization(self, request, context):
-        """Tenant lifecycle
+        """Organizations (ADR-025, amendment of 2027-01-02): what a cluster admin calls a tenant, and the
+        tags that it starts with. A tenant works without one. Made at the node that leads the control
+        plane; any node shows them, and has all that was there when it was asked.
         """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
-    def CreateProject(self, request, context):
-        """Missing associated documentation comment in .proto file."""
-        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
-        context.set_details('Method not implemented!')
-        raise NotImplementedError('Method not implemented!')
-
-    def CreateWorkload(self, request, context):
-        """Missing associated documentation comment in .proto file."""
-        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
-        context.set_details('Method not implemented!')
-        raise NotImplementedError('Method not implemented!')
-
     def GetOrganization(self, request, context):
-        """Missing associated documentation comment in .proto file."""
+        """For a cluster admin, and for the tenant's admin about its own.
+        """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
@@ -164,8 +415,23 @@ class ControlServiceServicer(object):
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
-    def CreateNamespace(self, request, context):
-        """Namespace
+    def CreateProject(self, request, context):
+        """UNIMPLEMENTED: nothing names a project or a workload yet. A bucket or the tenant stands for it.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def CreateWorkload(self, request, context):
+        """Missing associated documentation comment in .proto file."""
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def ListNamespaces(self, request, context):
+        """The namespaces of a tenant: for its own admin with their names, and for a cluster admin
+        without them, under an access request that this same admin made and the tenant approved (I-T4).
+        Any node answers.
         """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')
@@ -190,8 +456,31 @@ class ControlServiceServicer(object):
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
+    def ListAccessRequests(self, request, context):
+        """To a cluster admin those that it made itself, to a tenant's admin those for its tenant.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
     def SetQuota(self, request, context):
         """Policy
+        How much a tenant may take (I-T2, ADR-025). A cluster admin sets the ceiling of a tenant; the
+        tenant's admin what it and its namespaces may take below that.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def GetTenantUsage(self, request, context):
+        """What the tenant may take and takes, for its own admin alone (I-T4).
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def ListQuotaCeilings(self, request, context):
+        """For a cluster admin.
         """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')
@@ -211,6 +500,13 @@ class ControlServiceServicer(object):
 
     def ReleaseRetentionHold(self, request, context):
         """Missing associated documentation comment in .proto file."""
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def ListRetentionHolds(self, request, context):
+        """All there are, also those that a compliance tag makes. For a cluster admin.
+        """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
@@ -241,6 +537,337 @@ class ControlServiceServicer(object):
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
+    def CreateAccessKey(self, request, context):
+        """S3 access keys (ADR-058 D2): for the tenant's admin alone, whose
+        certificate says which tenant. A cluster admin is refused (I-T4). Asked of
+        the node that leads the control plane.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def ListAccessKeys(self, request, context):
+        """Missing associated documentation comment in .proto file."""
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def RevokeAccessKey(self, request, context):
+        """Missing associated documentation comment in .proto file."""
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def ListUnnamedObjects(self, request, context):
+        """Objects that no name leads to (ADR-059 D1), so that nobody reaches them:
+        for the tenant's admin alone. Any storage node answers.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def NameUnnamedObject(self, request, context):
+        """Missing associated documentation comment in .proto file."""
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def RemoveUnnamedObject(self, request, context):
+        """Missing associated documentation comment in .proto file."""
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def GetNamespaceRights(self, request, context):
+        """Rights inside a tenant (ADR-059 D8), for the tenant's admin alone: the
+        certificate says which tenant. Asked of the node that leads the control plane.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def SetNamespaceRights(self, request, context):
+        """Missing associated documentation comment in .proto file."""
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def GetNamespacePolicy(self, request, context):
+        """A namespace's policy only narrows what the lists give (ADR-059 D9).
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def SetNamespacePolicy(self, request, context):
+        """Missing associated documentation comment in .proto file."""
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def GetTenantRights(self, request, context):
+        """Missing associated documentation comment in .proto file."""
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def SetTenantRights(self, request, context):
+        """Missing associated documentation comment in .proto file."""
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def ListIdentityProviders(self, request, context):
+        """The providers whose tokens say who somebody of the tenant is (ADR-059 D2), for the
+        tenant's admin alone, as above.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def ChangeIdentityProviders(self, request, context):
+        """Missing associated documentation comment in .proto file."""
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def GetLongestReadPin(self, request, context):
+        """How long a read pin of a namespace may last (ADR-060 D2), for the tenant's admin
+        alone, as above.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def SetLongestReadPin(self, request, context):
+        """Missing associated documentation comment in .proto file."""
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def GetCompression(self, request, context):
+        """Whether what the tenant writes is compressed before it is encrypted (I-K14, ADR-044), for the
+        tenant's admin alone, as above.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def SetCompression(self, request, context):
+        """Missing associated documentation comment in .proto file."""
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def GetCryptoBoundary(self, request, context):
+        """Whether a client may open a bucket's content itself (I-NG6c, ADR-042 §10.1). The tenant's
+        admin sets the one half, a cluster admin the other. If the first is taken back, so is the second.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def SetCryptoBoundary(self, request, context):
+        """Missing associated documentation comment in .proto file."""
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def GetKeptShards(self, request, context):
+        """Which shards of a namespace are not merged by themselves (I-L13, ADR-034 §4a), for the
+        tenant's admin alone, as above.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def KeepShards(self, request, context):
+        """Missing associated documentation comment in .proto file."""
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def GetShardBounds(self, request, context):
+        """With how many shards a bucket begins that a tenant's admin makes (I-L10, ADR-033 §1a). A
+        cluster admin sets the bounds of a tenant, whose admin can read them and make a bucket
+        within them. Served by the node that leads the control plane; the others answer
+        FAILED_PRECONDITION.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def SetShardBounds(self, request, context):
+        """Missing associated documentation comment in .proto file."""
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def MakeBucket(self, request, context):
+        """Missing associated documentation comment in .proto file."""
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def GetAdvisoryPolicy(self, request, context):
+        """Whether the advisory service is on, and how much a tenant may ask of it (ADR-021 §14). For a
+        tenant's admin about its tenant, and with `cluster` for a cluster admin about the cluster.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def SetAdvisoryState(self, request, context):
+        """Missing associated documentation comment in .proto file."""
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def SetAdvisoryLimits(self, request, context):
+        """Missing associated documentation comment in .proto file."""
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def SetAdvisoryBounds(self, request, context):
+        """Missing associated documentation comment in .proto file."""
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def GetCachePolicy(self, request, context):
+        """What the cache on disk of a tenant's clients may do (ADR-031 §12 K5). For whom, as above.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def SetCachePolicy(self, request, context):
+        """Missing associated documentation comment in .proto file."""
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def FillProposedKey(self, request, context):
+        """A key of the tenant's own (ADR-028 "As built"), for the tenant's admin alone. What is decided
+        is with the keyservers (TenantKeyStoreService); these ask one storage node, which asks the
+        provider. This one has the tenant's share wrapped for a proposal:
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def CheckProposedKey(self, request, context):
+        """and this one, asked of another node, opens it again.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def RecordKeyShare(self, request, context):
+        """Asked of the node that leads the control plane: every node takes the tenant's keys with this
+        share from now on, and not without one.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def GetOwnKeyAtNode(self, request, context):
+        """What is in force, and how this node's last question to the provider ended.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def GetOperationRecords(self, request, context):
+        """Which records are kept of what is done with the tenant's data (ADR-009, 2026-12-28),
+        for the tenant's admin alone, as above.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def SetOperationRecords(self, request, context):
+        """Missing associated documentation comment in .proto file."""
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def ReadOperationRecords(self, request, context):
+        """The records themselves. Asked of any node.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def GetRecordLimits(self, request, context):
+        """How long they are kept (I-A8). For a cluster admin.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def SetRecordLimits(self, request, context):
+        """Missing associated documentation comment in .proto file."""
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def GetRecordHold(self, request, context):
+        """None of a tenant's records leaves while it, or a cluster admin, holds them.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def SetRecordHold(self, request, context):
+        """Missing associated documentation comment in .proto file."""
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def GetRecordPipeline(self, request, context):
+        """A tenant's pipeline (ADR-009 §7): none of its records leaves before the receiver, a program with a
+        certificate of its own (OU=audit-receiver), has said that it has it. There is one receiver. It may call
+        GetRecordPipeline, FetchOperationRecords and ConfirmOperationRecords, as the tenant's admin may.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def SetRecordPipeline(self, request, context):
+        """Missing associated documentation comment in .proto file."""
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def FetchOperationRecords(self, request, context):
+        """What the receiver has not confirmed yet. Asked of any node.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def ConfirmOperationRecords(self, request, context):
+        """Missing associated documentation comment in .proto file."""
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def GiveUpRecords(self, request, context):
+        """The receiver goes on without records that are there and cannot be read.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def ListWaitingRecords(self, request, context):
+        """How much waits for the receivers of all tenants. For a cluster admin.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
     def SetMaintenanceMode(self, request, context):
         """Maintenance
         """
@@ -256,16 +883,6 @@ def add_ControlServiceServicer_to_server(servicer, server):
                     request_deserializer=kiseki_dot_v1_dot_control__pb2.CreateOrganizationRequest.FromString,
                     response_serializer=kiseki_dot_v1_dot_control__pb2.CreateOrganizationResponse.SerializeToString,
             ),
-            'CreateProject': grpc.unary_unary_rpc_method_handler(
-                    servicer.CreateProject,
-                    request_deserializer=kiseki_dot_v1_dot_control__pb2.CreateProjectRequest.FromString,
-                    response_serializer=kiseki_dot_v1_dot_control__pb2.CreateProjectResponse.SerializeToString,
-            ),
-            'CreateWorkload': grpc.unary_unary_rpc_method_handler(
-                    servicer.CreateWorkload,
-                    request_deserializer=kiseki_dot_v1_dot_control__pb2.CreateWorkloadRequest.FromString,
-                    response_serializer=kiseki_dot_v1_dot_control__pb2.CreateWorkloadResponse.SerializeToString,
-            ),
             'GetOrganization': grpc.unary_unary_rpc_method_handler(
                     servicer.GetOrganization,
                     request_deserializer=kiseki_dot_v1_dot_control__pb2.GetOrganizationRequest.FromString,
@@ -276,10 +893,20 @@ def add_ControlServiceServicer_to_server(servicer, server):
                     request_deserializer=kiseki_dot_v1_dot_control__pb2.ListOrganizationsRequest.FromString,
                     response_serializer=kiseki_dot_v1_dot_control__pb2.ListOrganizationsResponse.SerializeToString,
             ),
-            'CreateNamespace': grpc.unary_unary_rpc_method_handler(
-                    servicer.CreateNamespace,
-                    request_deserializer=kiseki_dot_v1_dot_control__pb2.CreateNamespaceRequest.FromString,
-                    response_serializer=kiseki_dot_v1_dot_control__pb2.CreateNamespaceResponse.SerializeToString,
+            'CreateProject': grpc.unary_unary_rpc_method_handler(
+                    servicer.CreateProject,
+                    request_deserializer=kiseki_dot_v1_dot_control__pb2.CreateProjectRequest.FromString,
+                    response_serializer=kiseki_dot_v1_dot_control__pb2.CreateProjectResponse.SerializeToString,
+            ),
+            'CreateWorkload': grpc.unary_unary_rpc_method_handler(
+                    servicer.CreateWorkload,
+                    request_deserializer=kiseki_dot_v1_dot_control__pb2.CreateWorkloadRequest.FromString,
+                    response_serializer=kiseki_dot_v1_dot_control__pb2.CreateWorkloadResponse.SerializeToString,
+            ),
+            'ListNamespaces': grpc.unary_unary_rpc_method_handler(
+                    servicer.ListNamespaces,
+                    request_deserializer=kiseki_dot_v1_dot_control__pb2.ListNamespacesRequest.FromString,
+                    response_serializer=kiseki_dot_v1_dot_control__pb2.ListNamespacesResponse.SerializeToString,
             ),
             'RequestAccess': grpc.unary_unary_rpc_method_handler(
                     servicer.RequestAccess,
@@ -296,10 +923,25 @@ def add_ControlServiceServicer_to_server(servicer, server):
                     request_deserializer=kiseki_dot_v1_dot_control__pb2.DenyAccessRequest.FromString,
                     response_serializer=kiseki_dot_v1_dot_control__pb2.DenyAccessResponse.SerializeToString,
             ),
+            'ListAccessRequests': grpc.unary_unary_rpc_method_handler(
+                    servicer.ListAccessRequests,
+                    request_deserializer=kiseki_dot_v1_dot_control__pb2.ListAccessRequestsRequest.FromString,
+                    response_serializer=kiseki_dot_v1_dot_control__pb2.ListAccessRequestsResponse.SerializeToString,
+            ),
             'SetQuota': grpc.unary_unary_rpc_method_handler(
                     servicer.SetQuota,
                     request_deserializer=kiseki_dot_v1_dot_control__pb2.SetQuotaRequest.FromString,
                     response_serializer=kiseki_dot_v1_dot_control__pb2.SetQuotaResponse.SerializeToString,
+            ),
+            'GetTenantUsage': grpc.unary_unary_rpc_method_handler(
+                    servicer.GetTenantUsage,
+                    request_deserializer=kiseki_dot_v1_dot_control__pb2.GetTenantUsageRequest.FromString,
+                    response_serializer=kiseki_dot_v1_dot_control__pb2.GetTenantUsageResponse.SerializeToString,
+            ),
+            'ListQuotaCeilings': grpc.unary_unary_rpc_method_handler(
+                    servicer.ListQuotaCeilings,
+                    request_deserializer=kiseki_dot_v1_dot_control__pb2.ListQuotaCeilingsRequest.FromString,
+                    response_serializer=kiseki_dot_v1_dot_control__pb2.ListQuotaCeilingsResponse.SerializeToString,
             ),
             'SetComplianceTags': grpc.unary_unary_rpc_method_handler(
                     servicer.SetComplianceTags,
@@ -315,6 +957,11 @@ def add_ControlServiceServicer_to_server(servicer, server):
                     servicer.ReleaseRetentionHold,
                     request_deserializer=kiseki_dot_v1_dot_control__pb2.ReleaseRetentionHoldRequest.FromString,
                     response_serializer=kiseki_dot_v1_dot_control__pb2.ReleaseRetentionHoldResponse.SerializeToString,
+            ),
+            'ListRetentionHolds': grpc.unary_unary_rpc_method_handler(
+                    servicer.ListRetentionHolds,
+                    request_deserializer=kiseki_dot_v1_dot_control__pb2.ListRetentionHoldsRequest.FromString,
+                    response_serializer=kiseki_dot_v1_dot_control__pb2.ListRetentionHoldsResponse.SerializeToString,
             ),
             'ListFlavors': grpc.unary_unary_rpc_method_handler(
                     servicer.ListFlavors,
@@ -335,6 +982,246 @@ def add_ControlServiceServicer_to_server(servicer, server):
                     servicer.ListPeers,
                     request_deserializer=kiseki_dot_v1_dot_control__pb2.ListPeersRequest.FromString,
                     response_serializer=kiseki_dot_v1_dot_control__pb2.ListPeersResponse.SerializeToString,
+            ),
+            'CreateAccessKey': grpc.unary_unary_rpc_method_handler(
+                    servicer.CreateAccessKey,
+                    request_deserializer=kiseki_dot_v1_dot_control__pb2.CreateAccessKeyRequest.FromString,
+                    response_serializer=kiseki_dot_v1_dot_control__pb2.CreateAccessKeyResponse.SerializeToString,
+            ),
+            'ListAccessKeys': grpc.unary_unary_rpc_method_handler(
+                    servicer.ListAccessKeys,
+                    request_deserializer=kiseki_dot_v1_dot_control__pb2.ListAccessKeysRequest.FromString,
+                    response_serializer=kiseki_dot_v1_dot_control__pb2.ListAccessKeysResponse.SerializeToString,
+            ),
+            'RevokeAccessKey': grpc.unary_unary_rpc_method_handler(
+                    servicer.RevokeAccessKey,
+                    request_deserializer=kiseki_dot_v1_dot_control__pb2.RevokeAccessKeyRequest.FromString,
+                    response_serializer=kiseki_dot_v1_dot_control__pb2.RevokeAccessKeyResponse.SerializeToString,
+            ),
+            'ListUnnamedObjects': grpc.unary_unary_rpc_method_handler(
+                    servicer.ListUnnamedObjects,
+                    request_deserializer=kiseki_dot_v1_dot_control__pb2.ListUnnamedObjectsRequest.FromString,
+                    response_serializer=kiseki_dot_v1_dot_control__pb2.ListUnnamedObjectsResponse.SerializeToString,
+            ),
+            'NameUnnamedObject': grpc.unary_unary_rpc_method_handler(
+                    servicer.NameUnnamedObject,
+                    request_deserializer=kiseki_dot_v1_dot_control__pb2.NameUnnamedObjectRequest.FromString,
+                    response_serializer=kiseki_dot_v1_dot_control__pb2.NameUnnamedObjectResponse.SerializeToString,
+            ),
+            'RemoveUnnamedObject': grpc.unary_unary_rpc_method_handler(
+                    servicer.RemoveUnnamedObject,
+                    request_deserializer=kiseki_dot_v1_dot_control__pb2.RemoveUnnamedObjectRequest.FromString,
+                    response_serializer=kiseki_dot_v1_dot_control__pb2.RemoveUnnamedObjectResponse.SerializeToString,
+            ),
+            'GetNamespaceRights': grpc.unary_unary_rpc_method_handler(
+                    servicer.GetNamespaceRights,
+                    request_deserializer=kiseki_dot_v1_dot_control__pb2.GetNamespaceRightsRequest.FromString,
+                    response_serializer=kiseki_dot_v1_dot_control__pb2.GetNamespaceRightsResponse.SerializeToString,
+            ),
+            'SetNamespaceRights': grpc.unary_unary_rpc_method_handler(
+                    servicer.SetNamespaceRights,
+                    request_deserializer=kiseki_dot_v1_dot_control__pb2.SetNamespaceRightsRequest.FromString,
+                    response_serializer=kiseki_dot_v1_dot_control__pb2.SetNamespaceRightsResponse.SerializeToString,
+            ),
+            'GetNamespacePolicy': grpc.unary_unary_rpc_method_handler(
+                    servicer.GetNamespacePolicy,
+                    request_deserializer=kiseki_dot_v1_dot_control__pb2.GetNamespacePolicyRequest.FromString,
+                    response_serializer=kiseki_dot_v1_dot_control__pb2.GetNamespacePolicyResponse.SerializeToString,
+            ),
+            'SetNamespacePolicy': grpc.unary_unary_rpc_method_handler(
+                    servicer.SetNamespacePolicy,
+                    request_deserializer=kiseki_dot_v1_dot_control__pb2.SetNamespacePolicyRequest.FromString,
+                    response_serializer=kiseki_dot_v1_dot_control__pb2.SetNamespacePolicyResponse.SerializeToString,
+            ),
+            'GetTenantRights': grpc.unary_unary_rpc_method_handler(
+                    servicer.GetTenantRights,
+                    request_deserializer=kiseki_dot_v1_dot_control__pb2.GetTenantRightsRequest.FromString,
+                    response_serializer=kiseki_dot_v1_dot_control__pb2.GetTenantRightsResponse.SerializeToString,
+            ),
+            'SetTenantRights': grpc.unary_unary_rpc_method_handler(
+                    servicer.SetTenantRights,
+                    request_deserializer=kiseki_dot_v1_dot_control__pb2.SetTenantRightsRequest.FromString,
+                    response_serializer=kiseki_dot_v1_dot_control__pb2.SetTenantRightsResponse.SerializeToString,
+            ),
+            'ListIdentityProviders': grpc.unary_unary_rpc_method_handler(
+                    servicer.ListIdentityProviders,
+                    request_deserializer=kiseki_dot_v1_dot_control__pb2.ListIdentityProvidersRequest.FromString,
+                    response_serializer=kiseki_dot_v1_dot_control__pb2.ListIdentityProvidersResponse.SerializeToString,
+            ),
+            'ChangeIdentityProviders': grpc.unary_unary_rpc_method_handler(
+                    servicer.ChangeIdentityProviders,
+                    request_deserializer=kiseki_dot_v1_dot_control__pb2.ChangeIdentityProvidersRequest.FromString,
+                    response_serializer=kiseki_dot_v1_dot_control__pb2.ChangeIdentityProvidersResponse.SerializeToString,
+            ),
+            'GetLongestReadPin': grpc.unary_unary_rpc_method_handler(
+                    servicer.GetLongestReadPin,
+                    request_deserializer=kiseki_dot_v1_dot_control__pb2.GetLongestReadPinRequest.FromString,
+                    response_serializer=kiseki_dot_v1_dot_control__pb2.GetLongestReadPinResponse.SerializeToString,
+            ),
+            'SetLongestReadPin': grpc.unary_unary_rpc_method_handler(
+                    servicer.SetLongestReadPin,
+                    request_deserializer=kiseki_dot_v1_dot_control__pb2.SetLongestReadPinRequest.FromString,
+                    response_serializer=kiseki_dot_v1_dot_control__pb2.SetLongestReadPinResponse.SerializeToString,
+            ),
+            'GetCompression': grpc.unary_unary_rpc_method_handler(
+                    servicer.GetCompression,
+                    request_deserializer=kiseki_dot_v1_dot_control__pb2.GetCompressionRequest.FromString,
+                    response_serializer=kiseki_dot_v1_dot_control__pb2.GetCompressionResponse.SerializeToString,
+            ),
+            'SetCompression': grpc.unary_unary_rpc_method_handler(
+                    servicer.SetCompression,
+                    request_deserializer=kiseki_dot_v1_dot_control__pb2.SetCompressionRequest.FromString,
+                    response_serializer=kiseki_dot_v1_dot_control__pb2.SetCompressionResponse.SerializeToString,
+            ),
+            'GetCryptoBoundary': grpc.unary_unary_rpc_method_handler(
+                    servicer.GetCryptoBoundary,
+                    request_deserializer=kiseki_dot_v1_dot_control__pb2.GetCryptoBoundaryRequest.FromString,
+                    response_serializer=kiseki_dot_v1_dot_control__pb2.GetCryptoBoundaryResponse.SerializeToString,
+            ),
+            'SetCryptoBoundary': grpc.unary_unary_rpc_method_handler(
+                    servicer.SetCryptoBoundary,
+                    request_deserializer=kiseki_dot_v1_dot_control__pb2.SetCryptoBoundaryRequest.FromString,
+                    response_serializer=kiseki_dot_v1_dot_control__pb2.SetCryptoBoundaryResponse.SerializeToString,
+            ),
+            'GetKeptShards': grpc.unary_unary_rpc_method_handler(
+                    servicer.GetKeptShards,
+                    request_deserializer=kiseki_dot_v1_dot_control__pb2.GetKeptShardsRequest.FromString,
+                    response_serializer=kiseki_dot_v1_dot_control__pb2.GetKeptShardsResponse.SerializeToString,
+            ),
+            'KeepShards': grpc.unary_unary_rpc_method_handler(
+                    servicer.KeepShards,
+                    request_deserializer=kiseki_dot_v1_dot_control__pb2.KeepShardsRequest.FromString,
+                    response_serializer=kiseki_dot_v1_dot_control__pb2.KeepShardsResponse.SerializeToString,
+            ),
+            'GetShardBounds': grpc.unary_unary_rpc_method_handler(
+                    servicer.GetShardBounds,
+                    request_deserializer=kiseki_dot_v1_dot_control__pb2.GetShardBoundsRequest.FromString,
+                    response_serializer=kiseki_dot_v1_dot_control__pb2.GetShardBoundsResponse.SerializeToString,
+            ),
+            'SetShardBounds': grpc.unary_unary_rpc_method_handler(
+                    servicer.SetShardBounds,
+                    request_deserializer=kiseki_dot_v1_dot_control__pb2.SetShardBoundsRequest.FromString,
+                    response_serializer=kiseki_dot_v1_dot_control__pb2.SetShardBoundsResponse.SerializeToString,
+            ),
+            'MakeBucket': grpc.unary_unary_rpc_method_handler(
+                    servicer.MakeBucket,
+                    request_deserializer=kiseki_dot_v1_dot_control__pb2.MakeBucketRequest.FromString,
+                    response_serializer=kiseki_dot_v1_dot_control__pb2.MakeBucketResponse.SerializeToString,
+            ),
+            'GetAdvisoryPolicy': grpc.unary_unary_rpc_method_handler(
+                    servicer.GetAdvisoryPolicy,
+                    request_deserializer=kiseki_dot_v1_dot_control__pb2.GetAdvisoryPolicyRequest.FromString,
+                    response_serializer=kiseki_dot_v1_dot_control__pb2.GetAdvisoryPolicyResponse.SerializeToString,
+            ),
+            'SetAdvisoryState': grpc.unary_unary_rpc_method_handler(
+                    servicer.SetAdvisoryState,
+                    request_deserializer=kiseki_dot_v1_dot_control__pb2.SetAdvisoryStateRequest.FromString,
+                    response_serializer=kiseki_dot_v1_dot_control__pb2.SetAdvisoryStateResponse.SerializeToString,
+            ),
+            'SetAdvisoryLimits': grpc.unary_unary_rpc_method_handler(
+                    servicer.SetAdvisoryLimits,
+                    request_deserializer=kiseki_dot_v1_dot_control__pb2.SetAdvisoryLimitsRequest.FromString,
+                    response_serializer=kiseki_dot_v1_dot_control__pb2.SetAdvisoryLimitsResponse.SerializeToString,
+            ),
+            'SetAdvisoryBounds': grpc.unary_unary_rpc_method_handler(
+                    servicer.SetAdvisoryBounds,
+                    request_deserializer=kiseki_dot_v1_dot_control__pb2.SetAdvisoryBoundsRequest.FromString,
+                    response_serializer=kiseki_dot_v1_dot_control__pb2.SetAdvisoryBoundsResponse.SerializeToString,
+            ),
+            'GetCachePolicy': grpc.unary_unary_rpc_method_handler(
+                    servicer.GetCachePolicy,
+                    request_deserializer=kiseki_dot_v1_dot_control__pb2.GetCachePolicyRequest.FromString,
+                    response_serializer=kiseki_dot_v1_dot_control__pb2.GetCachePolicyResponse.SerializeToString,
+            ),
+            'SetCachePolicy': grpc.unary_unary_rpc_method_handler(
+                    servicer.SetCachePolicy,
+                    request_deserializer=kiseki_dot_v1_dot_control__pb2.SetCachePolicyRequest.FromString,
+                    response_serializer=kiseki_dot_v1_dot_control__pb2.SetCachePolicyResponse.SerializeToString,
+            ),
+            'FillProposedKey': grpc.unary_unary_rpc_method_handler(
+                    servicer.FillProposedKey,
+                    request_deserializer=kiseki_dot_v1_dot_control__pb2.FillProposedKeyRequest.FromString,
+                    response_serializer=kiseki_dot_v1_dot_control__pb2.ProposedKeyResponse.SerializeToString,
+            ),
+            'CheckProposedKey': grpc.unary_unary_rpc_method_handler(
+                    servicer.CheckProposedKey,
+                    request_deserializer=kiseki_dot_v1_dot_control__pb2.CheckProposedKeyRequest.FromString,
+                    response_serializer=kiseki_dot_v1_dot_control__pb2.ProposedKeyResponse.SerializeToString,
+            ),
+            'RecordKeyShare': grpc.unary_unary_rpc_method_handler(
+                    servicer.RecordKeyShare,
+                    request_deserializer=kiseki_dot_v1_dot_control__pb2.RecordKeyShareRequest.FromString,
+                    response_serializer=kiseki_dot_v1_dot_control__pb2.RecordKeyShareResponse.SerializeToString,
+            ),
+            'GetOwnKeyAtNode': grpc.unary_unary_rpc_method_handler(
+                    servicer.GetOwnKeyAtNode,
+                    request_deserializer=kiseki_dot_v1_dot_control__pb2.GetOwnKeyAtNodeRequest.FromString,
+                    response_serializer=kiseki_dot_v1_dot_control__pb2.GetOwnKeyAtNodeResponse.SerializeToString,
+            ),
+            'GetOperationRecords': grpc.unary_unary_rpc_method_handler(
+                    servicer.GetOperationRecords,
+                    request_deserializer=kiseki_dot_v1_dot_control__pb2.GetOperationRecordsRequest.FromString,
+                    response_serializer=kiseki_dot_v1_dot_control__pb2.GetOperationRecordsResponse.SerializeToString,
+            ),
+            'SetOperationRecords': grpc.unary_unary_rpc_method_handler(
+                    servicer.SetOperationRecords,
+                    request_deserializer=kiseki_dot_v1_dot_control__pb2.SetOperationRecordsRequest.FromString,
+                    response_serializer=kiseki_dot_v1_dot_control__pb2.SetOperationRecordsResponse.SerializeToString,
+            ),
+            'ReadOperationRecords': grpc.unary_stream_rpc_method_handler(
+                    servicer.ReadOperationRecords,
+                    request_deserializer=kiseki_dot_v1_dot_control__pb2.ReadOperationRecordsRequest.FromString,
+                    response_serializer=kiseki_dot_v1_dot_control__pb2.OperationRecordsPart.SerializeToString,
+            ),
+            'GetRecordLimits': grpc.unary_unary_rpc_method_handler(
+                    servicer.GetRecordLimits,
+                    request_deserializer=kiseki_dot_v1_dot_control__pb2.GetRecordLimitsRequest.FromString,
+                    response_serializer=kiseki_dot_v1_dot_control__pb2.GetRecordLimitsResponse.SerializeToString,
+            ),
+            'SetRecordLimits': grpc.unary_unary_rpc_method_handler(
+                    servicer.SetRecordLimits,
+                    request_deserializer=kiseki_dot_v1_dot_control__pb2.SetRecordLimitsRequest.FromString,
+                    response_serializer=kiseki_dot_v1_dot_control__pb2.SetRecordLimitsResponse.SerializeToString,
+            ),
+            'GetRecordHold': grpc.unary_unary_rpc_method_handler(
+                    servicer.GetRecordHold,
+                    request_deserializer=kiseki_dot_v1_dot_control__pb2.GetRecordHoldRequest.FromString,
+                    response_serializer=kiseki_dot_v1_dot_control__pb2.RecordHold.SerializeToString,
+            ),
+            'SetRecordHold': grpc.unary_unary_rpc_method_handler(
+                    servicer.SetRecordHold,
+                    request_deserializer=kiseki_dot_v1_dot_control__pb2.SetRecordHoldRequest.FromString,
+                    response_serializer=kiseki_dot_v1_dot_control__pb2.RecordHold.SerializeToString,
+            ),
+            'GetRecordPipeline': grpc.unary_unary_rpc_method_handler(
+                    servicer.GetRecordPipeline,
+                    request_deserializer=kiseki_dot_v1_dot_control__pb2.GetRecordPipelineRequest.FromString,
+                    response_serializer=kiseki_dot_v1_dot_control__pb2.RecordPipeline.SerializeToString,
+            ),
+            'SetRecordPipeline': grpc.unary_unary_rpc_method_handler(
+                    servicer.SetRecordPipeline,
+                    request_deserializer=kiseki_dot_v1_dot_control__pb2.SetRecordPipelineRequest.FromString,
+                    response_serializer=kiseki_dot_v1_dot_control__pb2.RecordPipeline.SerializeToString,
+            ),
+            'FetchOperationRecords': grpc.unary_stream_rpc_method_handler(
+                    servicer.FetchOperationRecords,
+                    request_deserializer=kiseki_dot_v1_dot_control__pb2.FetchOperationRecordsRequest.FromString,
+                    response_serializer=kiseki_dot_v1_dot_control__pb2.OperationRecordsPart.SerializeToString,
+            ),
+            'ConfirmOperationRecords': grpc.unary_unary_rpc_method_handler(
+                    servicer.ConfirmOperationRecords,
+                    request_deserializer=kiseki_dot_v1_dot_control__pb2.ConfirmOperationRecordsRequest.FromString,
+                    response_serializer=kiseki_dot_v1_dot_control__pb2.ConfirmOperationRecordsResponse.SerializeToString,
+            ),
+            'GiveUpRecords': grpc.unary_unary_rpc_method_handler(
+                    servicer.GiveUpRecords,
+                    request_deserializer=kiseki_dot_v1_dot_control__pb2.GiveUpRecordsRequest.FromString,
+                    response_serializer=kiseki_dot_v1_dot_control__pb2.GiveUpRecordsResponse.SerializeToString,
+            ),
+            'ListWaitingRecords': grpc.unary_unary_rpc_method_handler(
+                    servicer.ListWaitingRecords,
+                    request_deserializer=kiseki_dot_v1_dot_control__pb2.ListWaitingRecordsRequest.FromString,
+                    response_serializer=kiseki_dot_v1_dot_control__pb2.ListWaitingRecordsResponse.SerializeToString,
             ),
             'SetMaintenanceMode': grpc.unary_unary_rpc_method_handler(
                     servicer.SetMaintenanceMode,
@@ -371,60 +1258,6 @@ class ControlService(object):
             '/kiseki.v1.ControlService/CreateOrganization',
             kiseki_dot_v1_dot_control__pb2.CreateOrganizationRequest.SerializeToString,
             kiseki_dot_v1_dot_control__pb2.CreateOrganizationResponse.FromString,
-            options,
-            channel_credentials,
-            insecure,
-            call_credentials,
-            compression,
-            wait_for_ready,
-            timeout,
-            metadata,
-            _registered_method=True)
-
-    @staticmethod
-    def CreateProject(request,
-            target,
-            options=(),
-            channel_credentials=None,
-            call_credentials=None,
-            insecure=False,
-            compression=None,
-            wait_for_ready=None,
-            timeout=None,
-            metadata=None):
-        return grpc.experimental.unary_unary(
-            request,
-            target,
-            '/kiseki.v1.ControlService/CreateProject',
-            kiseki_dot_v1_dot_control__pb2.CreateProjectRequest.SerializeToString,
-            kiseki_dot_v1_dot_control__pb2.CreateProjectResponse.FromString,
-            options,
-            channel_credentials,
-            insecure,
-            call_credentials,
-            compression,
-            wait_for_ready,
-            timeout,
-            metadata,
-            _registered_method=True)
-
-    @staticmethod
-    def CreateWorkload(request,
-            target,
-            options=(),
-            channel_credentials=None,
-            call_credentials=None,
-            insecure=False,
-            compression=None,
-            wait_for_ready=None,
-            timeout=None,
-            metadata=None):
-        return grpc.experimental.unary_unary(
-            request,
-            target,
-            '/kiseki.v1.ControlService/CreateWorkload',
-            kiseki_dot_v1_dot_control__pb2.CreateWorkloadRequest.SerializeToString,
-            kiseki_dot_v1_dot_control__pb2.CreateWorkloadResponse.FromString,
             options,
             channel_credentials,
             insecure,
@@ -490,7 +1323,7 @@ class ControlService(object):
             _registered_method=True)
 
     @staticmethod
-    def CreateNamespace(request,
+    def CreateProject(request,
             target,
             options=(),
             channel_credentials=None,
@@ -503,9 +1336,63 @@ class ControlService(object):
         return grpc.experimental.unary_unary(
             request,
             target,
-            '/kiseki.v1.ControlService/CreateNamespace',
-            kiseki_dot_v1_dot_control__pb2.CreateNamespaceRequest.SerializeToString,
-            kiseki_dot_v1_dot_control__pb2.CreateNamespaceResponse.FromString,
+            '/kiseki.v1.ControlService/CreateProject',
+            kiseki_dot_v1_dot_control__pb2.CreateProjectRequest.SerializeToString,
+            kiseki_dot_v1_dot_control__pb2.CreateProjectResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def CreateWorkload(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/kiseki.v1.ControlService/CreateWorkload',
+            kiseki_dot_v1_dot_control__pb2.CreateWorkloadRequest.SerializeToString,
+            kiseki_dot_v1_dot_control__pb2.CreateWorkloadResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def ListNamespaces(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/kiseki.v1.ControlService/ListNamespaces',
+            kiseki_dot_v1_dot_control__pb2.ListNamespacesRequest.SerializeToString,
+            kiseki_dot_v1_dot_control__pb2.ListNamespacesResponse.FromString,
             options,
             channel_credentials,
             insecure,
@@ -598,6 +1485,33 @@ class ControlService(object):
             _registered_method=True)
 
     @staticmethod
+    def ListAccessRequests(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/kiseki.v1.ControlService/ListAccessRequests',
+            kiseki_dot_v1_dot_control__pb2.ListAccessRequestsRequest.SerializeToString,
+            kiseki_dot_v1_dot_control__pb2.ListAccessRequestsResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
     def SetQuota(request,
             target,
             options=(),
@@ -614,6 +1528,60 @@ class ControlService(object):
             '/kiseki.v1.ControlService/SetQuota',
             kiseki_dot_v1_dot_control__pb2.SetQuotaRequest.SerializeToString,
             kiseki_dot_v1_dot_control__pb2.SetQuotaResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def GetTenantUsage(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/kiseki.v1.ControlService/GetTenantUsage',
+            kiseki_dot_v1_dot_control__pb2.GetTenantUsageRequest.SerializeToString,
+            kiseki_dot_v1_dot_control__pb2.GetTenantUsageResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def ListQuotaCeilings(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/kiseki.v1.ControlService/ListQuotaCeilings',
+            kiseki_dot_v1_dot_control__pb2.ListQuotaCeilingsRequest.SerializeToString,
+            kiseki_dot_v1_dot_control__pb2.ListQuotaCeilingsResponse.FromString,
             options,
             channel_credentials,
             insecure,
@@ -695,6 +1663,33 @@ class ControlService(object):
             '/kiseki.v1.ControlService/ReleaseRetentionHold',
             kiseki_dot_v1_dot_control__pb2.ReleaseRetentionHoldRequest.SerializeToString,
             kiseki_dot_v1_dot_control__pb2.ReleaseRetentionHoldResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def ListRetentionHolds(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/kiseki.v1.ControlService/ListRetentionHolds',
+            kiseki_dot_v1_dot_control__pb2.ListRetentionHoldsRequest.SerializeToString,
+            kiseki_dot_v1_dot_control__pb2.ListRetentionHoldsResponse.FromString,
             options,
             channel_credentials,
             insecure,
@@ -803,6 +1798,1302 @@ class ControlService(object):
             '/kiseki.v1.ControlService/ListPeers',
             kiseki_dot_v1_dot_control__pb2.ListPeersRequest.SerializeToString,
             kiseki_dot_v1_dot_control__pb2.ListPeersResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def CreateAccessKey(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/kiseki.v1.ControlService/CreateAccessKey',
+            kiseki_dot_v1_dot_control__pb2.CreateAccessKeyRequest.SerializeToString,
+            kiseki_dot_v1_dot_control__pb2.CreateAccessKeyResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def ListAccessKeys(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/kiseki.v1.ControlService/ListAccessKeys',
+            kiseki_dot_v1_dot_control__pb2.ListAccessKeysRequest.SerializeToString,
+            kiseki_dot_v1_dot_control__pb2.ListAccessKeysResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def RevokeAccessKey(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/kiseki.v1.ControlService/RevokeAccessKey',
+            kiseki_dot_v1_dot_control__pb2.RevokeAccessKeyRequest.SerializeToString,
+            kiseki_dot_v1_dot_control__pb2.RevokeAccessKeyResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def ListUnnamedObjects(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/kiseki.v1.ControlService/ListUnnamedObjects',
+            kiseki_dot_v1_dot_control__pb2.ListUnnamedObjectsRequest.SerializeToString,
+            kiseki_dot_v1_dot_control__pb2.ListUnnamedObjectsResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def NameUnnamedObject(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/kiseki.v1.ControlService/NameUnnamedObject',
+            kiseki_dot_v1_dot_control__pb2.NameUnnamedObjectRequest.SerializeToString,
+            kiseki_dot_v1_dot_control__pb2.NameUnnamedObjectResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def RemoveUnnamedObject(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/kiseki.v1.ControlService/RemoveUnnamedObject',
+            kiseki_dot_v1_dot_control__pb2.RemoveUnnamedObjectRequest.SerializeToString,
+            kiseki_dot_v1_dot_control__pb2.RemoveUnnamedObjectResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def GetNamespaceRights(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/kiseki.v1.ControlService/GetNamespaceRights',
+            kiseki_dot_v1_dot_control__pb2.GetNamespaceRightsRequest.SerializeToString,
+            kiseki_dot_v1_dot_control__pb2.GetNamespaceRightsResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def SetNamespaceRights(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/kiseki.v1.ControlService/SetNamespaceRights',
+            kiseki_dot_v1_dot_control__pb2.SetNamespaceRightsRequest.SerializeToString,
+            kiseki_dot_v1_dot_control__pb2.SetNamespaceRightsResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def GetNamespacePolicy(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/kiseki.v1.ControlService/GetNamespacePolicy',
+            kiseki_dot_v1_dot_control__pb2.GetNamespacePolicyRequest.SerializeToString,
+            kiseki_dot_v1_dot_control__pb2.GetNamespacePolicyResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def SetNamespacePolicy(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/kiseki.v1.ControlService/SetNamespacePolicy',
+            kiseki_dot_v1_dot_control__pb2.SetNamespacePolicyRequest.SerializeToString,
+            kiseki_dot_v1_dot_control__pb2.SetNamespacePolicyResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def GetTenantRights(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/kiseki.v1.ControlService/GetTenantRights',
+            kiseki_dot_v1_dot_control__pb2.GetTenantRightsRequest.SerializeToString,
+            kiseki_dot_v1_dot_control__pb2.GetTenantRightsResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def SetTenantRights(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/kiseki.v1.ControlService/SetTenantRights',
+            kiseki_dot_v1_dot_control__pb2.SetTenantRightsRequest.SerializeToString,
+            kiseki_dot_v1_dot_control__pb2.SetTenantRightsResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def ListIdentityProviders(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/kiseki.v1.ControlService/ListIdentityProviders',
+            kiseki_dot_v1_dot_control__pb2.ListIdentityProvidersRequest.SerializeToString,
+            kiseki_dot_v1_dot_control__pb2.ListIdentityProvidersResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def ChangeIdentityProviders(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/kiseki.v1.ControlService/ChangeIdentityProviders',
+            kiseki_dot_v1_dot_control__pb2.ChangeIdentityProvidersRequest.SerializeToString,
+            kiseki_dot_v1_dot_control__pb2.ChangeIdentityProvidersResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def GetLongestReadPin(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/kiseki.v1.ControlService/GetLongestReadPin',
+            kiseki_dot_v1_dot_control__pb2.GetLongestReadPinRequest.SerializeToString,
+            kiseki_dot_v1_dot_control__pb2.GetLongestReadPinResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def SetLongestReadPin(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/kiseki.v1.ControlService/SetLongestReadPin',
+            kiseki_dot_v1_dot_control__pb2.SetLongestReadPinRequest.SerializeToString,
+            kiseki_dot_v1_dot_control__pb2.SetLongestReadPinResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def GetCompression(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/kiseki.v1.ControlService/GetCompression',
+            kiseki_dot_v1_dot_control__pb2.GetCompressionRequest.SerializeToString,
+            kiseki_dot_v1_dot_control__pb2.GetCompressionResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def SetCompression(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/kiseki.v1.ControlService/SetCompression',
+            kiseki_dot_v1_dot_control__pb2.SetCompressionRequest.SerializeToString,
+            kiseki_dot_v1_dot_control__pb2.SetCompressionResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def GetCryptoBoundary(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/kiseki.v1.ControlService/GetCryptoBoundary',
+            kiseki_dot_v1_dot_control__pb2.GetCryptoBoundaryRequest.SerializeToString,
+            kiseki_dot_v1_dot_control__pb2.GetCryptoBoundaryResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def SetCryptoBoundary(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/kiseki.v1.ControlService/SetCryptoBoundary',
+            kiseki_dot_v1_dot_control__pb2.SetCryptoBoundaryRequest.SerializeToString,
+            kiseki_dot_v1_dot_control__pb2.SetCryptoBoundaryResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def GetKeptShards(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/kiseki.v1.ControlService/GetKeptShards',
+            kiseki_dot_v1_dot_control__pb2.GetKeptShardsRequest.SerializeToString,
+            kiseki_dot_v1_dot_control__pb2.GetKeptShardsResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def KeepShards(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/kiseki.v1.ControlService/KeepShards',
+            kiseki_dot_v1_dot_control__pb2.KeepShardsRequest.SerializeToString,
+            kiseki_dot_v1_dot_control__pb2.KeepShardsResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def GetShardBounds(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/kiseki.v1.ControlService/GetShardBounds',
+            kiseki_dot_v1_dot_control__pb2.GetShardBoundsRequest.SerializeToString,
+            kiseki_dot_v1_dot_control__pb2.GetShardBoundsResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def SetShardBounds(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/kiseki.v1.ControlService/SetShardBounds',
+            kiseki_dot_v1_dot_control__pb2.SetShardBoundsRequest.SerializeToString,
+            kiseki_dot_v1_dot_control__pb2.SetShardBoundsResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def MakeBucket(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/kiseki.v1.ControlService/MakeBucket',
+            kiseki_dot_v1_dot_control__pb2.MakeBucketRequest.SerializeToString,
+            kiseki_dot_v1_dot_control__pb2.MakeBucketResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def GetAdvisoryPolicy(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/kiseki.v1.ControlService/GetAdvisoryPolicy',
+            kiseki_dot_v1_dot_control__pb2.GetAdvisoryPolicyRequest.SerializeToString,
+            kiseki_dot_v1_dot_control__pb2.GetAdvisoryPolicyResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def SetAdvisoryState(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/kiseki.v1.ControlService/SetAdvisoryState',
+            kiseki_dot_v1_dot_control__pb2.SetAdvisoryStateRequest.SerializeToString,
+            kiseki_dot_v1_dot_control__pb2.SetAdvisoryStateResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def SetAdvisoryLimits(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/kiseki.v1.ControlService/SetAdvisoryLimits',
+            kiseki_dot_v1_dot_control__pb2.SetAdvisoryLimitsRequest.SerializeToString,
+            kiseki_dot_v1_dot_control__pb2.SetAdvisoryLimitsResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def SetAdvisoryBounds(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/kiseki.v1.ControlService/SetAdvisoryBounds',
+            kiseki_dot_v1_dot_control__pb2.SetAdvisoryBoundsRequest.SerializeToString,
+            kiseki_dot_v1_dot_control__pb2.SetAdvisoryBoundsResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def GetCachePolicy(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/kiseki.v1.ControlService/GetCachePolicy',
+            kiseki_dot_v1_dot_control__pb2.GetCachePolicyRequest.SerializeToString,
+            kiseki_dot_v1_dot_control__pb2.GetCachePolicyResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def SetCachePolicy(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/kiseki.v1.ControlService/SetCachePolicy',
+            kiseki_dot_v1_dot_control__pb2.SetCachePolicyRequest.SerializeToString,
+            kiseki_dot_v1_dot_control__pb2.SetCachePolicyResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def FillProposedKey(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/kiseki.v1.ControlService/FillProposedKey',
+            kiseki_dot_v1_dot_control__pb2.FillProposedKeyRequest.SerializeToString,
+            kiseki_dot_v1_dot_control__pb2.ProposedKeyResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def CheckProposedKey(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/kiseki.v1.ControlService/CheckProposedKey',
+            kiseki_dot_v1_dot_control__pb2.CheckProposedKeyRequest.SerializeToString,
+            kiseki_dot_v1_dot_control__pb2.ProposedKeyResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def RecordKeyShare(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/kiseki.v1.ControlService/RecordKeyShare',
+            kiseki_dot_v1_dot_control__pb2.RecordKeyShareRequest.SerializeToString,
+            kiseki_dot_v1_dot_control__pb2.RecordKeyShareResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def GetOwnKeyAtNode(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/kiseki.v1.ControlService/GetOwnKeyAtNode',
+            kiseki_dot_v1_dot_control__pb2.GetOwnKeyAtNodeRequest.SerializeToString,
+            kiseki_dot_v1_dot_control__pb2.GetOwnKeyAtNodeResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def GetOperationRecords(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/kiseki.v1.ControlService/GetOperationRecords',
+            kiseki_dot_v1_dot_control__pb2.GetOperationRecordsRequest.SerializeToString,
+            kiseki_dot_v1_dot_control__pb2.GetOperationRecordsResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def SetOperationRecords(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/kiseki.v1.ControlService/SetOperationRecords',
+            kiseki_dot_v1_dot_control__pb2.SetOperationRecordsRequest.SerializeToString,
+            kiseki_dot_v1_dot_control__pb2.SetOperationRecordsResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def ReadOperationRecords(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_stream(
+            request,
+            target,
+            '/kiseki.v1.ControlService/ReadOperationRecords',
+            kiseki_dot_v1_dot_control__pb2.ReadOperationRecordsRequest.SerializeToString,
+            kiseki_dot_v1_dot_control__pb2.OperationRecordsPart.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def GetRecordLimits(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/kiseki.v1.ControlService/GetRecordLimits',
+            kiseki_dot_v1_dot_control__pb2.GetRecordLimitsRequest.SerializeToString,
+            kiseki_dot_v1_dot_control__pb2.GetRecordLimitsResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def SetRecordLimits(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/kiseki.v1.ControlService/SetRecordLimits',
+            kiseki_dot_v1_dot_control__pb2.SetRecordLimitsRequest.SerializeToString,
+            kiseki_dot_v1_dot_control__pb2.SetRecordLimitsResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def GetRecordHold(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/kiseki.v1.ControlService/GetRecordHold',
+            kiseki_dot_v1_dot_control__pb2.GetRecordHoldRequest.SerializeToString,
+            kiseki_dot_v1_dot_control__pb2.RecordHold.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def SetRecordHold(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/kiseki.v1.ControlService/SetRecordHold',
+            kiseki_dot_v1_dot_control__pb2.SetRecordHoldRequest.SerializeToString,
+            kiseki_dot_v1_dot_control__pb2.RecordHold.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def GetRecordPipeline(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/kiseki.v1.ControlService/GetRecordPipeline',
+            kiseki_dot_v1_dot_control__pb2.GetRecordPipelineRequest.SerializeToString,
+            kiseki_dot_v1_dot_control__pb2.RecordPipeline.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def SetRecordPipeline(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/kiseki.v1.ControlService/SetRecordPipeline',
+            kiseki_dot_v1_dot_control__pb2.SetRecordPipelineRequest.SerializeToString,
+            kiseki_dot_v1_dot_control__pb2.RecordPipeline.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def FetchOperationRecords(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_stream(
+            request,
+            target,
+            '/kiseki.v1.ControlService/FetchOperationRecords',
+            kiseki_dot_v1_dot_control__pb2.FetchOperationRecordsRequest.SerializeToString,
+            kiseki_dot_v1_dot_control__pb2.OperationRecordsPart.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def ConfirmOperationRecords(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/kiseki.v1.ControlService/ConfirmOperationRecords',
+            kiseki_dot_v1_dot_control__pb2.ConfirmOperationRecordsRequest.SerializeToString,
+            kiseki_dot_v1_dot_control__pb2.ConfirmOperationRecordsResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def GiveUpRecords(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/kiseki.v1.ControlService/GiveUpRecords',
+            kiseki_dot_v1_dot_control__pb2.GiveUpRecordsRequest.SerializeToString,
+            kiseki_dot_v1_dot_control__pb2.GiveUpRecordsResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def ListWaitingRecords(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/kiseki.v1.ControlService/ListWaitingRecords',
+            kiseki_dot_v1_dot_control__pb2.ListWaitingRecordsRequest.SerializeToString,
+            kiseki_dot_v1_dot_control__pb2.ListWaitingRecordsResponse.FromString,
             options,
             channel_credentials,
             insecure,

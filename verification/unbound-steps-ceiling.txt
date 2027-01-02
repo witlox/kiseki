@@ -11,7 +11,7 @@
 # property of the suite and not a matcher artifact. Reducing it is its own
 # work and is not funded by 18f; the gate exists so it cannot grow while
 # that work is sequenced.
-1682
+1641
 # 2026-12-12: 1867 -> 1874. The audit-emission tranche parked 8 scenario
 # lines whose steps fabricated the audit event they asserted on (one step
 # def bound two of those lines, hence +7 not +8). The claims are recorded
@@ -33,3 +33,4 @@
 # 2026-12-31: 1809 -> 1803, with the steps of a maintenance mode that existed only in memory.
 # 2026-12-31: 1803 -> 1777, with the steps of a cache policy that no server had (I-CC9 has a scenario on real servers).
 # 2027-01-01: 1777 -> 1682, with the steps of key providers that no server asked (I-K16 has scenarios on real servers).
+# 2027-01-02: 1682 -> 1641, with the steps of organizations, projects and namespaces that only a test kept (an organization has scenarios on real servers).

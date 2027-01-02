@@ -73,7 +73,7 @@ pub fn shown(ms: u64) -> String {
 
 /// A name comes from a certificate or a provider: nothing in it may look like another field
 /// or line.
-fn quoted(text: &str) -> String {
+pub fn quoted(text: &str) -> String {
     serde_json::Value::from(text).to_string()
 }
 

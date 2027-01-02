@@ -3502,14 +3502,6 @@ pub async fn run_main(
     // (`POST /admin/topology/namespaces`, #68). Read-only callers
     // already use `cluster_control_state_for_ui` above.
     let cluster_control_store_for_ui = cluster_control_store.clone();
-    // Pre-construct the tenant + namespace + drain handles so the
-    // admin UI can share them with the gRPC `ControlService` further
-    // below. The gRPC service is built after this point — both
-    // consumers see the same in-memory state.
-    let control_tenants_for_ui: Arc<kiseki_control::tenant::TenantStore> =
-        Arc::new(kiseki_control::tenant::TenantStore::new());
-    let control_namespaces_for_ui: Arc<kiseki_control::namespace::NamespaceStore> =
-        Arc::new(kiseki_control::namespace::NamespaceStore::new());
     let drain_orchestrator: Arc<kiseki_control::node_lifecycle::DrainOrchestrator> =
         Arc::new(kiseki_control::node_lifecycle::DrainOrchestrator::new());
     let access_requests: Arc<dyn kiseki_control::iam::AccessRequestRegistry> =
@@ -3518,10 +3510,7 @@ pub async fn run_main(
             None => Arc::new(kiseki_control::iam::LocalAccessRequests::default()),
         };
     let access_requests_for_spawn = Arc::clone(&access_requests);
-    // UI handles cloned for the spawn (originals stay in scope to
-    // pass to the gRPC `ControlService` further down).
-    let tenants_for_spawn = Arc::clone(&control_tenants_for_ui);
-    let namespaces_for_spawn = Arc::clone(&control_namespaces_for_ui);
+    // For the admin UI; the originals go to the gRPC services further down.
     let drain_for_spawn = Arc::clone(&drain_orchestrator);
     let rights_for_spawn = kept_rights.clone();
     let small_objects_for_ui = small_store.clone();
@@ -3558,8 +3547,6 @@ pub async fn run_main(
             Some(audit_for_spawn),
             master_keys_for_ui,
             key_status_for_ui,
-            Some(tenants_for_spawn),
-            Some(namespaces_for_spawn),
             access_requests_for_spawn,
             Some(drain_for_spawn),
             master_key_ready_for_health,
@@ -4421,19 +4408,12 @@ pub async fn run_main(
     // --- gRPC services ---
 
     // Control plane (ADR-027: Rust-only).
-    // The tenant + namespace stores are pre-built above so the admin
-    // UI shares the same in-memory state as this gRPC service.
-    let mut control_grpc = ControlGrpc::with_namespaces(
-        Arc::clone(&control_tenants_for_ui),
-        Arc::clone(&control_namespaces_for_ui),
-    );
+    let mut control_grpc = ControlGrpc::new();
     // D28e: with a control-plane Raft, retention holds are recorded there
     // and every node's reclaim fence honours them; without one,
     // `SetRetentionHold` refuses.
     if let Some(registry) = control_registry.as_ref() {
-        control_grpc = control_grpc
-            .with_hold_registry(Arc::clone(registry) as _)
-            .with_tenant_tags(Arc::clone(registry) as _);
+        control_grpc = control_grpc.with_hold_registry(Arc::clone(registry) as _);
     }
     if let (Some(registry), Some(store)) = (&control_registry, &cluster_control_store) {
         let keys = crate::cluster_control::access_keys::AccessKeys {
@@ -4442,6 +4422,12 @@ pub async fn run_main(
             tenant_keys: Arc::clone(&tenant_key_cache),
         };
         control_grpc = control_grpc.with_access_keys(Arc::new(keys));
+        let organizations = crate::cluster_control::organizations::OrganizationsAdmin {
+            registry: Arc::clone(registry),
+            store: Arc::clone(store),
+            keys: Arc::clone(&tenant_key_cache) as _,
+        };
+        control_grpc = control_grpc.with_organizations(Arc::new(organizations));
         let records = crate::cluster_control::operation_records::RecordsAdmin {
             registry: Arc::clone(registry),
             store: Arc::clone(store),

@@ -222,41 +222,12 @@ single devices are not measured.
 
 ## Tenants tab
 
-The Tenants tab lists the organizations. Their projects, workloads and
-namespaces are the tenant's own data (I-T4), so the tab does not show them.
+The Tenants tab lists the organizations: the id, the name and the compliance tags, as this node has
+them. A tenant that nobody made a record of is not there, and works all the same. What a tenant has,
+its namespaces among them, is its own (I-T4), so the tab does not show it.
 
-They are reachable via these routes. All but the first need
-`?access_request=<id>`, an access request the tenant's admin approved
-([REST API](../api/rest.md#reads-of-a-tenants-data)):
-
-- `GET /admin/tenants/orgs`
-- `GET /admin/tenants/projects`
-- `GET /admin/tenants/workloads`
-- `GET /admin/tenants/namespaces`
-
-`kiseki-admin tenant list --type org|project|workload|namespace
-[--access-request ID]`
-prints the JSON or a tabular view.
-
-Create + describe verbs (D3) are now available over HTTP:
-
-- `POST /admin/tenants/orgs`
-- `POST /admin/tenants/projects` — body `{org_id, name}`
-- `POST /admin/tenants/workloads` — body `{project_id, name}`
-- `POST /admin/tenants/namespaces` — body `{workload_id, name}`
-- `GET /admin/tenants/describe?id=<id>` — auto-detects type
-
-A tenant cannot be deleted yet. Its admin can destroy its key
-([crypto-shred](key-management.md#crypto-shred)).
-
-CLI equivalents:
-
-```bash
-kiseki-admin tenant create-project <org-id> <name>
-kiseki-admin tenant create-workload <project-id> <name>
-kiseki-admin tenant create-namespace <workload-id> <name>
-kiseki-admin tenant describe <id>
-```
+There is nothing to change here, and no HTTP route. Use
+[`kiseki-admin tenant`](../api/cli.md#tenant) and [`kiseki-admin access`](../api/cli.md#access).
 
 ---
 

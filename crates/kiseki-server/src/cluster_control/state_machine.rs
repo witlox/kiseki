@@ -50,6 +50,7 @@ use super::forced::{ForcedRemoval, ForcedRemovals};
 use super::key_counts::KeyCounts;
 use super::merges::{MergedShard, PreparedMerge};
 use super::operation_records::Switches;
+use super::organizations::OrganizationRecord;
 use super::quotas::QuotaRecords;
 use super::splits::PreparedSplit;
 use super::store::ApplyHook;
@@ -277,6 +278,10 @@ pub struct ControlSnapshot {
     /// `I-NG6c`: in which buckets clients may get keys.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub crypto_boundaries: std::collections::BTreeMap<uuid::Uuid, Boundary>,
+    /// ADR-025: what a cluster admin calls the tenants, by their id. Until the first is made a node
+    /// of the version before can read the snapshots.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub organizations: std::collections::BTreeMap<uuid::Uuid, OrganizationRecord>,
 }
 
 /// The rights that tenants' admins set. All of it is sealed, each record under its
@@ -434,6 +439,8 @@ pub(crate) struct StateMachineInner {
     key_shares: KeyShares,
     /// See [`ControlSnapshot::crypto_boundaries`].
     crypto_boundaries: std::collections::BTreeMap<uuid::Uuid, Boundary>,
+    /// See [`ControlSnapshot::organizations`].
+    pub(super) organizations: std::collections::BTreeMap<uuid::Uuid, OrganizationRecord>,
     /// [`ControlStateMachine::capacity_of`] as it was worked out last, by tenant.
     pub(crate) capacity_kept: parking_lot::Mutex<HashMap<uuid::Uuid, Arc<CapacityTerms>>>,
     pub(crate) last_applied_log: Option<LogIdOf<C>>,
@@ -483,6 +490,7 @@ impl StateMachineInner {
             cache: CachePolicies::default(),
             key_shares: KeyShares::new(),
             crypto_boundaries: std::collections::BTreeMap::new(),
+            organizations: std::collections::BTreeMap::new(),
             capacity_kept: parking_lot::Mutex::default(),
             last_applied_log: None,
             last_membership: StoredMembershipOf::<C>::default(),
@@ -521,6 +529,7 @@ impl StateMachineInner {
             cache: self.cache.clone(),
             key_shares: self.key_shares.clone(),
             crypto_boundaries: self.crypto_boundaries.clone(),
+            organizations: self.organizations.clone(),
         }
     }
 
@@ -935,6 +944,11 @@ impl StateMachineInner {
                 kept.extend(tags.iter().cloned());
                 ControlResponse::Applied
             }
+            ControlCommand::CreateOrganization {
+                tenant_id,
+                name,
+                tags,
+            } => self.create_organization(*tenant_id, name, tags),
             ControlCommand::RecordAccessKey {
                 tenant_id,
                 id,
@@ -1537,6 +1551,7 @@ impl ControlStateMachine {
             | ControlCommand::SetCryptoBoundary { .. }
             | ControlCommand::SetAdvisoryPolicy { .. }
             | ControlCommand::RecordKeyCount { .. }
+            | ControlCommand::CreateOrganization { .. }
             | ControlCommand::SetReadStaleness { .. } => {}
         }
     }
@@ -2360,6 +2375,7 @@ impl RaftStateMachine<C> for ControlStateMachine {
             inner.merging = snap.merging;
             inner.key_shares = snap.key_shares;
             inner.crypto_boundaries = snap.crypto_boundaries;
+            inner.organizations = snap.organizations;
             inner.shard_bounds = snap.shard_bounds;
             inner.cache = snap.cache;
             inner.capacity_kept.get_mut().clear();
@@ -2904,6 +2920,7 @@ pub(super) mod tests {
             cache: CachePolicies::default(),
             key_shares: KeyShares::new(),
             crypto_boundaries: std::collections::BTreeMap::new(),
+            organizations: std::collections::BTreeMap::new(),
         };
         let bytes = serde_json::to_vec(&snap).expect("serialize");
         let parsed: ControlSnapshot = serde_json::from_slice(&bytes).expect("deserialize");
@@ -3181,6 +3198,7 @@ pub(super) mod tests {
             cache: CachePolicies::default(),
             key_shares: KeyShares::new(),
             crypto_boundaries: std::collections::BTreeMap::new(),
+            organizations: std::collections::BTreeMap::new(),
         };
         let bytes = serde_json::to_vec(&snap).expect("serialize");
         let parsed: ControlSnapshot = serde_json::from_slice(&bytes).expect("deserialize");

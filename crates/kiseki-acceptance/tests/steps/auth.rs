@@ -196,14 +196,6 @@ async fn when_idp_token(_w: &mut KisekiWorld) {
     // extraction via SpiffeId parsing.
 }
 
-#[then("the token is validated against the tenant's IdP")]
-async fn then_idp_validated(w: &mut KisekiWorld) {
-    // Token validation uses the IAM subsystem. Verify the control plane
-    // tenant store has the tenant registered (IdP config lives there).
-    let org = w.control.tenant_store.get_org("org-pharma");
-    assert!(org.is_ok(), "tenant must exist for IdP validation");
-}
-
 #[then("the workload_id is extracted from the token")]
 async fn then_wl_extracted(_w: &mut KisekiWorld) {
     // Workload identity extraction: SPIFFE URI format.
@@ -254,15 +246,6 @@ async fn then_tenant_notified(_w: &mut KisekiWorld) {
 #[given(regex = r#"^"(\S+)" has NOT configured an external IdP$"#)]
 async fn given_no_idp(w: &mut KisekiWorld, t: String) {
     w.ensure_tenant(&t);
-}
-
-#[then("the connection is accepted with org-level identity only")]
-async fn then_org_identity(w: &mut KisekiWorld) {
-    // Without IdP, org-level identity is sufficient for connection.
-    // Verify the tenant exists in the control-plane store.
-    let org = w.control.tenant_store.get_org("org-pharma");
-    assert!(org.is_ok(), "org-level identity should be sufficient");
-    assert!(w.last_error.is_none(), "connection should be accepted");
 }
 
 #[then("no second-stage auth is required")]
@@ -411,7 +394,6 @@ async fn given_nfs_client(_w: &mut KisekiWorld, _gw: String) {
 async fn given_gw_tenant(w: &mut KisekiWorld, t: String) {
     // Precondition: gateway is configured for tenant t.
     w.ensure_tenant(&t);
-    w.ensure_control_tenant(&t);
 }
 
 #[when("the NFS client authenticates (Kerberos, AUTH_SYS, or TLS)")]
@@ -429,14 +411,6 @@ async fn then_gw_validates(w: &mut KisekiWorld) {
         w.legacy.nfs_ctx.tenant_id != kiseki_common::ids::OrgId(uuid::Uuid::nil()),
         "gateway should be bound to a tenant"
     );
-}
-
-#[then("maps the client identity to the tenant's authorization model")]
-async fn then_maps_identity(w: &mut KisekiWorld) {
-    // Identity mapping: NFS client identity → tenant authorization model.
-    // Verify the tenant exists in the control plane for authorization.
-    let org = w.control.tenant_store.get_org("org-pharma");
-    assert!(org.is_ok(), "tenant must exist for identity mapping");
 }
 
 #[then("the NFS session is established")]
@@ -457,7 +431,6 @@ async fn then_nfs_session(w: &mut KisekiWorld) {
 #[given("an S3 client sends a request with AWS SigV4 signature")]
 async fn given_s3_sigv4(w: &mut KisekiWorld) {
     // Precondition: S3 client sends a request with AWS SigV4 signature.
-    w.ensure_control_tenant("org-pharma");
 }
 
 #[when(regex = r#"^the gateway "(\S+)" validates the signature$"#)]
@@ -465,14 +438,6 @@ async fn when_s3_validate(_w: &mut KisekiWorld, _gw: String) {
     // Gateway validates the S3 SigV4 signature.
     // In-memory: signature validation is structural — the Then steps verify
     // tenant and policy resolution.
-}
-
-#[then("the access key is resolved to a tenant + workload identity")]
-async fn then_key_resolved(w: &mut KisekiWorld) {
-    // Access key resolution maps to a tenant ID.
-    // Verify the tenant store can look up the org.
-    let org = w.control.tenant_store.get_org("org-pharma");
-    assert!(org.is_ok(), "access key should resolve to a known tenant");
 }
 
 #[then("the request is authorized against the tenant's policy")]

@@ -816,6 +816,24 @@ impl ClusterHarness {
         self.wait_for_data_path(Duration::from_secs(30)).await
     }
 
+    /// Stop every node, and then start them all. Each waits for a majority before it is ready, so
+    /// [`Self::restart_nodes`], which waits for one after the other, cannot do this.
+    pub async fn restart_all(&mut self) -> Result<(), String> {
+        for node in self.nodes.values_mut() {
+            let _ = node.process.kill();
+            let _ = node.process.wait();
+        }
+        let ids: Vec<u64> = self.nodes.keys().copied().collect();
+        for id in &ids {
+            self.respawn(*id)?;
+        }
+        for node in self.nodes.values_mut() {
+            wait_for_admin(node, admin_ready_timeout()).await?;
+        }
+        self.wait_for_quorum(Duration::from_secs(30)).await?;
+        self.wait_for_data_path(Duration::from_secs(30)).await
+    }
+
     /// Restart node `id` with `KISEKI_PROFILE` set to `profile` instead of
     /// the cluster's, without waiting for it to become ready: the cluster
     /// profile rule (owner decision, 2026-12-19) should stop it.
@@ -855,6 +873,13 @@ impl ClusterHarness {
     }
 
     async fn restart_node_inner(&mut self, id: u64) -> Result<(), String> {
+        self.respawn(id)?;
+        // Readiness needs &mut for the liveness probe.
+        let node = self.nodes.get_mut(&id).ok_or("the node is gone")?;
+        wait_for_admin(node, admin_ready_timeout()).await
+    }
+
+    fn respawn(&mut self, id: u64) -> Result<(), String> {
         let node = self
             .nodes
             .get_mut(&id)
@@ -881,9 +906,7 @@ impl ClusterHarness {
         let old_child = std::mem::replace(&mut node.process, new_child);
         // Old child already reaped; drop it explicitly to be tidy.
         drop(old_child);
-        // Borrow `node` directly rather than re-looking-up via
-        // `self.node(id)`: readiness now needs &mut for the liveness probe.
-        wait_for_admin(node, admin_ready_timeout()).await
+        Ok(())
     }
 
     /// Wait until every live node reports the same non-zero `leader_id`.

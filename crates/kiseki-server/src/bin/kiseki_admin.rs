@@ -18,6 +18,8 @@ use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::time::Duration;
 
+#[path = "admin/access.rs"]
+mod access;
 #[path = "admin/advisory.rs"]
 mod advisory;
 #[path = "admin/bucket.rs"]
@@ -64,6 +66,8 @@ mod retention_hold;
 mod rights;
 #[path = "admin/shards.rs"]
 mod shards;
+#[path = "admin/tenant.rs"]
+mod tenant;
 #[path = "admin/tuning.rs"]
 mod tuning;
 
@@ -821,29 +825,16 @@ enum Command {
         /// endpoint. See ADR-009 + 2026-05-15 follow-ups doc D5.
         local_only: bool,
     },
-    /// `tenant <subcmd>`
-    TenantCreateOrg {
-        name: String,
+    /// `tenant …`: what the cluster calls its tenants, and what they have (ADR-025).
+    Tenant {
+        step: tenant::Step,
+        control: ServerTarget,
     },
-    TenantCreateProject {
-        org_id: String,
-        name: String,
-    },
-    TenantCreateWorkload {
-        project_id: String,
-        name: String,
-    },
-    TenantCreateNamespace {
-        workload_id: String,
-        name: String,
-    },
-    TenantDescribe {
-        id: String,
-        access: TenantAccess,
-    },
-    TenantList {
-        kind: String,
-        access: TenantAccess,
+    /// `access …`: a cluster admin asks for access to what is a tenant's, and its admin answers
+    /// (`I-T4`).
+    Access {
+        step: access::Step,
+        control: ServerTarget,
     },
     /// `drain <node-id>`, `drain cancel <node-id>`.
     Drain {
@@ -1111,12 +1102,21 @@ fn print_usage() {
          \x20 shard merge <id> <id>          Merge two neighbours; asked of any node\n\
          \x20 forwarding                     Stale-leader counters\n\
          \x20 metadata-capacity              Metadata-role device capacity + cluster_max_files (ADR-030)\n\
-         \x20 tenant list [--type org|project|workload|namespace] [--access-request ID]\n\
-         \x20 tenant create-org <name>\n\
-         \x20 tenant create-project <org-id> <name>\n\
-         \x20 tenant create-workload <project-id> <name>\n\
-         \x20 tenant create-namespace <workload-id> <name>\n\
-         \x20 tenant describe <id> [--access-request ID]\n\
+         \x20 tenant list                    Each tenant that has a name here, or tags, as a\n\
+         \x20                                cluster admin. A tenant works without a name\n\
+         \x20 tenant create-org <name> [--tag hipaa|gdpr|revfadp|swiss-residency]...\n\
+         \x20                                A new tenant's id, as a cluster admin. Its namespaces\n\
+         \x20                                it makes itself, with `bucket make`\n\
+         \x20 tenant describe [<tenant-id>]  One of them; your own, as its admin\n\
+         \x20 tenant namespaces [<tenant-id> --access-request ID]\n\
+         \x20                                Your tenant's, as its admin; another's, as a cluster\n\
+         \x20                                admin with the access request that it approved\n\
+         \x20 access request <tenant-id> [--namespace ID] [--read-write] [--hours N]\n\
+         \x20                                As a cluster admin, ask a tenant for access\n\
+         \x20 access approve <id>            Give it, as that tenant's admin\n\
+         \x20 access deny <id> [--reason TEXT]\n\
+         \x20 access list                    What you asked for, or what your tenant is asked\n\
+         \x20     with --control, --ca, --cert, --key as for access-key\n\
          \x20 audit query [--tenant T] [--type X] [--limit N] [--from S] [--local-only]\n\
          \x20   (--tenant needs KISEKI_AUDIT_CROSS_TENANT_READ=true on the server:\n\
          \x20    a tenant-scoped read from the admin surface is a documented\n\
@@ -1193,6 +1193,7 @@ fn print_usage() {
          \x20 retention-hold set <hold-id> bucket <bucket>|tenant <tenant-id> --reason TEXT\n\
          \x20     Keep the data on the disks until the hold is released, as a cluster admin\n\
          \x20 retention-hold release <hold-id>\n\
+         \x20 retention-hold list          All there are, also those that a HIPAA tag makes\n\
          \x20 read-pins show <bucket>       How long a read pin of the bucket may last\n\
          \x20 read-pins longest <bucket> <seconds>|none|default   Set it, at most 300\n\
          \x20     with --control, --ca, --cert, --key as for access-key\n\
@@ -1382,7 +1383,14 @@ fn parse_subcommand(args: &[String], start: usize) -> Result<Command, String> {
         "forwarding" => Ok(Command::Forwarding),
         "metadata-capacity" | "meta-capacity" => Ok(Command::MetadataCapacity),
         "audit" => parse_audit(&args[i..]),
-        "tenant" => parse_tenant(&args[i..]),
+        "tenant" => {
+            let asked = tenant::parse(&args[i..]);
+            asked.map(|(step, control)| Command::Tenant { step, control })
+        }
+        "access" => {
+            let asked = access::parse(&args[i..]);
+            asked.map(|(step, control)| Command::Access { step, control })
+        }
         "drain" => parse_drain(&args[i..]),
         "keys" => parse_keys(&args[i..]),
         "access-key" => parse_access_key(&args[i..]),
@@ -1718,123 +1726,6 @@ fn parse_audit(rest: &[String]) -> Result<Command, String> {
         from,
         local_only,
     })
-}
-
-/// What a read of a tenant's data relies on (I-T4, I-A7): the tenant's
-/// approval, or, on a server that opted in, only the tenant's name.
-#[derive(Debug, Default, PartialEq, Eq)]
-struct TenantAccess {
-    access_request: Option<String>,
-    tenant: Option<String>,
-}
-
-impl TenantAccess {
-    /// Take the option at `rest[*i]` if it is one of these.
-    fn take(&mut self, rest: &[String], i: &mut usize) -> Result<bool, String> {
-        let slot = match rest[*i].as_str() {
-            "--access-request" => &mut self.access_request,
-            "--tenant" => &mut self.tenant,
-            _ => return Ok(false),
-        };
-        let value = rest
-            .get(*i + 1)
-            .ok_or_else(|| format!("{} requires a value", rest[*i]))?;
-        *slot = Some(value.clone());
-        *i += 2;
-        Ok(true)
-    }
-
-    /// `path` with these as query parameters.
-    fn on(&self, path: &str) -> String {
-        let mut out = path.to_owned();
-        for (key, value) in [
-            ("access_request", &self.access_request),
-            ("tenant", &self.tenant),
-        ] {
-            if let Some(v) = value {
-                out.push(if out.contains('?') { '&' } else { '?' });
-                let _ = write!(out, "{key}={}", url_encode(v));
-            }
-        }
-        out
-    }
-}
-
-fn parse_tenant(rest: &[String]) -> Result<Command, String> {
-    let sub = rest
-        .first()
-        .ok_or("tenant requires a subcommand (list, create-org, create-project, create-workload, create-namespace, describe, delete)")?;
-    match sub.as_str() {
-        "list" => {
-            // optional --type flag; default = orgs
-            let mut kind = String::from("org");
-            let mut access = TenantAccess::default();
-            let mut i = 1;
-            while i < rest.len() {
-                if access.take(rest, &mut i)? {
-                    continue;
-                }
-                match rest[i].as_str() {
-                    "--type" => {
-                        i += 1;
-                        kind = rest.get(i).ok_or("--type requires a value")?.clone();
-                    }
-                    other => return Err(format!("unknown tenant list option: {other}")),
-                }
-                i += 1;
-            }
-            Ok(Command::TenantList { kind, access })
-        }
-        "create-org" => {
-            let name = rest.get(1).ok_or("create-org requires <name>")?.clone();
-            Ok(Command::TenantCreateOrg { name })
-        }
-        "create-project" => {
-            let org_id = rest
-                .get(1)
-                .ok_or("create-project requires <org-id> <name>")?
-                .clone();
-            let name = rest
-                .get(2)
-                .ok_or("create-project requires <org-id> <name>")?
-                .clone();
-            Ok(Command::TenantCreateProject { org_id, name })
-        }
-        "create-workload" => {
-            let project_id = rest
-                .get(1)
-                .ok_or("create-workload requires <project-id> <name>")?
-                .clone();
-            let name = rest
-                .get(2)
-                .ok_or("create-workload requires <project-id> <name>")?
-                .clone();
-            Ok(Command::TenantCreateWorkload { project_id, name })
-        }
-        "create-namespace" => {
-            let workload_id = rest
-                .get(1)
-                .ok_or("create-namespace requires <workload-id> <name>")?
-                .clone();
-            let name = rest
-                .get(2)
-                .ok_or("create-namespace requires <workload-id> <name>")?
-                .clone();
-            Ok(Command::TenantCreateNamespace { workload_id, name })
-        }
-        "describe" => {
-            let id = rest.get(1).ok_or("describe requires <id>")?.clone();
-            let mut access = TenantAccess::default();
-            let mut i = 2;
-            while i < rest.len() {
-                if !access.take(rest, &mut i)? {
-                    return Err(format!("unknown tenant describe option: {}", rest[i]));
-                }
-            }
-            Ok(Command::TenantDescribe { id, access })
-        }
-        other => Err(format!("unknown tenant subcommand: {other}")),
-    }
 }
 
 fn parse_drain(rest: &[String]) -> Result<Command, String> {
@@ -3239,78 +3130,8 @@ fn main() {
             };
             http_get(&args.endpoint, &path).map(|b| if json { b } else { format_audit(&b) })
         }
-        Command::TenantList { kind, access } => {
-            let path = match kind.as_str() {
-                "project" | "projects" => "/admin/tenants/projects",
-                "workload" | "workloads" => "/admin/tenants/workloads",
-                "namespace" | "namespaces" => "/admin/tenants/namespaces",
-                _ => "/admin/tenants/orgs",
-            };
-            http_get(&args.endpoint, &access.on(path)).map(|b| {
-                if json {
-                    b
-                } else {
-                    format_tenants(&b, &kind)
-                }
-            })
-        }
-        Command::TenantCreateOrg { name } => {
-            let body = format!(r#"{{"name":"{}"}}"#, json_escape(&name));
-            http_post(&args.endpoint, "/admin/tenants/orgs", &body).map(|b| {
-                if json {
-                    b
-                } else {
-                    format!("Created org: {b}\n")
-                }
-            })
-        }
-        Command::TenantCreateProject { org_id, name } => {
-            let body = format!(
-                r#"{{"org_id":"{}","name":"{}"}}"#,
-                json_escape(&org_id),
-                json_escape(&name),
-            );
-            http_post(&args.endpoint, "/admin/tenants/projects", &body).map(|b| {
-                if json {
-                    b
-                } else {
-                    format!("Created project: {b}\n")
-                }
-            })
-        }
-        Command::TenantCreateWorkload { project_id, name } => {
-            let body = format!(
-                r#"{{"project_id":"{}","name":"{}"}}"#,
-                json_escape(&project_id),
-                json_escape(&name),
-            );
-            http_post(&args.endpoint, "/admin/tenants/workloads", &body).map(|b| {
-                if json {
-                    b
-                } else {
-                    format!("Created workload: {b}\n")
-                }
-            })
-        }
-        Command::TenantCreateNamespace { workload_id, name } => {
-            let body = format!(
-                r#"{{"workload_id":"{}","name":"{}"}}"#,
-                json_escape(&workload_id),
-                json_escape(&name),
-            );
-            http_post(&args.endpoint, "/admin/tenants/namespaces", &body).map(|b| {
-                if json {
-                    b
-                } else {
-                    format!("Created namespace: {b}\n")
-                }
-            })
-        }
-        Command::TenantDescribe { id, access } => {
-            let path = format!("/admin/tenants/describe?id={}", url_encode(&id));
-            http_get(&args.endpoint, &access.on(&path))
-                .map(|b| if json { b } else { format!("{b}\n") })
-        }
+        Command::Tenant { step, control } => tenant::run(&step, &control, json),
+        Command::Access { step, control } => access::run(&step, &control, json),
         Command::Device { step, node } => devices::run(&step, &node, json),
         Command::Pool { step, node } => pools::run(&step, &node, json),
         Command::Tuning { step, node } => tuning::run(&step, &node, json),
@@ -3695,30 +3516,6 @@ fn format_audit(body: &str) -> String {
         );
     }
     out + &before
-}
-
-fn format_tenants(body: &str, kind: &str) -> String {
-    let key = match kind {
-        "project" | "projects" => "projects",
-        "workload" | "workloads" => "workloads",
-        "namespace" | "namespaces" => "namespaces",
-        _ => "orgs",
-    };
-    let arr = json_array_value(body, key).unwrap_or("[]");
-    let items = json_array_elements(arr);
-    if items.is_empty() {
-        return format!("No {key}.\n");
-    }
-    let mut out = format!("\n{BOLD}{:<40} {}{RESET}\n", "ID", "NAME");
-    for it in &items {
-        let _ = writeln!(
-            out,
-            "{:<40} {}",
-            json_str(it, "id").unwrap_or("?"),
-            json_str(it, "name").unwrap_or(""),
-        );
-    }
-    out
 }
 
 fn format_drains(body: &str) -> String {
@@ -4363,87 +4160,6 @@ mod tests {
         assert!(out.contains("forward request to"));
     }
 
-    #[test]
-    fn tenant_create_project_requires_org_and_name() {
-        let cmd = parse(&["tenant", "create-project", "ORG-1", "myproj"]).unwrap();
-        match cmd {
-            Command::TenantCreateProject { org_id, name } => {
-                assert_eq!(org_id, "ORG-1");
-                assert_eq!(name, "myproj");
-            }
-            _ => panic!("expected TenantCreateProject"),
-        }
-        assert!(parse(&["tenant", "create-project", "ORG-1"]).is_err());
-        assert!(parse(&["tenant", "create-project"]).is_err());
-    }
-
-    #[test]
-    fn tenant_create_workload_requires_project_and_name() {
-        let cmd = parse(&["tenant", "create-workload", "PROJ-1", "trainer"]).unwrap();
-        match cmd {
-            Command::TenantCreateWorkload { project_id, name } => {
-                assert_eq!(project_id, "PROJ-1");
-                assert_eq!(name, "trainer");
-            }
-            _ => panic!("expected TenantCreateWorkload"),
-        }
-        assert!(parse(&["tenant", "create-workload"]).is_err());
-    }
-
-    #[test]
-    fn tenant_create_namespace_requires_workload_and_name() {
-        let cmd = parse(&["tenant", "create-namespace", "WL-1", "ns-a"]).unwrap();
-        match cmd {
-            Command::TenantCreateNamespace { workload_id, name } => {
-                assert_eq!(workload_id, "WL-1");
-                assert_eq!(name, "ns-a");
-            }
-            _ => panic!("expected TenantCreateNamespace"),
-        }
-    }
-
-    #[test]
-    fn tenant_describe_takes_one_id() {
-        let cmd = parse(&["tenant", "describe", "ORG-1"]).unwrap();
-        match cmd {
-            Command::TenantDescribe { id, .. } => assert_eq!(id, "ORG-1"),
-            _ => panic!("expected TenantDescribe"),
-        }
-        assert!(parse(&["tenant", "describe"]).is_err());
-    }
-
-    #[test]
-    fn tenant_reads_name_their_access_request() {
-        let cmd = parse(&[
-            "tenant",
-            "list",
-            "--access-request",
-            "r 1",
-            "--type",
-            "project",
-        ]);
-        let Command::TenantList { kind, access } = cmd.unwrap() else {
-            panic!("expected TenantList")
-        };
-        assert_eq!(kind, "project");
-        assert_eq!(access.on("/p"), "/p?access_request=r%201");
-        let cmd = parse(&[
-            "tenant",
-            "describe",
-            "x",
-            "--access-request",
-            "r",
-            "--tenant",
-            "t",
-        ]);
-        let Command::TenantDescribe { access, .. } = cmd.unwrap() else {
-            panic!("expected TenantDescribe")
-        };
-        assert_eq!(access.on("/d?id=x"), "/d?id=x&access_request=r&tenant=t");
-        assert!(parse(&["tenant", "list", "--access-request"]).is_err());
-        assert!(parse(&["tenant", "describe", "x", "--nope"]).is_err());
-    }
-
     /// What did nothing and said "done" is gone.
     #[test]
     fn words_that_did_nothing_are_refused() {
@@ -4451,7 +4167,6 @@ mod tests {
             &["pool", "rebalance", "fast"][..],
             &["pool", "set-threshold", "fast", "--warning", "75"],
             &["device", "add", "d", "--pool", "fast"],
-            &["tenant", "delete", "ORG-1", "--yes"],
         ] {
             let why = parse(words).err().expect("refused");
             let refused = why.starts_with("unknown ") || why.contains(" takes `");

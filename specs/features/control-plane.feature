@@ -8,16 +8,49 @@ Feature: Control Plane - Tenancy, IAM, policy, placement, federation
     Given a Kiseki cluster managed by cluster admin "admin-ops"
     And tenant "org-pharma" managed by tenant admin "pharma-admin"
 
-  # --- Namespace management ---
+  # --- Organizations (ADR-025, amendment of 2027-01-02) ---
 
-  @library
-  Scenario: Create namespace triggers shard creation
-    Given tenant admin creates namespace "patient-data" under "org-pharma"
-    When the Control Plane processes the request
-    Then a new shard is created for "patient-data"
-    And compliance tags are inherited from the org/project
-    And the namespace is associated with the tenant and shard
-    And the shard is placed on nodes per affinity policy
+  # The client is kiseki-admin everywhere here. Also shown: no audit record has the name, which a
+  # cluster admin types and which may say who the tenant is.
+  @integration @multi-node @cross-node
+  Scenario: An organization and its tags are the same on every node, and there after a restart (I-K9)
+    Given a 3-node mTLS kiseki cluster with cross-tenant audit reads enabled
+    When a cluster admin makes an organization with the HIPAA tag with kiseki-admin
+    Then every node asked alone lists it with its name and its tag, and compression stays off for it
+    When all three nodes are stopped and started again
+    Then every node asked alone lists it with its name and its tag, and compression stays off for it
+    And no audit record of any node has its name
+
+  @integration @multi-node @cross-node
+  Scenario: The name of an organization is given once
+    Given a 3-node mTLS kiseki cluster with cross-tenant audit reads enabled
+    When two cluster admins make an organization of the same name at the same moment
+    Then one of them gets a tenant's id, and the other is told that the name is taken
+    And every node asked alone lists that name once, and nobody gets it later
+
+  @integration @multi-node @cross-node
+  Scenario: A tenant that nobody created works as one that has a record
+    Given a 3-node mTLS kiseki cluster with cross-tenant audit reads enabled
+    When a tenant that nobody created gets a ceiling, makes a bucket, sets its rights and its quota, and stores an object
+    Then every node stores another one, and kiseki-admin says that the tenant has no record and needs none
+
+  @integration
+  Scenario: One node alone keeps no organizations, and its tenants need none
+    Given a storage node alone, with certificates
+    Then it makes and lists no organization, and says that it keeps none
+    And a tenant stores an object there all the same
+
+  # I-T4: who asks and who answers is what their certificates say.
+  @integration @multi-node @cross-node
+  Scenario: A cluster admin asks for access with kiseki-admin, and the tenant's admin gives it (I-T4)
+    Given a 3-node mTLS kiseki cluster with cross-tenant audit reads enabled
+    And two tenants with a bucket and an object each
+    When a cluster admin asks one tenant for access to its bucket, for two hours, with kiseki-admin
+    Then that tenant's admin sees who asks for what, and no other tenant's admin does
+    And neither the other tenant's admin nor the cluster admin can approve it
+    When that tenant's admin approves it with kiseki-admin
+    Then the cluster admin sees the approval with its end, and that bucket's namespace, and another cluster admin sees neither
+    And retention-hold list shows a hold that the cluster admin sets on the bucket, and the one that a HIPAA tag makes
 
   # --- Federation ---
 
@@ -100,7 +133,7 @@ Feature: Control Plane - Tenancy, IAM, policy, placement, federation
     Then the audit query is refused with HTTP 403
     And the refusal names the "KISEKI_AUDIT_CROSS_TENANT_READ" opt-in knob
     And a system-scoped audit query on the same node still succeeds
-    And without a tenant's approval the same node refuses the lists of projects, workloads and namespaces
+    And without a tenant's approval the same node refuses the record of an object
 
   # I-A3 falsifier: what a tenant stores never becomes audit text. The tenant
   # writes, reads, lists, leases and deletes objects whose names and bytes

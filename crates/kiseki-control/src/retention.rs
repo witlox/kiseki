@@ -46,6 +46,16 @@ pub struct DurableHold {
     pub reason: String,
 }
 
+/// A hold as a cluster admin sees it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct KnownHold {
+    /// Its id, and when it was set, in milliseconds since 1970. `None`: no admin set it. The
+    /// HIPAA tag of what it covers makes it, and it lasts as long as the tag (ADR-010 T1).
+    pub set: Option<(String, u64)>,
+    /// What it covers.
+    pub scope: DurableHoldScope,
+}
+
 /// D28e: where `ControlService` records retention holds so the whole
 /// cluster honours them. The server implements it over the control-plane
 /// Raft; a hold is acknowledged only once every node has it. With no
@@ -65,6 +75,13 @@ pub trait RetentionHoldRegistry: Send + Sync {
     /// # Errors
     /// As [`Self::set_hold`].
     async fn release_hold(&self, hold_id: &str) -> Result<(), tonic::Status>;
+
+    /// All that were there when this was asked: those that were set, by id, then those that a tag
+    /// makes.
+    ///
+    /// # Errors
+    /// `UNAVAILABLE`: this node cannot tell now.
+    async fn holds(&self) -> Result<Vec<KnownHold>, tonic::Status>;
 
     /// The scope of the active hold `hold_id`, if this node knows it. The
     /// audit record of a release uses it so a tenant's hold is released in

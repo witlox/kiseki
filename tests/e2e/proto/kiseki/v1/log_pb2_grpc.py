@@ -43,6 +43,11 @@ class LogServiceStub(object):
                 request_serializer=kiseki_dot_v1_dot_log__pb2.AppendDeltaRequest.SerializeToString,
                 response_deserializer=kiseki_dot_v1_dot_log__pb2.AppendDeltaResponse.FromString,
                 _registered_method=True)
+        self.AppendChunkAndDelta = channel.unary_unary(
+                '/kiseki.v1.LogService/AppendChunkAndDelta',
+                request_serializer=kiseki_dot_v1_dot_log__pb2.AppendChunkAndDeltaRequest.SerializeToString,
+                response_deserializer=kiseki_dot_v1_dot_log__pb2.AppendDeltaResponse.FromString,
+                _registered_method=True)
         self.ReadDeltas = channel.unary_unary(
                 '/kiseki.v1.LogService/ReadDeltas',
                 request_serializer=kiseki_dot_v1_dot_log__pb2.ReadDeltasRequest.SerializeToString,
@@ -58,6 +63,11 @@ class LogServiceStub(object):
                 request_serializer=kiseki_dot_v1_dot_log__pb2.SetMaintenanceRequest.SerializeToString,
                 response_deserializer=kiseki_dot_v1_dot_log__pb2.SetMaintenanceResponse.FromString,
                 _registered_method=True)
+        self.DecrementChunkRefcount = channel.unary_unary(
+                '/kiseki.v1.LogService/DecrementChunkRefcount',
+                request_serializer=kiseki_dot_v1_dot_log__pb2.DecrementChunkRefcountRequest.SerializeToString,
+                response_deserializer=kiseki_dot_v1_dot_log__pb2.DecrementChunkRefcountResponse.FromString,
+                _registered_method=True)
 
 
 class LogServiceServicer(object):
@@ -69,6 +79,19 @@ class LogServiceServicer(object):
 
     def AppendDelta(self, request, context):
         """Append a delta to a shard. Returns the assigned sequence number.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def AppendChunkAndDelta(self, request, context):
+        """Append a delta + its new cluster_chunk_state rows atomically
+        (the `ChunkAndDelta` Raft command). #111: a follower gateway that
+        hits `ForwardToLeader` for the target shard re-issues the
+        already-built append here against the shard LEADER, which commits
+        it locally and replicates back to all members. Covers
+        write / delete / multipart-complete uniformly (refcount mutations
+        ride inside those flows).
         """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')
@@ -95,12 +118,31 @@ class LogServiceServicer(object):
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
+    def DecrementChunkRefcount(self, request, context):
+        """Phase 16c / I-C2 — decrement a chunk's replicated
+        `cluster_chunk_state` refcount on the shard LEADER. The #111
+        forward half of the delete path: a follower-ingress gateway whose
+        local `client_write` hit `ForwardToLeader` re-issues the decrement
+        here so a DELETE landing on a non-leader node cannot silently drop
+        the cluster-track decrement (the chunk would never tombstone and
+        the GC scrub would have no signal). Loop-safe: the handler commits
+        locally and does NOT re-forward.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
 
 def add_LogServiceServicer_to_server(servicer, server):
     rpc_method_handlers = {
             'AppendDelta': grpc.unary_unary_rpc_method_handler(
                     servicer.AppendDelta,
                     request_deserializer=kiseki_dot_v1_dot_log__pb2.AppendDeltaRequest.FromString,
+                    response_serializer=kiseki_dot_v1_dot_log__pb2.AppendDeltaResponse.SerializeToString,
+            ),
+            'AppendChunkAndDelta': grpc.unary_unary_rpc_method_handler(
+                    servicer.AppendChunkAndDelta,
+                    request_deserializer=kiseki_dot_v1_dot_log__pb2.AppendChunkAndDeltaRequest.FromString,
                     response_serializer=kiseki_dot_v1_dot_log__pb2.AppendDeltaResponse.SerializeToString,
             ),
             'ReadDeltas': grpc.unary_unary_rpc_method_handler(
@@ -117,6 +159,11 @@ def add_LogServiceServicer_to_server(servicer, server):
                     servicer.SetMaintenance,
                     request_deserializer=kiseki_dot_v1_dot_log__pb2.SetMaintenanceRequest.FromString,
                     response_serializer=kiseki_dot_v1_dot_log__pb2.SetMaintenanceResponse.SerializeToString,
+            ),
+            'DecrementChunkRefcount': grpc.unary_unary_rpc_method_handler(
+                    servicer.DecrementChunkRefcount,
+                    request_deserializer=kiseki_dot_v1_dot_log__pb2.DecrementChunkRefcountRequest.FromString,
+                    response_serializer=kiseki_dot_v1_dot_log__pb2.DecrementChunkRefcountResponse.SerializeToString,
             ),
     }
     generic_handler = grpc.method_handlers_generic_handler(
@@ -149,6 +196,33 @@ class LogService(object):
             target,
             '/kiseki.v1.LogService/AppendDelta',
             kiseki_dot_v1_dot_log__pb2.AppendDeltaRequest.SerializeToString,
+            kiseki_dot_v1_dot_log__pb2.AppendDeltaResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def AppendChunkAndDelta(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/kiseki.v1.LogService/AppendChunkAndDelta',
+            kiseki_dot_v1_dot_log__pb2.AppendChunkAndDeltaRequest.SerializeToString,
             kiseki_dot_v1_dot_log__pb2.AppendDeltaResponse.FromString,
             options,
             channel_credentials,
@@ -231,6 +305,33 @@ class LogService(object):
             '/kiseki.v1.LogService/SetMaintenance',
             kiseki_dot_v1_dot_log__pb2.SetMaintenanceRequest.SerializeToString,
             kiseki_dot_v1_dot_log__pb2.SetMaintenanceResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def DecrementChunkRefcount(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/kiseki.v1.LogService/DecrementChunkRefcount',
+            kiseki_dot_v1_dot_log__pb2.DecrementChunkRefcountRequest.SerializeToString,
+            kiseki_dot_v1_dot_log__pb2.DecrementChunkRefcountResponse.FromString,
             options,
             channel_credentials,
             insecure,

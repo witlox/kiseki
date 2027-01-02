@@ -48,24 +48,11 @@ CALLS = [
     ("post-shred cache wipe", "wipe_decrypt_cache", "crates/kiseki-gateway/src/mem_gateway.rs"),
     ("tenant key rotation", "rotate_kek", KM + "tenant_keys.rs"),
     ("timed system key rotation", "run_rotation_monitor", KM + "rotation_monitor.rs"),
-    ("quota refusal on a write", "check_quota_consumption", "crates/kiseki-control/src/tenant.rs"),
     # The refusal it turns on is recorded, but best effort: commit it first.
     ("workflow_ref denial", "with_workflow_ref_required", "crates/kiseki-gateway/src/native/server.rs"),
     # A split the log starts by itself; `StorageAdminService.SplitShard` records its own.
     ("automatic split", "execute_split", "crates/kiseki-log/src/auto_split.rs"),
 ]
-
-# Callers that record: the control plane's own registry goes read-only in
-# maintenance mode. The change is recorded there, and so is every creation the
-# registry then refuses.
-RECORDED = {
-    "set_read_only": {
-        "crates/kiseki-control/src/grpc/control_service.rs::set_maintenance_mode"
-    },
-}
-CALLS.append(
-    ("read-only flag on a namespace", "set_read_only", "crates/kiseki-control/src/namespace.rs")
-)
 
 CC = "crates/kiseki-server/src/cluster_control/"
 # Where a control-plane command is declared, matched and applied, not proposed.
@@ -94,7 +81,7 @@ def command(name: str, cls: str) -> tuple:
 # namespace that has it. Any other spelling can turn it on.
 READ_ONLY_FINE = (
     r'read_only: false\b|read_only: (?:bool|RwLock)|if \*?\w+\.read_only\b|"read_only": n\.read_only'
-    r"|read_only: (?:self|ns)\.read_only,|read_only: flags & "
+    r"|read_only: (?:self|ns|n(?:\.fidelity)?)\.read_only,|read_only: flags & "
 )
 
 # (class, forbidden line, file that must define what it is about, its
@@ -122,8 +109,7 @@ LINES = [
             "    let ns = Namespace { read_only: asked, ..base };",
             "    let ns = Namespace { read_only: true, ..base };",
         ],
-        # `set_read_only` is in CALLS.
-        {"crates/kiseki-control/src/namespace.rs::set_read_only"},
+        set(),
     ),
     command("SetPlacementPolicy", "placement policy change"),
     command("SetWorkloadParams", "workload parameter change"),
@@ -154,7 +140,7 @@ def problems(index: dict, only: str | None = None) -> list[str]:
         if not defined(rel, re.compile(rf"\bfn {name}\b")):
             out.append(f"{cls}: `{name}` is not defined in {rel}; update this gate")
         # Its own definition line is not a call.
-        known = {f"{rel}::{name}"} | RECORDED.get(name, set())
+        known = {f"{rel}::{name}"}
         for caller in sorted(kc.referencing_fns(name, index) - known):
             out.append(f"{cls}: `{name}` has a production caller, {caller}")
     for cls, pat, rel, definition, _planted, handlers in LINES:

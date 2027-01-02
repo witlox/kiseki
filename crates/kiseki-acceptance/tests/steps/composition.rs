@@ -838,23 +838,6 @@ async fn then_ns_associated(w: &mut KisekiWorld) {
     );
 }
 
-#[then("compliance tags from the org level are inherited")]
-async fn then_compliance_tags_inherited(w: &mut KisekiWorld) {
-    // Verify org-level compliance tags propagate to namespace via
-    // the real effective_compliance_tags function.
-    use kiseki_control::tenant::effective_compliance_tags;
-    let org = w
-        .control
-        .tenant_store
-        .get_org("org-pharma")
-        .expect("org should exist");
-    let tags = effective_compliance_tags(&org, None);
-    assert!(
-        !tags.is_empty(),
-        "org compliance tags should propagate to namespace"
-    );
-}
-
 #[then(regex = r#"^the effective compliance regime for "(\S+)" is \[([^\]]+)\]$"#)]
 async fn then_effective_compliance(_w: &mut KisekiWorld, _ns: String, _tags: String) {
     todo!("verify effective compliance tags match expected merged set")

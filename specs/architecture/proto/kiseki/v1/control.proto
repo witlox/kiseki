@@ -10,20 +10,29 @@ option go_package = "github.com/witlox/kiseki/control/proto/kiseki/v1";
 // --- Control Plane Service (Go, management network) ---
 
 service ControlService {
-  // Tenant lifecycle
+  // Organizations (ADR-025, amendment of 2027-01-02): what a cluster admin calls a tenant, and the
+  // tags that it starts with. A tenant works without one. Made at the node that leads the control
+  // plane; any node shows them, and has all that was there when it was asked.
   rpc CreateOrganization(CreateOrganizationRequest) returns (CreateOrganizationResponse);
-  rpc CreateProject(CreateProjectRequest) returns (CreateProjectResponse);
-  rpc CreateWorkload(CreateWorkloadRequest) returns (CreateWorkloadResponse);
+  // For a cluster admin, and for the tenant's admin about its own.
   rpc GetOrganization(GetOrganizationRequest) returns (Organization);
   rpc ListOrganizations(ListOrganizationsRequest) returns (ListOrganizationsResponse);
 
-  // Namespace
-  rpc CreateNamespace(CreateNamespaceRequest) returns (CreateNamespaceResponse);
+  // UNIMPLEMENTED: nothing names a project or a workload yet. A bucket or the tenant stands for it.
+  rpc CreateProject(CreateProjectRequest) returns (CreateProjectResponse);
+  rpc CreateWorkload(CreateWorkloadRequest) returns (CreateWorkloadResponse);
+
+  // The namespaces of a tenant: for its own admin with their names, and for a cluster admin
+  // without them, under an access request that this same admin made and the tenant approved (I-T4).
+  // Any node answers.
+  rpc ListNamespaces(ListNamespacesRequest) returns (ListNamespacesResponse);
 
   // IAM / zero-trust boundary
   rpc RequestAccess(AccessRequest) returns (AccessRequestResponse);
   rpc ApproveAccess(ApproveAccessRequest) returns (ApproveAccessResponse);
   rpc DenyAccess(DenyAccessRequest) returns (DenyAccessResponse);
+  // To a cluster admin those that it made itself, to a tenant's admin those for its tenant.
+  rpc ListAccessRequests(ListAccessRequestsRequest) returns (ListAccessRequestsResponse);
 
   // Policy
   // How much a tenant may take (I-T2, ADR-025). A cluster admin sets the ceiling of a tenant; the
@@ -36,6 +45,8 @@ service ControlService {
   rpc SetComplianceTags(SetComplianceTagsRequest) returns (SetComplianceTagsResponse);
   rpc SetRetentionHold(SetRetentionHoldRequest) returns (SetRetentionHoldResponse);
   rpc ReleaseRetentionHold(ReleaseRetentionHoldRequest) returns (ReleaseRetentionHoldResponse);
+  // All there are, also those that a compliance tag makes. For a cluster admin.
+  rpc ListRetentionHolds(ListRetentionHoldsRequest) returns (ListRetentionHoldsResponse);
 
   // Flavor
   rpc ListFlavors(ListFlavorsRequest) returns (ListFlavorsResponse);
@@ -157,18 +168,22 @@ service ControlService {
 
 message Organization {
   OrgId org_id = 1;
+  // Empty: the tenant has tags that a version before this one kept, and no record.
   string name = 2;
   repeated ComplianceTag compliance_tags = 3;
-  Quota quota = 4;
-  QuotaUsage usage = 5;
-  DedupPolicy dedup_policy = 6;
-  WallTime created_at = 7;
+  reserved 4 to 7;
+  reserved "quota", "usage", "dedup_policy", "created_at";
 }
 
 message CreateOrganizationRequest {
+  // 1 to 128 bytes, no control character, no space at either end. No other organization has it.
+  // It is kept in the clear on every node, also when the tenant's key is destroyed.
   string name = 1;
+  // They cannot be taken back.
   repeated ComplianceTag compliance_tags = 2;
+  // Refused unless empty: a tenant's is set with SetQuota.
   Quota quota = 3;
+  // Refused unless it is not given: a tenant has none to choose.
   DedupPolicy dedup_policy = 4;
 }
 
@@ -202,15 +217,30 @@ message GetOrganizationRequest { OrgId org_id = 1; }
 message ListOrganizationsRequest {}
 message ListOrganizationsResponse { repeated Organization organizations = 1; }
 
-message CreateNamespaceRequest {
+message ListNamespacesRequest {
+  // None: the tenant whose admin asks.
   OrgId org_id = 1;
-  string name = 2;
-  bool versioning_enabled = 3;
+  // The access request that a cluster admin relies on.
+  string access_request_id = 2;
+  // Those after this one. None: from the first.
+  NamespaceId after = 3;
 }
 
-message CreateNamespaceResponse {
+message ListNamespacesResponse {
+  // By id, 10,000 at most.
+  repeated ListedNamespace namespaces = 1;
+  // Whether there are others after these.
+  bool more = 2;
+}
+
+message ListedNamespace {
   NamespaceId namespace_id = 1;
-  ShardId shard_id = 2;
+  uint32 shards = 2;
+  // Its own. Those of the tenant apply to it too.
+  repeated ComplianceTag compliance_tags = 3;
+  bool read_only = 4;
+  // For the tenant's admin. Empty: an operator made it, or its name cannot be read.
+  string name = 5;
 }
 
 message AccessRequest {
@@ -231,10 +261,42 @@ enum AccessLevel {
 }
 
 message AccessRequestResponse { string request_id = 1; }
+// Who answers is the certificate. `approved_by` and `denied_by` decide nothing and are not recorded.
 message ApproveAccessRequest { string request_id = 1; string approved_by = 2; }
 message ApproveAccessResponse {}
 message DenyAccessRequest { string request_id = 1; string denied_by = 2; string reason = 3; }
 message DenyAccessResponse {}
+
+message ListAccessRequestsRequest {}
+
+message ListAccessRequestsResponse {
+  // The newest first.
+  repeated KnownAccessRequest requests = 1;
+}
+
+message KnownAccessRequest {
+  string request_id = 1;
+  // The cluster admin, by its certificate.
+  string requester = 2;
+  OrgId tenant_id = 3;
+  // What it is for, if not for the whole tenant: a namespace's id or its bucket's name, as it was asked.
+  string only_namespace = 4;
+  AccessLevel access_level = 5;
+  uint32 duration_hours = 6;
+  uint64 requested_ms = 7;
+  // When it ends or ended. 0: it was not approved.
+  uint64 until_ms = 8;
+  AccessState state = 9;
+}
+
+enum AccessState {
+  ACCESS_STATE_UNSPECIFIED = 0;
+  ACCESS_STATE_PENDING = 1;
+  ACCESS_STATE_APPROVED = 2;
+  ACCESS_STATE_DENIED = 3;
+  // It was approved, and its time is over.
+  ACCESS_STATE_EXPIRED = 4;
+}
 
 message SetQuotaRequest {
   // None: the tenant whose admin asks.
@@ -306,6 +368,24 @@ message SetRetentionHoldRequest {
 message SetRetentionHoldResponse {}
 message ReleaseRetentionHoldRequest { string hold_id = 1; }
 message ReleaseRetentionHoldResponse {}
+
+message ListRetentionHoldsRequest {}
+
+message ListRetentionHoldsResponse {
+  repeated KnownRetentionHold holds = 1;
+}
+
+message KnownRetentionHold {
+  // Empty: no admin set it. The HIPAA tag makes it, and it lasts as long as the tag (ADR-010).
+  string hold_id = 1;
+  oneof scope {
+    OrgId org_id = 2;
+    // A namespace's id or its bucket's name, as the hold was set.
+    string namespace = 3;
+  }
+  // When it was set. 0 if the tag makes it.
+  uint64 set_ms = 4;
+}
 
 message ListFlavorsRequest {}
 message ListFlavorsResponse {

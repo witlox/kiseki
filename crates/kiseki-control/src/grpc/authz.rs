@@ -133,23 +133,6 @@ pub fn tenant_admin<T>(req: &Request<T>) -> Result<Requester, Status> {
     Ok(Requester::tenant_admin(tenant, identity))
 }
 
-/// Require the tenant `org` names, and not the cluster admin: I-T4, the
-/// cluster admin's access to a tenant needs that tenant's approval, so
-/// the cluster admin cannot grant it to itself.
-pub fn require_tenant<T>(req: &Request<T>, org: &str) -> Result<(), Status> {
-    check_tenant(extract_role(req), org)
-}
-
-/// [`require_tenant`] for a role already read from the request.
-pub fn check_tenant(role: CallerRole, org: &str) -> Result<(), Status> {
-    match role {
-        CallerRole::Tenant(t) if names_tenant(org, t) => Ok(()),
-        _ => Err(Status::permission_denied(
-            "this operation requires the tenant's own certificate (I-T4)",
-        )),
-    }
-}
-
 fn names_tenant(org: &str, tenant: OrgId) -> bool {
     uuid::Uuid::parse_str(org).is_ok_and(|u| u == tenant.0)
 }
@@ -193,13 +176,13 @@ mod tests {
         assert!(require_admin_or_tenant(&nobody, &a_text).is_err());
         assert!(require_admin_or_tenant(&tenant_a, "not-a-uuid").is_err());
 
-        assert!(require_tenant(&tenant_a, &a_text).is_ok());
-        assert!(
-            require_tenant(&admin, &a_text).is_err(),
-            "admin approved itself"
-        );
-        assert!(require_tenant(&tenant_b, &a_text).is_err());
-        assert!(require_tenant(&sre, &a_text).is_err());
+        assert_eq!(require_tenant_admin(&tenant_a).unwrap(), a);
+        for other in [&admin, &sre, &nobody] {
+            assert!(
+                require_tenant_admin(other).is_err(),
+                "admin approved itself"
+            );
+        }
     }
 
     #[test]

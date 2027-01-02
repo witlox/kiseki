@@ -1,21 +1,16 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 //! Control-plane state (ADR-027).
 
+use kiseki_common::tenancy::ComplianceTag;
 use kiseki_control::federation::FederationRegistry;
 use kiseki_control::flavor::Flavor;
 use kiseki_control::iam::AccessRequest;
-use kiseki_control::namespace::NamespaceStore;
 use kiseki_control::retention::RetentionStore;
 use kiseki_control::storage_admin::StorageAdminService;
-use kiseki_control::tenant::TenantStore;
 use std::collections::HashMap;
 
 pub struct ControlState {
-    pub tenant_store: TenantStore,
-    pub namespace_store: NamespaceStore,
-    pub last_org_id: Option<String>,
-    pub last_project_id: Option<String>,
-    pub last_workload_id: Option<String>,
+    pub namespace_tags: HashMap<String, Vec<ComplianceTag>>,
     pub last_error: Option<String>,
     pub last_access_req: Option<AccessRequest>,
     pub audit_events: Vec<String>,
@@ -39,11 +34,7 @@ pub struct ControlState {
 impl ControlState {
     pub fn new() -> Self {
         Self {
-            tenant_store: TenantStore::new(),
-            namespace_store: NamespaceStore::new(),
-            last_org_id: None,
-            last_project_id: None,
-            last_workload_id: None,
+            namespace_tags: HashMap::new(),
             last_error: None,
             last_access_req: None,
             audit_events: Vec::new(),

@@ -648,15 +648,27 @@ pub(crate) fn describe(
                 outcome
             ],
         ),
-        ControlAuditAction::CreateTenancy {
-            rpc,
-            id,
-            tenant,
-            policy,
-        } => (
+        ControlAuditAction::CreateTenancy { tenant, policy } => (
             AuditEventType::PolicyChange,
-            *tenant,
-            audit_text![*rpc, " ", Named(id), " (", Named(policy), "): ", outcome],
+            Some(*tenant),
+            audit_text![
+                "CreateOrganization ",
+                *tenant,
+                " (",
+                Named(policy),
+                "): ",
+                outcome
+            ],
+        ),
+        ControlAuditAction::ReadNamespaces { tenant, request_id } => (
+            AuditEventType::AdminAction,
+            Some(*tenant),
+            audit_text![
+                "ListNamespaces under access request ",
+                Named(request_id),
+                ": ",
+                outcome
+            ],
         ),
     }
 }
@@ -1709,14 +1721,21 @@ mod tests {
             ),
             (
                 ControlAuditAction::CreateTenancy {
-                    rpc: "CreateProject",
-                    id: "p".into(),
-                    tenant: Some(t),
+                    tenant: t,
                     policy: "none".into(),
                 },
                 AuditEventType::PolicyChange,
                 Some(t),
-                "CreateProject p (none): applied",
+                &format!("CreateOrganization {} (none): applied", t.0),
+            ),
+            (
+                ControlAuditAction::ReadNamespaces {
+                    tenant: t,
+                    request_id: "r".into(),
+                },
+                AuditEventType::AdminAction,
+                Some(t),
+                "ListNamespaces under access request r: applied",
             ),
         ] {
             assert_eq!(

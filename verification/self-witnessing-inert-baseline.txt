@@ -57,8 +57,6 @@ client.rs::then_total_order
 client.rs::then_transparent
 cluster.rs::then_leaders_distinct
 cluster.rs::then_max_concurrent
-control.rs::then_compliance_inherited
-control.rs::then_shard_placed
 crypto.rs::then_alert_high
 crypto.rs::then_cached_reads
 crypto.rs::then_can_read

@@ -9,13 +9,15 @@
 
 use std::sync::Arc;
 
-use kiseki_common::ids::NodeId;
+use kiseki_common::ids::{NodeId, OrgId};
 use kiseki_control::iam::{wall_clock_ms, AccessRequest, AccessRequestRegistry};
-use kiseki_control::retention::{DurableHold, DurableHoldScope, RetentionHoldRegistry};
+use kiseki_control::retention::{DurableHold, DurableHoldScope, KnownHold, RetentionHoldRegistry};
 use tonic::Status;
 
 use super::commands::{RetentionHoldRecord, RetentionHoldScope};
+use super::current::CATCH_UP_WAIT;
 use super::key_counts::Counted;
+use super::state_machine::namespace_uuid;
 use super::{ControlCommand, OpenRaftControlStore};
 
 /// How long a hold waits for every voter to match it.
@@ -310,6 +312,10 @@ fn unconfirmed(op: &str, why: &str, reach: Reach) -> Status {
             "not confirmed",
             "Look at the list of requests before you try again",
         ),
+        Reach::Majority if op == "CreateOrganization" => (
+            "not confirmed",
+            "Look at `tenant list`: if the name is there, it was made",
+        ),
         Reach::Majority if op == "RequestAccess" => (
             "not confirmed",
             "Ask again; the tenant may then see two requests",
@@ -318,7 +324,6 @@ fn unconfirmed(op: &str, why: &str, reach: Reach) -> Status {
             if matches!(
                 op,
                 "CreateNamespace"
-                    | "CreateOrganization"
                     | "SetReadStaleness"
                     | "SetOperationRecords"
                     | "SetLongestPin"
@@ -376,29 +381,16 @@ impl AccessRequestRegistry for ControlRaftRegistry {
     async fn get(&self, request_id: &str) -> Option<AccessRequest> {
         self.store.access_request(request_id).await
     }
-}
 
-#[tonic::async_trait]
-impl kiseki_control::tenant::TenantTagRegistry for ControlRaftRegistry {
-    async fn record_tags(
-        &self,
-        org: kiseki_common::ids::OrgId,
-        tags: &[kiseki_common::tenancy::ComplianceTag],
-    ) -> Result<(), Status> {
-        use kiseki_common::tenancy::ComplianceTag as Tag;
-        use kiseki_composition::namespace::ComplianceTag as Kept;
-        let kept = tags.iter().map(|tag| match tag {
-            Tag::Hipaa => Kept::Hipaa,
-            Tag::Gdpr => Kept::Gdpr,
-            Tag::RevFadp => Kept::RevFadp,
-            Tag::SwissResidency => Kept::Custom("swiss-residency".to_owned()),
-            Tag::Custom(name) => Kept::Custom(name.clone()),
-        });
-        let cmd = ControlCommand::RecordTenantTags {
-            tenant_id: org,
-            tags: kept.collect(),
-        };
-        self.at_leader("CreateOrganization", cmd).await
+    async fn all(&self) -> Vec<AccessRequest> {
+        let state = self.store.state();
+        let inner = state.inner.read().await;
+        inner.access_requests.all().cloned().collect()
+    }
+
+    async fn caught_up(&self) -> Result<(), Status> {
+        let current = self.store.catch_up(CATCH_UP_WAIT).await;
+        current.map_err(|e| Status::unavailable(e.to_string()))
     }
 }
 
@@ -408,6 +400,30 @@ impl From<RetentionHoldScope> for DurableHoldScope {
             RetentionHoldScope::Org(o) => Self::Org(o),
             RetentionHoldScope::Namespace(n) => Self::Namespace(n),
         }
+    }
+}
+
+impl super::ControlStateMachine {
+    /// What [`Self::is_held`] goes by: the holds that were set, by id, then those that the HIPAA
+    /// tag makes, of tenants and of single namespaces.
+    async fn known_holds(&self) -> Vec<KnownHold> {
+        use kiseki_composition::namespace::ComplianceTag::Hipaa;
+        let inner = self.inner.read().await;
+        let set = inner.retention_holds.iter().map(|(id, hold)| KnownHold {
+            set: Some((id.clone(), hold.at_ms)),
+            scope: hold.scope.clone().into(),
+        });
+        let by_tag = |scope| KnownHold { set: None, scope };
+        let tenants = inner.staleness.tenant_tags.iter();
+        let tenants = tenants.filter(|(_, tags)| tags.contains(&Hipaa));
+        let tenants = tenants.map(|(id, _)| by_tag(DurableHoldScope::Org(OrgId(*id))));
+        let namespaces = inner.namespaces.iter();
+        let namespaces = namespaces.filter(|(_, n)| n.fidelity.compliance_tags.contains(&Hipaa));
+        let namespaces: std::collections::BTreeSet<_> =
+            namespaces.map(|(named, _)| namespace_uuid(named)).collect();
+        let namespaces = namespaces.into_iter();
+        let namespaces = namespaces.map(|id| by_tag(DurableHoldScope::Namespace(id.to_string())));
+        set.chain(tenants).chain(namespaces).collect()
     }
 }
 
@@ -445,6 +461,11 @@ impl RetentionHoldRegistry for ControlRaftRegistry {
         .await
     }
 
+    async fn holds(&self) -> Result<Vec<KnownHold>, Status> {
+        self.caught_up().await?;
+        Ok(self.store.state().known_holds().await)
+    }
+
     async fn hold_scope(&self, hold_id: &str) -> Option<DurableHoldScope> {
         self.store
             .retention_hold_scope(hold_id)
@@ -479,5 +500,68 @@ mod tests {
                 .message()
                 .ends_with("Look at them before you try again"));
         }
+        let said = unconfirmed("CreateOrganization", "no answer", Reach::Majority);
+        let look = "Look at `tenant list`: if the name is there, it was made";
+        assert!(said.message().ends_with(look), "{said}");
+    }
+
+    /// ADR-051, `I-C2b`: what a cluster admin is shown is what removal goes by: the holds that
+    /// somebody set, and those that the HIPAA tag makes, of a tenant or of one namespace.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn every_hold_there_is_is_listed() {
+        use super::super::access_keys::tests::{access_keys_from, OTHER, TENANT};
+        use super::super::commands::{NamespaceFidelity, RetentionHoldRecord, RetentionHoldScope};
+        use kiseki_common::ids::NamespaceId;
+        use kiseki_composition::namespace::ComplianceTag::{Gdpr, Hipaa};
+        let registry = access_keys_from(std::sync::Arc::default()).await.registry;
+        let state = registry.store.state();
+        assert_eq!(registry.holds().await.unwrap(), [] as [KnownHold; 0]);
+        let patients = NamespaceId::named("patients");
+        let scope = RetentionHoldScope::Org(OTHER);
+        let hold = RetentionHoldRecord {
+            scope,
+            at_ms: 5,
+            ttl_seconds: 0,
+            reason: String::new(),
+        };
+        let namespace = |named: &str, tags| ControlCommand::CreateNamespace {
+            namespace_id: named.into(),
+            tenant_id: OTHER,
+            shards: Vec::new(),
+            fidelity: NamespaceFidelity {
+                compliance_tags: vec![tags],
+                ..NamespaceFidelity::default()
+            },
+        };
+        let tag = |tenant_id, tag| ControlCommand::RecordTenantTags {
+            tenant_id,
+            tags: vec![tag],
+        };
+        for cmd in [
+            ControlCommand::SetRetentionHold {
+                hold_id: "h".into(),
+                record: hold,
+            },
+            namespace(&patients.0.to_string(), Hipaa),
+            namespace("free", Gdpr),
+            tag(TENANT, Hipaa),
+            tag(OTHER, Gdpr),
+        ] {
+            state.apply_for_tests(&cmd).await;
+        }
+        let (by_hand, by_tag) = (|id: &str, at| Some((id.to_owned(), at)), None);
+        let want = [
+            (by_hand("h", 5), DurableHoldScope::Org(OTHER)),
+            (by_tag.clone(), DurableHoldScope::Org(TENANT)),
+            (by_tag, DurableHoldScope::Namespace(patients.0.to_string())),
+        ]
+        .map(|(set, scope)| KnownHold { set, scope });
+        assert_eq!(registry.holds().await.unwrap(), want);
+        assert!(state.is_held(OTHER, patients).await);
+
+        registry.store.raft().shutdown().await.expect("shut down");
+        let old = registry.holds().await.unwrap_err();
+        assert_eq!(old.code(), tonic::Code::Unavailable);
+        assert!(registry.caught_up().await.is_err());
     }
 }

@@ -135,7 +135,6 @@ fn main() {
         "stage" => handle_stage(&args[2..]),
         "cache" => handle_cache(&args[2..]),
         "whoami" => handle_whoami(&args[2..]),
-        "namespaces" => handle_namespaces(&args[2..]),
         "quota" => handle_quota(&args[2..]),
         "topology" => handle_topology(&args[2..]),
         "bench" => handle_bench(&args[2..]),
@@ -167,7 +166,6 @@ COMMANDS:
     stage       Fetch a dataset before a job, for its mount
     cache       Remove what killed mounts left in a cache directory
     whoami      Show authenticated tenant identity (scrapes /cluster/info)
-    namespaces  List namespaces this client is authorized for
     quota       Show this tenant's quota usage
     topology    Show the client's local topology cache
     bench       Drive PUT/GET workload against an external cluster
@@ -970,7 +968,7 @@ fn format_bytes(bytes: u64) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// whoami / namespaces / quota / topology — minimal scrapers over HTTP.
+// whoami / quota / topology — minimal scrapers over HTTP.
 //
 // These commands hit the server's admin HTTP surface on port 9090. They
 // take an optional --endpoint flag pointing at the metrics HTTP URL
@@ -1075,41 +1073,6 @@ fn json_str<'a>(json: &'a str, key: &str) -> Option<&'a str> {
     let stripped = after_ws.strip_prefix('"')?;
     let end = stripped.find('"')?;
     Some(&stripped[..end])
-}
-
-fn handle_namespaces(args: &[String]) {
-    let endpoint = parse_admin_endpoint(args);
-    let sub = args.first().map_or("list", String::as_str);
-    if sub != "list" {
-        eprintln!("Usage: kiseki-client namespaces list [--access-request ID] [--endpoint URL]");
-        std::process::exit(2);
-    }
-    // The server shows a tenant's namespaces only under that tenant's
-    // approval (I-A7).
-    let request = args
-        .iter()
-        .position(|a| a == "--access-request")
-        .and_then(|i| args.get(i + 1));
-    let path = match request {
-        Some(id) if id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') => {
-            format!("/admin/tenants/namespaces?access_request={id}")
-        }
-        Some(_) => {
-            eprintln!("--access-request takes the id RequestAccess returned");
-            std::process::exit(2);
-        }
-        None => "/admin/tenants/namespaces".to_owned(),
-    };
-    match http_get_admin(&endpoint, &path) {
-        Ok(body) => {
-            print!("{body}");
-            println!();
-        }
-        Err(e) => {
-            eprintln!("Error: {e}");
-            std::process::exit(1);
-        }
-    }
 }
 
 fn handle_quota(args: &[String]) {

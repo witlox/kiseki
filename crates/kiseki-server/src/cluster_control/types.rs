@@ -95,6 +95,8 @@ pub enum ControlResponse {
         /// Why.
         reason: String,
     },
+    /// `CreateOrganization` changed nothing: another one has the name.
+    OrganizationExists,
 }
 
 impl std::fmt::Display for ControlResponse {
@@ -123,6 +125,7 @@ impl std::fmt::Display for ControlResponse {
             Self::AccessRejected { reason } => {
                 write!(f, "AccessRejected({reason})")
             }
+            Self::OrganizationExists => f.write_str("OrganizationExists"),
         }
     }
 }
