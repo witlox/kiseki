@@ -131,6 +131,10 @@ def _start_local(data_port: int, advisory_port: int) -> ServerInfo:
         "KISEKI_DATA_ADDR": data_addr,
         "KISEKI_ADVISORY_ADDR": advisory_addr,
         "KISEKI_BOOTSTRAP": "true",
+        # No certificates: the default profile would not start.
+        "KISEKI_PROFILE": "dev",
+        # No keyserver either.
+        "KISEKI_DEV_INSECURE_MASTER_KEY": "1",
         # ADR-038 §D4.2 — local subprocess has no Cluster CA bundle,
         # so the audited plaintext-NFS fallback is required for the
         # NFS path to come up at all. Production deployments wire
@@ -142,8 +146,9 @@ def _start_local(data_port: int, advisory_port: int) -> ServerInfo:
     process = subprocess.Popen(
         [str(binary)],
         env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
+        # Nobody reads it, and a full pipe would stop the server.
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
     )
 
     info = ServerInfo(

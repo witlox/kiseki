@@ -247,4 +247,60 @@ mod tests {
         let chars = DeviceCharacteristics::probe(Path::new("/tmp/nonexistent-device"));
         assert_eq!(chars.io_strategy, IoStrategy::FileBacked);
     }
+
+    /// Probes `name` as if the kernel said `said` of it under `/sys/block`.
+    fn probed(name: &str, said: &[(&str, &str)]) -> DeviceCharacteristics {
+        let sysfs = tempfile::tempdir().unwrap();
+        for (file, value) in said {
+            let file = sysfs.path().join(file);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, format!("{value}\n")).unwrap();
+        }
+        DeviceCharacteristics::probe_sysfs(name, sysfs.path())
+    }
+
+    #[test]
+    fn an_nvme_drive_is_written_directly_and_told_what_is_free() {
+        let chars = probed(
+            "nvme0n1",
+            &[
+                ("queue/rotational", "0"),
+                ("queue/physical_block_size", "4096"),
+                ("queue/discard_max_bytes", "2199023255040"),
+                ("device/numa_node", "1"),
+            ],
+        );
+        assert_eq!(chars.medium, DetectedMedium::NvmeSsd);
+        assert_eq!(chars.physical_block_size, 4096);
+        assert!(!chars.rotational);
+        assert_eq!(chars.io_strategy, IoStrategy::DirectAligned);
+        assert!(chars.supports_trim);
+        assert_eq!(chars.numa_node, Some(1));
+    }
+
+    #[test]
+    fn a_disk_that_turns_is_written_in_order() {
+        let chars = probed("sda", &[("queue/rotational", "1")]);
+        assert_eq!(chars.medium, DetectedMedium::Hdd);
+        assert!(chars.rotational);
+        assert_eq!(chars.io_strategy, IoStrategy::BufferedSequential);
+        assert!(!chars.supports_trim);
+    }
+
+    #[test]
+    fn a_drive_that_does_not_turn_and_is_not_nvme_is_a_sata_ssd() {
+        let chars = probed("sda", &[("queue/rotational", "0")]);
+        assert_eq!(chars.medium, DetectedMedium::SataSsd);
+        assert_eq!(chars.io_strategy, IoStrategy::DirectAligned);
+    }
+
+    #[test]
+    fn a_virtual_disk_is_known_by_its_model() {
+        let chars = probed(
+            "vda",
+            &[("queue/rotational", "1"), ("device/model", "virtio block")],
+        );
+        assert_eq!(chars.medium, DetectedMedium::Virtual);
+        assert_eq!(chars.io_strategy, IoStrategy::FileBacked);
+    }
 }

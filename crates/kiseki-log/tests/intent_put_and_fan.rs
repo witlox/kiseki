@@ -47,7 +47,7 @@ use kiseki_common::time::{ClockQuality, DeltaTimestamp, HybridLogicalClock, Wall
 use kiseki_log::delta::OperationType;
 use kiseki_log::intent::{IdempotencyKey, PerspectiveSeq, WriteIntent};
 use kiseki_log::raft_store::NewChunkMeta;
-use kiseki_log::shard::ShardConfig;
+use kiseki_log::shard::{ShardConfig, ShardState};
 use kiseki_log::traits::{AppendChunkAndDeltaRequest, AppendDeltaRequest, LogOps};
 use kiseki_log::RaftShardStore;
 
@@ -479,6 +479,20 @@ fn put_intent_and_fan_refuses_what_the_shard_does_not_take() {
         .expect("maintenance off");
     rt.block_on(n1.put_intent_and_fan(test_shard(), rich_intent(seq(41, 0, 1), None)))
         .expect("admitted once maintenance is off");
+
+    // Nor does one that is being given up. The log would refuse the intent when it comes to
+    // it, after the writer was told that the write is safe.
+    let state = |state| LogOps::set_shard_state(&n1, test_shard(), state);
+    state(ShardState::Retiring);
+    let kept = || n1.intent_store(test_shard()).unwrap().pending_len();
+    let before = kept().unwrap();
+    let res = rt.block_on(n1.put_intent_and_fan(test_shard(), rich_intent(seq(43, 0, 1), None)));
+    assert!(
+        matches!(res, Err(kiseki_log::error::LogError::MaintenanceMode(_))),
+        "a shard that retires must refuse a decoupled-ack write: {res:?}",
+    );
+    assert!(kept().unwrap() <= before, "the refusal writes nothing");
+    state(ShardState::Healthy);
 
     // I-V2: nor what lies outside its keys, as after a split.
     let narrow = |end| kiseki_log::LogOps::update_shard_range(&n1, test_shard(), [0; 32], end);

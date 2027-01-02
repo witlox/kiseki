@@ -1,6 +1,9 @@
 # Clause (A): most audited event classes are never recorded
 
-**Status** (2026-12-26): **open for data operations only** (`I-NG7`, GH #336),
+**Status** (2027-01-02): **closed.** Operations on data are on record too (I-NG7). The
+classes that still have no producer are in GH #336.
+
+**Earlier status** (2026-12-26): **open for data operations only** (`I-NG7`, GH #336),
 which wait for a decision of the owner. The other classes that something
 produces are recorded (`I-A7`, WIRED). What follows is of 2026-12-15.
 

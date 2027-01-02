@@ -7,7 +7,12 @@ pub struct PnfsState {
     pub mac_key: Option<kiseki_gateway::pnfs::PnfsFhMacKey>,
     pub fh: Option<kiseki_gateway::pnfs::PnfsFileHandle>,
     pub last_results: Vec<(u32, u32, Vec<u8>)>,
-    pub gateway_reads: Arc<std::sync::atomic::AtomicU64>,
+    /// What the last COMPOUND on a data server asked of the gateway.
+    pub gateway_reads: u64,
+    /// What a READ answered before the data server went.
+    pub read_before: Option<Vec<u8>>,
+    /// The answers to GETDEVICEINFO.
+    pub devices: Vec<Vec<u8>>,
     pub composition_bytes: Option<Vec<u8>>,
     pub security_eval: Option<
         Result<
@@ -16,13 +21,7 @@ pub struct PnfsState {
         >,
     >,
     pub audit_log: Arc<kiseki_audit::store::AuditLog>,
-    pub ds_ctx: Option<
-        Arc<
-            kiseki_gateway::pnfs_ds_server::DsContext<kiseki_gateway::mem_gateway::InMemoryGateway>,
-        >,
-    >,
     pub ds_addr: Option<std::net::SocketAddr>,
-    pub ds_shutdown: Option<Arc<std::sync::atomic::AtomicBool>>,
     pub mds_mgr: Option<Arc<kiseki_gateway::pnfs::MdsLayoutManager>>,
     pub last_layout: Option<kiseki_gateway::pnfs::ServerLayout>,
     pub clock_ms: u64,
@@ -42,13 +41,13 @@ impl PnfsState {
             mac_key: None,
             fh: None,
             last_results: Vec::new(),
-            gateway_reads: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            gateway_reads: 0,
+            read_before: None,
+            devices: Vec::new(),
             composition_bytes: None,
             security_eval: None,
             audit_log: Arc::new(kiseki_audit::store::AuditLog::new()),
-            ds_ctx: None,
             ds_addr: None,
-            ds_shutdown: None,
             mds_mgr: None,
             last_layout: None,
             clock_ms: 1_000_000,

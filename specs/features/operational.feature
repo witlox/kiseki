@@ -15,7 +15,10 @@ Feature: Operational — Integrity monitoring, schema versioning, compression, o
 
   # --- Schema versioning (ADR-004) ---
 
-  @library
+  # Not built: no program reads or writes a format version in a delta (`check_version` in
+  # kiseki-common/src/versioning.rs has no caller), and nothing runs two versions of the
+  # server together.
+  @library @deferred-feature
   Scenario: Rolling upgrade — mixed version cluster
     Given nodes [1, 2, 3] are running kiseki-server v1.0 (format version 1)
     When node 1 is upgraded to v1.1 (supports format versions [1, 2])
@@ -45,7 +48,9 @@ Feature: Operational — Integrity monitoring, schema versioning, compression, o
 
   # --- Crypto-shred invalidation broadcast (ADR-011, I-K15) ---
 
-  @library
+  # Not built: nothing is broadcast. A shred takes effect when a cached key reaches its
+  # limit (I-K15, in key-management.feature).
+  @library @deferred-feature
   Scenario: Crypto-shred triggers invalidation broadcast
     Given gateways [gw-1, gw-2] and stream processors [sp-1, sp-2] cache "org-pharma" KEK
     When crypto-shred is executed for "org-pharma"
@@ -54,15 +59,10 @@ Feature: Operational — Integrity monitoring, schema versioning, compression, o
     And crypto-shred returns success after KEK destruction + broadcast
     And it does NOT wait for all acknowledgments
 
-  @library
-  Scenario: Unreachable component — TTL expires naturally
-    Given native client "client-1" on an unreachable compute node caches "org-pharma" KEK
-    And the cache TTL is 60 seconds
-    When crypto-shred is executed and invalidation broadcast sent
-    And "client-1" does not receive the broadcast
-    Then "client-1" can still decrypt data for up to 60 seconds
-    And after 60 seconds, the cached KEK expires
-    And subsequent operations from "client-1" fail with "key unavailable"
+  # "Unreachable component — TTL expires naturally" is in key-management.feature, on real
+  # servers and a real mount: "A crypto-shred takes effect within the tenant key TTL
+  # (I-K15)" and "A mounted client that is cut off drops the content at its limit (I-CC12,
+  # I-CC6)".
 
   # --- Writable mmap (ADR-013, I-O8) ---
 
@@ -71,24 +71,14 @@ Feature: Operational — Integrity monitoring, schema versioning, compression, o
 
   # --- Multi-endpoint client resilience (ADR-019, I-O9) ---
 
-  @library
-  Scenario: NFS client reconnects after node failure
-    Given an NFS client is connected to gateway on node 1
-    And the NFS mount is configured with multiple server addresses [node1, node2, node3]
-    When node 1 crashes
-    Then the NFS client detects connection loss
-    And reconnects to node 2 or node 3 automatically
-    And NFS operations resume (session state re-established)
+  # What an NFS client or an S3 client does when its server is gone is up to that client.
+  # Kiseki's part is that every node serves the same: multi-node-raft.feature, "What is
+  # made over NFS without a byte in it is on every node and outlasts a restart (I-V2)" and
+  # "Read survives leader failure (D-1)".
 
-  @library
-  Scenario: S3 client retries to different endpoint on error
-    Given an S3 client sends PutObject to node 1
-    And node 1 returns 503 Service Unavailable
-    When the S3 client retries (standard S3 retry behavior)
-    Then DNS resolves to [node2, node3] (round-robin)
-    And the retry succeeds on a healthy node
-
-  @library
+  # Not built: no shipped client asks for the shards . A client asks any node, and the
+  # node finds the shard.
+  @library @deferred-feature
   Scenario: Native client discovery updates after shard split
     Given the native client has cached discovery results
     And shard "shard-1" splits into "shard-1" and "shard-1b"
@@ -139,7 +129,10 @@ Feature: Operational — Integrity monitoring, schema versioning, compression, o
   # "Advisory subsystem health" → kiseki-audit/src/event.rs::advisory_health_metrics_shape
   # "Advisory audit batching": see "How many hints of a workflow were taken is in its tenant's records" in workflow-advisory.feature
 
-  @library
+  # Not built: `data_path_blocked_on_advisory_total`, and any alert. That reads and writes
+  # do not wait for a hint is in workflow-advisory.feature, "Advisory channel outage does
+  # not affect data path".
+  @library @deferred-feature
   Scenario: Advisory subsystem isolation verified operationally
     Given synthetic load drives the advisory subsystem to 100% of its runtime capacity
     When data-path operations continue in parallel
@@ -154,7 +147,9 @@ Feature: Operational — Integrity monitoring, schema versioning, compression, o
   # alerting subsystem in `crates/` at all. The claim is recorded in
   # `specs/escalations/audit-emission-gap.md` and the step now fails
   # loudly rather than fabricating. Restore the line when emission lands.
-  @library
+  # Not built: `advisory_health_status` and `data_path_health_status` exist nowhere in the
+  # code.
+  @library @deferred-feature
   Scenario: Advisory subsystem outage F-ADV-1 — operator-visible state
     Given the advisory subsystem on one node becomes unresponsive (F-ADV-1)
     When operational health checks run

@@ -1,6 +1,9 @@
 # FUSE writes are fast-acknowledged and FUSE reads are not POSIX-gated
 
-**Status**: Resolved 2026-12-22 for the shipped surfaces:
+**Status** (2027-01-02): **closed.** Merged as #518; test
+`a_fuse_mount_over_http_is_refused`.
+
+**Earlier status**: Resolved 2026-12-22 for the shipped surfaces:
 - the native transport's `_posix` verbs (#518);
 - the refusal of a FUSE mount over HTTP (F3).
 

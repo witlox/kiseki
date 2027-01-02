@@ -44,16 +44,10 @@ Feature: Dynamic small-file placement and metadata capacity (ADR-030)
     And the delta contains only the chunk_ref (no payload)
     And the Raft log entry carries metadata only
 
-  @library
-  Scenario: Read path is transparent — checks redb first, then block
-    Given shard "shard-1" has both inline and chunked files
-    When a client reads an inline file (chunk_id = "abc123")
-    Then ChunkOps::get() finds it in small/objects (fjall, ADR-022 rev-5)
-    And returns the encrypted content
-    When a client reads a chunked file (chunk_id = "def456")
-    Then ChunkOps::get() misses in small/objects (fjall, ADR-022 rev-5)
-    And reads from the block device extent
-    And returns the encrypted content
+  # "Read path is transparent" is persistence.feature, "An acknowledged S3 object survives
+  # a clean server restart", which reads one object of each kind; that each is where it
+  # belongs is multi-node-raft.feature, "Small objects are kept in the log if the system
+  # disks have room (I-SF1)".
 
   @library
   Scenario: Snapshot includes inline content (I-SF5)
@@ -111,24 +105,15 @@ Feature: Dynamic small-file placement and metadata capacity (ADR-030)
 
   # === Workload-driven shard placement ===
 
-  @library
-  Scenario: Control plane migrates shard to SSD node (decision tree)
-    Given shard "shard-hot" is on node-1 and node-2 (HDD data devices)
-    And shard "shard-hot" has small_file_ratio = 0.85
-    And shard "shard-hot" p99 read latency = 8ms
-    And node-3 has SSD data devices and available capacity
-    When the control plane evaluates placement
-    Then it determines threshold cannot be lowered further (at floor)
-    And shard does not exceed split ceiling
-    And node-3 is a better fit (SSD, lower read latency)
-    And a migration is initiated:
-      | step | action                              |
-      | 1    | raft.add_learner(node-3)            |
-      | 2    | wait for learner catch-up           |
-      | 3    | raft.change_membership (add node-3) |
-      | 4    | raft.change_membership (remove node-1 or node-2) |
+  # That a shard moves to fast disks, one vote at a time and while clients write, is
+  # multi-node-raft.feature, "Votes leave slow disks by themselves while clients write
+  # (I-SF4, I-SF3, I-A7)". A node that does not answer gets no vote, and the voters stay:
+  # `a_voter_that_takes_no_part_holds_up_every_step` in
+  # kiseki-server/src/by_itself/moves.rs. A move because of a shard's load is not built
+  # (ADR-030, "Not built").
 
-  @library
+  # Not built: no alert of any kind.
+  @library @deferred-feature
   Scenario: Homogeneous cluster — only threshold and split available
     Given all 3 nodes have identical hardware (NVMe root + HDD data)
     When shard "shard-1" metadata pressure exceeds soft limit
@@ -139,25 +124,11 @@ Feature: Dynamic small-file placement and metadata capacity (ADR-030)
     When the shard does not exceed split ceiling
     Then an alert is emitted: "metadata tier at capacity, no placement options"
 
-  @library
-  Scenario: Migration has zero downtime
-    Given shard "shard-1" is receiving writes at 1000 ops/sec
-    When a migration from node-1 to node-3 is in progress
-    Then writes continue on the current leader without interruption
-    And reads continue from existing voters
-    And the new voter (node-3) becomes available after catch-up
-
-  @library
-  Scenario: Failed migration is rolled back
-    Given a migration of shard "shard-1" to node-3 is initiated
-    And node-3 crashes during learner catch-up
-    Then the learner is removed from the Raft group
-    And no membership change occurs
-    And shard "shard-1" continues operating on original voters
-
   # === SSD learners as read accelerators ===
 
-  @library
+  # Not built (ADR-030, "Not built"): learners as read accelerators. Every node is a
+  # learner of every shard.
+  @library @deferred-feature
   Scenario: Add SSD learner for read-heavy shard
     Given shard "shard-1" has RF=3 voters on HDD nodes
     And shard "shard-1" has high read IOPS for small files
@@ -168,7 +139,9 @@ Feature: Dynamic small-file placement and metadata capacity (ADR-030)
     And the learner does NOT participate in elections
     And the learner does NOT count toward commit quorum
 
-  @library
+  # Not built: a vote moves because of the disks, never because of the load (ADR-030, "Not
+  # built").
+  @library @deferred-feature
   Scenario: Learner promoted to voter when workload persists
     Given shard "shard-1" has an SSD learner serving reads for 24 hours
     And the small-file workload persists
@@ -176,4 +149,3 @@ Feature: Dynamic small-file placement and metadata capacity (ADR-030)
     And demotes an HDD voter
     Then the shard has an SSD voter and improved write latency
     And the old HDD voter's data is eventually GC'd
-

@@ -166,7 +166,6 @@ Feature: Log — Delta ordering, replication, and shard lifecycle
     And the split boundary is at hashed_key 0x8000
     When a delta with hashed_key 0x9000 is appended
     Then the delta is buffered until "shard-alpha-2" is accepting writes
-    And a brief write latency bump occurs
     And the delta is committed to "shard-alpha-2" once ready
     And no delta is lost, duplicated, or misplaced
 

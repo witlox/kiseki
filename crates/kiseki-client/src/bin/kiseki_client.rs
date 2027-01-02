@@ -631,8 +631,8 @@ fn handle_mount(args: &[String]) {
         std::process::exit(2);
     });
 
-    if cache_dir.is_none() && (cache_mode.is_some() || cache_max.is_some()) {
-        eprintln!("Error: --cache-mode and --cache-max need --cache-dir");
+    if cache_dir.is_none() && needs_a_directory(cache_mode, cache_max) {
+        eprintln!("Error: --cache-max, and a --cache-mode other than bypass, need --cache-dir");
         std::process::exit(2);
     }
     if cache_dir.is_some() && in_memory {
@@ -932,6 +932,12 @@ fn mode_of(name: &str) -> Option<u8> {
         "bypass" => Some(CACHE_MODE_BYPASS),
         _ => None,
     }
+}
+
+/// Whether these options of a cache mean nothing without `--cache-dir`. `bypass` asks for what
+/// a mount without that does anyway.
+fn needs_a_directory(mode: Option<u8>, max: Option<u64>) -> bool {
+    max.is_some() || mode.is_some_and(|mode| mode != CACHE_MODE_BYPASS)
 }
 
 /// `10`, `5GiB`, `2T`: as `kiseki-admin cache set` takes it, a unit is 1024 of the one before.
@@ -1538,6 +1544,20 @@ fn json_u64(json: &str, key: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_bypass_needs_no_directory() {
+        for (mode, max, needs) in [
+            (None, None, false),
+            (mode_of("bypass"), None, false),
+            (mode_of("organic"), None, true),
+            (mode_of("pinned"), None, true),
+            (None, Some(1), true),
+            (mode_of("bypass"), Some(1), true),
+        ] {
+            assert_eq!(needs_a_directory(mode, max), needs, "{mode:?} {max:?}");
+        }
+    }
 
     #[test]
     fn a_number_of_bytes_has_a_unit_or_none() {

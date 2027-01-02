@@ -1,6 +1,9 @@
 # I-NG22's next-inode predicate echoes the code, and two boundaries were unwitnessed
 
-**Status** (2026-12-20): **partly resolved.** (a) remains open by decision;
+**Status** (2027-01-02): **partly open.** (b) is closed and (a) stays open by decision.
+(c), a counter of inodes that is kept, is not built.
+
+**Earlier status** (2026-12-20): **partly resolved.** (a) remains open by decision;
 (b) is closed; (c) is open and unbuilt.
 
 Filed as Phase 19e of `specs/implementation/enforcement-parity.md`. The plan

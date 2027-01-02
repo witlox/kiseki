@@ -59,7 +59,7 @@ Details: `docs/architecture/formal-verification.md`, `verification/README.md`.
 | Tier 1, fast | 5,909 tests (2027-01-01) and 212 smoke scenarios | `make` |
 | Slow tests | 87 marked `slow:` or for measuring | `cargo nextest run --profile slow --run-ignored=only` |
 | All scenarios | 484 run, all pass (CI run 53203379578, 2027-01-01) | `gh workflow run bdd.yml --ref <branch>`, about 45 minutes |
-| End to end | 18 Python files over docker compose | `make e2e`; last run 2026-12-16, locally: 34 passed, 1 failed (#375, an NFSv4.1 write that hangs) |
+| End to end | 18 Python files over docker compose | `make e2e`, or push a branch `e2e/<name>`. On GitHub 2027-01-02 (run 53219045633): 67 passed, 7 skipped. Six of those need a mount by a real kernel or a FUSE mount under load, which only a developer machine has; last run there 2026-12-16, where #375 failed (an NFSv4.1 write that hangs) |
 
 - Most scenarios that matter start real `kiseki-server` processes, up to
   seven, through `ClusterHarness`. Some older step files still use stores in memory.
@@ -140,6 +140,8 @@ of the `Makefile` is the list. What the gates are for:
   `adr-mirror` (`docs/decisions/adr/` is a copy of `specs/architecture/adr/`;
   `make docs-sync`).
 - **Scenarios:** `unbound-steps`, `self-witnessing-steps`.
+- **Planted bugs:** `mutant-patches`, every patch in `verification/mutants/` still
+  fits the code; `--remake <base>` writes those anew that moved lines broke.
 - **Audit and rights:** `absent-producers`, `audit-sources`, `requester-table`.
 
 Most of them read source text with patterns, which is weaker than the proofs

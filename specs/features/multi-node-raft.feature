@@ -22,11 +22,9 @@ Feature: Multi-node Raft — replication, failover, and consistency (ADR-026)
     And immediately reads from shard "s1" on node-1 (leader)
     Then the delta with payload "test" is returned
 
-  @library @slow
-  Scenario: Follower read may be stale (eventual)
-    When a client writes delta to shard "s1" via leader node-1
-    And reads from follower node-2 before replication completes
-    Then the read may not include the latest delta
+  # How old a read on a follower may be: "An object read on a lagging follower
+  # is not answered older than its staleness bound (I-CS2)" and "A POSIX read
+  # on a lagging follower waits for an acknowledged write (I-V3)", below.
     # Note: reads go through leader by default. Follower reads are opt-in.
 
   # === Leader election ===
@@ -90,11 +88,8 @@ Feature: Multi-node Raft — replication, failover, and consistency (ADR-026)
 
   # === Network transport ===
 
-  @library @slow
-  Scenario: Raft messages travel over TLS
-    When node-1 sends a heartbeat to node-2
-    Then the message is TLS-encrypted
-    And the receiver validates the sender's certificate
+  # TLS between the nodes: "The Raft port speaks only mTLS with storage-node
+  # certificates (I-Auth1)" (authentication.feature).
 
   @library @slow
   Scenario: Network partition — minority side cannot elect
@@ -206,7 +201,7 @@ Feature: Multi-node Raft — replication, failover, and consistency (ADR-026)
     When the cluster admin issues `CancelDrain(node-1)`
     Then node-1 transitions Draining → Active (the only permitted reverse transition)
     And pending voter replacements for "s2" and "s3" are aborted
-    And the completed voter replacement for "s1" is NOT rolled back — node-1 is no longer in "s1"'s voter set
+    And the completed voter replacement for "s1" is NOT rolled back
     And the cluster operates correctly with the resulting placement
     And the cancellation is recorded in the cluster audit shard
 

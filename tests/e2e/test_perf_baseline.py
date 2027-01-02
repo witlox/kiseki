@@ -440,12 +440,7 @@ fio --name=seq-write --rw=write --direct=0 --bs=1M --size=8M \
 # mount`.
 # ---------------------------------------------------------------------------
 #
-# The FUSE daemon attaches to the cluster via the S3 listener
-# (`--endpoint http://kiseki-node1:9000`, same shape as
-# `test_fuse_remote_http_cross_protocol_roundtrip`). Reads and writes
-# go through the in-process `RemoteHttpGateway`, not the kernel NFS
-# client; this is the path a Linux pod would take when bind-mounting
-# kiseki via FUSE inside the container.
+# The mount goes to the native API of a node (`kiseki://kiseki-node1:9103`).
 #
 # The read fixture is created via FUSE itself (rather than seeded
 # via S3 + lookup-by-etag) because the FUSE inode table addresses
@@ -455,16 +450,6 @@ fio --name=seq-write --rw=write --direct=0 --bs=1M --size=8M \
 
 @pytest.mark.e2e
 @pytest.mark.perf
-@pytest.mark.xfail(
-    reason=(
-        "FUSE-over-remote-http cross-protocol read is a known pressure flake "
-        "(CLAUDE.md 2026-05-05 run: 'FUSE remote-HTTP cross-protocol' flagged "
-        "for follow-up). The kernel OPEN occasionally returns EIO when the "
-        "S3 fallback gateway races the FUSE inode-table lookup. Tracked "
-        "separately; not blocking release."
-    ),
-    strict=False,
-)
 def test_perf_fuse_seq_read(
     perf_cluster: ClusterInfo,
     fuse_perf_client_image: str,

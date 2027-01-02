@@ -280,9 +280,6 @@ async fn when_nfs_write_10kb_chunks(w: &mut KisekiWorld) {
     // WRITE@4096(4KB) + WRITE@8192(2KB) + COMMIT + GETFH
     // This exercises sequential NFS writes at different offsets to the
     // same file, which is how real NFS clients write large files.
-    use kiseki_client::remote_nfs::transport::RpcTransport;
-    use kiseki_gateway::nfs4_server::op;
-    use kiseki_gateway::nfs_xdr::XdrWriter;
 
     let port = w.server().ports.nfs_tcp;
     let addr: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();

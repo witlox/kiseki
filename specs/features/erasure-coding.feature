@@ -9,16 +9,16 @@ Feature: Erasure coding — chunk durability across devices (ADR-005, ADR-024)
 
   # === Repair ===
 
-  @library
-  Scenario: Device failure triggers automatic repair (I-D1)
-    Given device d3 fails
-    When repair is triggered
-    Then all chunks with fragments on d3 are identified
-    And for each chunk: read remaining fragments, reconstruct d3's fragment
-    And write reconstructed fragment to a healthy device
-    And update chunk metadata with new placement
+  # Device failure (I-D1): "A dead disk is given up when its chunks are stored
+  # again" (chunk-storage.feature), on running servers; the piece that is
+  # computed again from parity:
+  # crates/kiseki-chunk-cluster/src/scrub_adapters.rs.
 
-  @library
+  # Not built: a repair does not ask for a rate. rebalance_rate_mb_s bounds
+  # what is moved off a device that is emptied ("A disk is emptied and taken
+  # out of a node that works on", chunk-storage.feature, with writes
+  # meanwhile).
+  @library @deferred-feature
   Scenario: Repair during normal I/O
     Given a repair is in progress for device d3
     When new writes target pool "fast-nvme"
@@ -27,10 +27,10 @@ Feature: Erasure coding — chunk durability across devices (ADR-005, ADR-024)
 
   # === Placement (CRUSH-like, I-D4) ===
 
-  @library
+  # Not built: a new device takes new chunks, and none that are there already.
+  @library @deferred-feature
   Scenario: Device addition triggers rebalance
     Given pool "fast-nvme" has 6 devices
     When device d7 is added
     Then some fragments are migrated to d7 (rebalance)
     And placement is recomputed for affected chunks
-

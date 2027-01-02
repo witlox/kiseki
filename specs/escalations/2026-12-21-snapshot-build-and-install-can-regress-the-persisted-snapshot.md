@@ -1,6 +1,9 @@
 # A snapshot build and a snapshot install can regress the persisted snapshot
 
-**Status:** fixed in code (branch `fix/snapshot-persist-monotonic`,
+**Status** (2027-01-02): **closed.** Merged as #482; test
+`an_older_snapshot_never_replaces_a_newer_one`.
+
+**Earlier status:** fixed in code (branch `fix/snapshot-persist-monotonic`,
 2026-12-21). The interleaving was not reproduced against openraft. The
 helper is tested under concurrent writers, and its check-and-write
 atomicity is pinned by a deterministic test; that is tested, not proven.

@@ -1,6 +1,10 @@
 # Shipped behaviour that violates the theorem, hidden by the docs
 
-**Status** (2026-12-26): **open for some rows of §1.** Fixed: 2, 3, 4, 5
+**Status** (2027-01-02): **partly open.** Row 8 is settled: the backup that held no data
+was taken out, with its route and its button (#708). Left: row 9, `check_integrity` and
+`lock_memory_pages` have no caller in the server.
+
+**Earlier status** (2026-12-26): **open for some rows of §1.** Fixed: 2, 3, 4, 5
 (GH #109), 6 (GH #363: `kiseki-admin keys shred` reaches the keyserver;
 `kiseki-crypto/src/shred.rs` still has no production caller), 7, 10 (a role
 is read only from what the server established, 2026-12-18) and 11; and 1

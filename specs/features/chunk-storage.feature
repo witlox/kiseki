@@ -19,7 +19,10 @@ Feature: Chunk Storage - Encrypted chunk persistence, placement, and lifecycle
 
   # --- Placement and affinity ---
 
-  @library
+  # Not built: nothing moves data from a pool that is nearly full to another
+  # one. A full pool refuses the write ("Chunk pool full returns a clean 507",
+  # multi-node-raft.feature).
+  @library @deferred-feature
   Scenario: Pool capacity exhausted triggers rebalance
     Given pool "fast-nvme" is at 95% capacity
     When a new chunk targets "fast-nvme"
@@ -31,17 +34,14 @@ Feature: Chunk Storage - Encrypted chunk persistence, placement, and lifecycle
 
   # --- Repair and failure ---
 
-  @library
-  Scenario: Device failure triggers chunk repair
-    Given device "nvme-17" in pool "fast-nvme" fails
-    And chunks [c10, c11, c12] had EC fragments on "nvme-17"
-    When a DeviceFailure event is detected
-    Then repair is triggered for affected chunks
-    And EC parity is used to reconstruct the missing fragments
-    And repaired fragments are placed on healthy devices in the pool
-    And chunk availability is restored
+  # Device failure: "A dead disk is given up when its chunks are stored
+  # again", below, on running servers; the piece that is computed again from
+  # parity: crates/kiseki-chunk-cluster/src/scrub_adapters.rs.
 
-  @library
+  # Not built: nobody is told of a lost chunk but who reads it or asks for its
+  # repair. That the read fails is in "6-node EC read fails when 3 fragments
+  # are unrecoverable", below.
+  @library @deferred-feature
   Scenario: Chunk unrecoverable - insufficient EC parity
     Given chunk "c99" has EC 4+2 encoding
     And 3 of 6 fragments are lost (exceeds parity tolerance of 2)
@@ -65,7 +65,9 @@ Feature: Chunk Storage - Encrypted chunk persistence, placement, and lifecycle
   # (`local_only=true`, so a peer's unrelated event cannot satisfy the
   # assertion). Multi-node because the scrub scheduler is `None` without
   # fabric peers and RepairChunk then refuses before reaching emission.
-  @library
+  # Not built: a repair asks each node whether it has its piece, not whether
+  # the bytes of it are still right.
+  @library @deferred-feature
   Scenario: Admin-triggered chunk repair verifies integrity
     Given the cluster admin suspects corruption on device "nvme-22"
     When the admin triggers RepairChunk for all chunks on "nvme-22"
@@ -148,7 +150,8 @@ Feature: Chunk Storage - Encrypted chunk persistence, placement, and lifecycle
   # "Locality-class telemetry" → kiseki-chunk/src/store.rs::locality_class_telemetry_shape
   # "Pool backpressure k-anonymity" → kiseki-chunk/src/store.rs::pool_backpressure_k_anonymity_sentinel
 
-  @library
+  # Not built: nothing sends the warning (TELEMETRY_CHANNEL_REPAIR_DEGRADED).
+  @library @deferred-feature
   Scenario: Repair-degraded read emits telemetry without leaking topology
     Given a chunk in the caller's composition is being read while EC repair is in progress
     When the read succeeds from the remaining shards

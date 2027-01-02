@@ -5,8 +5,6 @@
 //! (scenarios 12-23). Topology steps exercise the real integrated
 //! gateway→composition→log path.
 
-use std::sync::Arc;
-
 use cucumber::{given, then, when};
 use kiseki_log::traits::LogOps;
 
@@ -541,9 +539,15 @@ async fn then_n_shards_created(w: &mut KisekiWorld, expected: u32, ns: String) {
 
 #[then("each shard's leader is placed on a distinct node where possible")]
 async fn then_leaders_distinct(w: &mut KisekiWorld) {
-    // Verified structurally: compute_shard_ranges uses round-robin placement.
-    // The real verification is that the gateway write above succeeded,
-    // meaning the delta reached a real shard with a real range.
+    let tenant = w.ensure_tenant("org-pharma");
+    let map = w.legacy.shard_map_store.get("patient-data", tenant);
+    let shards = map.expect("namespace should exist").shards;
+    let nodes = &w.legacy.topology_active_nodes;
+    // One after the other, so as many shards in a row as there are nodes have one each.
+    for some in shards.chunks(nodes.len()) {
+        let leaders: std::collections::BTreeSet<_> = some.iter().map(|s| s.leader_node).collect();
+        assert_eq!(leaders.len(), some.len(), "{some:?}");
+    }
 }
 
 #[then(regex = r#"^no node hosts more than ceil\((\d+) / (\d+)\) = (\d+) leaders for "([^"]*)"$"#)]
@@ -1111,14 +1115,6 @@ async fn then_not_overcapped(w: &mut KisekiWorld, overcapped: u32) {
         "{} should be < {} (cap)",
         count,
         overcapped
-    );
-}
-
-#[then(regex = r#"^at most max\(1, (\d+)/(\d+)\) = (\d+) splits are in flight concurrently$"#)]
-async fn then_max_concurrent(_w: &mut KisekiWorld, _nodes: u32, _div: u32, expected: u32) {
-    assert_eq!(
-        kiseki_control::shard_topology::max_concurrent_splits(50),
-        expected
     );
 }
 

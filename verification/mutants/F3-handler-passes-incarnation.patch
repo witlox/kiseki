@@ -1,8 +1,8 @@
 diff --git a/crates/kiseki-server/src/audit_forward.rs b/crates/kiseki-server/src/audit_forward.rs
 --- a/crates/kiseki-server/src/audit_forward.rs
 +++ b/crates/kiseki-server/src/audit_forward.rs
-@@ -359,7 +359,7 @@
-         let origin = ForwardOrigin { raft_id, fabric_id };
+@@ -505,7 +505,7 @@
+         };
          match self
              .sink
 -            .append_from(origin, req.origin_incarnation, req.origin_seq, event)
