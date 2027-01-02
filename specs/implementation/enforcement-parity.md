@@ -22513,7 +22513,15 @@ Four tests were missing. The code was right each time:
   - *Not run:* systemd units, separate disks, containers, the AWS command line, mounts with TLS or Kerberos in a real kernel, and the alert rules in a real Prometheus.
 
 **Found on the way, and added to the work:**
-- *The release is on hold (2027-01-02, 10:12).* The owner read on the first page of the docs what Kiseki does not have, and was surprised. The release run 53276311162 was cancelled in its first job; nothing was published. Asked: whether adding a node, rotating a tenant's key, and the C and Python libraries come first, and whether the release waits for a backup. No answer yet.
+- *The release is on hold (2027-01-02, 10:12).* The owner read on the first page of the docs what Kiseki does not have, and was surprised. The release run 53276311162 was cancelled in its first job; nothing was published. 
+
+### Phase 32: what the product lacks (2027-01-02, owner's decisions)
+
+1. *Adding a node to a production cluster.* The owner asked why it is not possible, and what happens if one has to grow. Built before the release: the join of ADR-035. Design first (architect), adversary, then code.
+2. *Rotating a tenant's key:* "wire up the rotate".
+3. *C and Python libraries:* "wire up python and c libs".
+4. *Backup:* "a future feature, file it as such": GH #715. The release does not wait for it.
+5. *FIPS:* "test fips feature on CI". Architect default, put to the owner: off in the normal build, and a second package with it. The feature alone is not enough: chunks are named with BLAKE3 unless `KISEKI_CHUNK_HASH=sha256`, and TLS is not limited to approved algorithms.
 - *`a_repeat_is_judged_too` failed once on main (2027-01-02, after #712), and the test was at fault.* It makes two changes at once while the server does not see what the log took, and expected both in the log. The second to come waits until the server sees the first, so it is not in the log, and the client is told to ask again. With the flush 300 ms later it failed each time with the values of CI. Each change has a cluster of its own now: six runs and the late flush pass, and the planted bug `I-NG18-a-repeat-is-not-judged` is caught by it alone.
 - *A directory's NFSv4 `change` attribute never changes* (`nfs_ops.rs::directory_attrs`; #556). A kernel client goes by it, and so can show an old listing for as long as it likes. Step 1b, a bug.
 - *The release leaves the keyserver out.* `release.yml` builds `kiseki-keyserver` and does not package it. Without it there is no production cluster. Part of the release step.
