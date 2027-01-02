@@ -1046,6 +1046,7 @@ mod s3 {
 
     impl S3Driver {
         pub async fn new(base: &str) -> Result<Self, String> {
+            crate::choose_tls();
             let client = reqwest::Client::builder()
                 .pool_max_idle_per_host(64)
                 .build()

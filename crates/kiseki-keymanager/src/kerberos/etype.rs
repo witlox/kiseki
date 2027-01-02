@@ -29,10 +29,12 @@ pub enum Etype {
 }
 
 impl Etype {
-    /// The kind with this number, if it is taken.
+    /// The kind with this number, if it is taken. A FIPS build takes none of those with SHA-1:
+    /// FIPS does not know how RFC 3961 derives their keys.
     #[must_use]
     pub fn of(number: i64) -> Option<Self> {
         Some(match number {
+            17 | 18 if kiseki_crypto::approved::FIPS => return None,
             17 => Self::Aes128Sha1,
             18 => Self::Aes256Sha1,
             19 => Self::Aes128Sha256,
@@ -389,6 +391,20 @@ pub(crate) mod tests {
 
     /// RFC 3962, appendix B.
     #[test]
+    fn a_fips_build_takes_no_kind_with_sha1() {
+        let taken: Vec<i64> = (0..30).filter(|n| Etype::of(*n).is_some()).collect();
+        let with_sha1 = !kiseki_crypto::approved::FIPS;
+        assert_eq!(
+            taken,
+            if with_sha1 {
+                vec![17, 18, 19, 20]
+            } else {
+                vec![19, 20]
+            }
+        );
+    }
+
+    #[test]
     fn stealing_is_that_of_the_rfc() {
         let key = b"chicken teriyaki";
         let text = b"I would like the General Gau's Chicken, please, and wonton soup.";
@@ -586,7 +602,9 @@ pub(crate) mod tests {
     #[test]
     fn a_key_has_the_length_of_its_kind_and_is_not_shown() {
         for etype in ALL {
-            assert_eq!(Etype::of(etype.number().into()), Some(etype));
+            let sha1_refused = kiseki_crypto::approved::FIPS && etype.number() < 19;
+            let taken = (!sha1_refused).then_some(etype);
+            assert_eq!(Etype::of(etype.number().into()), taken);
             let right = etype.key_length();
             assert!(Key::new(etype, &vec![0; right - 1]).is_none());
             assert!(Key::new(etype, &vec![0; right + 1]).is_none());

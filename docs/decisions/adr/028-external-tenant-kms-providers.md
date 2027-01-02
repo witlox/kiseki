@@ -471,6 +471,11 @@ verify crypto-shred SLA compliance at configuration time.
    remain on Kiseki's FIPS-validated aws-lc-rs module regardless of
    provider. The external KMS only handles the tenant KEK wrapping
    layer — the system encryption layer is always FIPS.
+   - **Corrected 2027-01-02:** the module is the FIPS one only in a build
+     with the feature `fips`, and no release is one. In that build too the
+     encryption of stored data is no service that FIPS approves: the nonce
+     is derived (ADR-003), and the module's policy asks for AES-GCM that the
+     module draws the nonce itself. See `docs/secure/model.md`, "FIPS".
 
 6. **Internal provider isolation**: Tenant KEKs in Internal mode are
    stored in a **separate Raft group** from system master keys.

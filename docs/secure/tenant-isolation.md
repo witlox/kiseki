@@ -64,4 +64,4 @@ There is no level between tenant and bucket: projects and workloads do not exist
 | HIPAA | The tag [`hipaa`](retention-and-shred.md#what-hipaa-keeps): deleted data and the tenant's events stay for six years, all reads are recorded, reads are never older than 2 s, no compression, no copies on clients' disks |
 | GDPR, revFADP | Deletion of a tenant by [destroying its key](retention-and-shred.md#crypto-shred), which is refused until somebody has decided about retention. Nothing keeps data in a country: a cluster is where its machines are, and it copies data to no other cluster |
 
-There is [no FIPS build](model.md#fips), and **nothing makes a backup** of the data: see [Backup](../operate/backup.md).
+No release is a [FIPS build](model.md#fips), and **nothing makes a backup** of the data: see [Backup](../operate/backup.md).

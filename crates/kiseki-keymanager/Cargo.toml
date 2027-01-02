@@ -11,6 +11,8 @@ publish = false  # internal crate; only kiseki-client publishes (release.yml)
 [features]
 # Tickets that a test makes itself (`kerberos::testing`).
 test-tickets = []
+# The FIPS build of `kiseki-keyserver` (`kiseki_crypto::approved`).
+fips = ["kiseki-crypto/fips", "kiseki-transport/fips", "rustls/fips"]
 
 [lints]
 workspace = true

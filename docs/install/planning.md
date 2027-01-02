@@ -140,9 +140,10 @@ Know this before you plan around it:
 | Backup and restore | No program copies the data elsewhere. See [Backup](../operate/backup.md). |
 | Adding a node to a production cluster | Begin with as many as you will need. |
 | Sealing older data again under a new key of its tenant | A tenant's key can be rotated, and what was stored before stays under the earlier one. See [Keys](../secure/keys.md#rotation-of-a-tenants-key). |
+| NFS for every tenant | NFS serves the cluster's first tenant, and its bucket `default`. All others use [S3](../clients/s3.md) or the [FUSE mount](../clients/fuse-mount.md). See [NFS](../clients/nfs.md). |
 | A second site, or federation between clusters | One cluster is one site. |
 | RDMA (InfiniBand, RoCE, Slingshot) | There is code for it, and no program that is shipped uses it. All traffic is TCP. |
 | GPU-direct reads | Data goes through the client's memory. |
-| FIPS-validated cryptography in the normal build | It needs a build of your own with the feature `fips` of `kiseki-crypto`, which is not tested as a whole. |
+| FIPS-validated cryptography in the normal build | You can [build it yourself](../develop/build-and-test.md#a-fips-build). It is [no claim of compliance](../secure/model.md#fips). |
 
 Next: [Certificates and Roles](certificates.md).

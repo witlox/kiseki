@@ -96,6 +96,10 @@ fn evict_stale_fuse_mount(mountpoint: &str) {
 }
 
 fn main() {
+    if let Err(why) = kiseki_crypto::approved::module(kiseki_transport::config::tls_is_fips()) {
+        eprintln!("Error: {why}");
+        std::process::exit(1);
+    }
     let args: Vec<String> = std::env::args().collect();
 
     if args.len() < 2 {

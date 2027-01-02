@@ -134,7 +134,7 @@ Read [Durability](../operate/durability.md) first: the first five decide how muc
 | `KISEKI_RAFT_FLUSH_INTERVAL_MS` | none: at each write | The same for the log of a single node. Without effect in a cluster |
 | `KISEKI_RAFT_FSYNC_WINDOW_US`, `KISEKI_RAFT_FSYNC_BATCH` | none: off | In a cluster: gather entries of a shard's log for so many microseconds, or so many entries, before a sync. Works only if both are above 0 |
 | `KISEKI_MIN_ACKS` | `2` | On how many nodes a write is before it is confirmed, never less than a majority of the shard's voters. 1 or more. A new shard takes it from its first leader; later changes do not reach it |
-| `KISEKI_CHUNK_HASH` | `blake3` | `blake3` or `sha256`: what the name of a chunk is made with. The same on all nodes, and never changed on a cluster with data |
+| `KISEKI_CHUNK_HASH` | `blake3`; in a [FIPS build](../secure/model.md#fips) `sha256`, and nothing else | `blake3` or `sha256`: what the name of a chunk is made with. The same on all nodes, and never changed on a cluster with data: a node keeps it on record in `chunk-names` in its data directory, and does not start with another |
 | `KISEKI_CHUNK_RECLAIM_GRACE_S` | `300` | At least 60; the node warns below 120. Seconds from the deletion of data until its space is free. The same on all nodes |
 | `KISEKI_CHUNK_GC_INTERVAL_S` | `60` | Seconds between two rounds that free space |
 | `KISEKI_SMALL_GC_INTERVAL_S` | `3600` | The same for small files |

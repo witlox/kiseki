@@ -234,9 +234,9 @@ A tenant's keys come from one of two places, chosen before its first key is made
 
 ## FIPS
 
-**The released programs are not FIPS builds**, and no FIPS build is tested. `kiseki-crypto` has a feature `fips` that takes the
-validated module of `aws-lc-rs`. Nothing turns it on. Even then the default hash for chunk IDs, BLAKE3, is not an approved
-primitive; the profile with SHA-256 would be needed (ADR-044 rev 2, assumption `A-R1`).
+**The released programs are not FIPS builds.** The feature `fips` makes one: it links the FIPS module of AWS-LC and takes the hash
+profile with SHA-256 (ADR-044 rev 2, assumption `A-R1`). CI tests it. What it does and what it does not promise is in
+[Security Model](../secure/model.md#fips).
 
 ---
 

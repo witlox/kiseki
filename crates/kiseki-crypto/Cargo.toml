@@ -13,6 +13,8 @@ workspace = true
 
 [features]
 default = []
+# Links the FIPS module. The programs have a feature of the same name that sets
+# this and what belongs to it (`approved.rs`).
 fips = ["aws-lc-rs/fips"]
 compression = ["flate2"]
 
