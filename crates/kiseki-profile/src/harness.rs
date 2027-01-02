@@ -651,7 +651,8 @@ impl Cluster {
         let endpoint = format!("http://127.0.0.1:{}", self.leader_node().ports.metrics);
 
         if let Some(pool_name) = slab_ec_pool_name {
-            create_slab_ec_bench_pool(&admin, &endpoint, pool_name).await?;
+            let control = format!("127.0.0.1:{}", self.leader_node().ports.grpc_data);
+            create_slab_ec_bench_pool(&admin, &control, pool_name).await?;
         }
 
         // Retry the namespace-create until the control-plane Raft
@@ -1098,16 +1099,14 @@ async fn wait_for_quorum(
 /// exists" which the downstream namespace-create treats as success.
 async fn create_slab_ec_bench_pool(
     admin: &Path,
-    endpoint: &str,
+    control: &str,
     pool_name: &str,
 ) -> Result<(), String> {
     let admin_path = admin.to_path_buf();
-    let endpoint_owned = endpoint.to_string();
+    let control = control.to_string();
     let pool_owned = pool_name.to_string();
     tokio::task::spawn_blocking(move || -> Result<(), String> {
         let output = Command::new(&admin_path)
-            .arg("--endpoint")
-            .arg(&endpoint_owned)
             .arg("pool")
             .arg("create")
             .arg(&pool_owned)
@@ -1120,6 +1119,9 @@ async fn create_slab_ec_bench_pool(
             .arg("--initial-capacity")
             .arg("100G")
             .arg("--slab-ec")
+            .arg("--control")
+            .arg(&control)
+            .arg("--no-tls")
             .output()
             .map_err(|e| format!("spawn kiseki-admin pool create: {e}"))?;
         if output.status.success() {

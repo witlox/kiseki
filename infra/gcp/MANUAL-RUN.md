@@ -256,8 +256,8 @@ lag, else false MISMATCH).
 
 ### Operational resize drills (ADR-025, IAM-independent)
 ```bash
-kiseki-admin --endpoint http://10.0.0.10:9090 device list
-kiseki-admin --endpoint http://10.0.0.10:9090 device evacuate <device-id>
+kiseki-admin device list --control 10.0.0.10:9100 --no-tls
+kiseki-admin device evacuate <device-id> --control 10.0.0.10:9100 --no-tls
 ```
 (Per-tenant **quota** enforcement is deferred on the IAM milestone — see
 ADR-045 §D6; these device/pool ops are operator-scoped and need no identity.)

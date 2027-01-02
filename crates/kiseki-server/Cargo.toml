@@ -45,10 +45,6 @@ path = "src/main.rs"
 name = "kiseki-admin"
 path = "src/bin/kiseki_admin.rs"
 
-[[bin]]
-name = "kiseki-storage"
-path = "src/bin/kiseki_storage.rs"
-
 [dependencies]
 arc-swap = "1.7"
 base64 = { workspace = true }
@@ -118,6 +114,9 @@ kiseki-audit = { workspace = true, features = ["testing"] }
 # Makes keytabs and Kerberos tickets (ADR-059 D3).
 kiseki-keymanager = { workspace = true, features = ["test-tickets"] }
 tempfile = "3"
+# Stand-ins for storage nodes, for the tests that run `kiseki-admin`.
+prost = { workspace = true }
+tonic-prost = "0.14"
 # Makes tokens of an identity provider (ADR-059 D2).
 # Builds client certificates for the ControlService role test (ADR-025).
 rcgen = "0.14"

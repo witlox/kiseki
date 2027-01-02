@@ -182,8 +182,7 @@ cargo build --release
 # Binaries produced:
 # target/release/kiseki-server   — storage node (includes the key manager,
 #                                  control plane and all gateways in-process)
-# target/release/kiseki-admin    — operator CLI (HTTP, metrics port :9090)
-# target/release/kiseki-storage  — StorageAdminService CLI (gRPC, data port :9100)
+# target/release/kiseki-admin    — operator CLI (gRPC with a certificate; HTTP :9090 for some reads)
 # target/release/kiseki-client   — client CLI, incl. FUSE mount (`kiseki-client mount`)
 ```
 

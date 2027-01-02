@@ -1158,10 +1158,17 @@ fn b_loses_its_writes_under_one_leader(after: Duration) -> bool {
 }
 
 /// ADR-047 R3-13: D was cut off, not dead, and comes back while it is being forced
-/// out. Then nothing is given up: it leaves without a loss.
+/// out. Then nothing is given up: it leaves without a loss. Another leader ends the removal,
+/// too: then from the beginning.
 #[test]
 #[ignore = "slow: 4-node Raft with a forced removal, 35 s"]
 fn a_voter_that_comes_back_in_time_is_not_forced_out() {
+    let stayed = (1..=5).any(|_| a_voter_comes_back_under_one_leader());
+    assert!(stayed, "five times another leader came");
+}
+
+/// Whether the leader stayed. If not, nothing is shown.
+fn a_voter_comes_back_under_one_leader() -> bool {
     let mut cluster = Cluster::new(4);
     eventually("a first write", || {
         cluster.write(1, intent(now_ms(), 1)).is_ok()
@@ -1184,14 +1191,24 @@ fn a_voter_that_comes_back_in_time_is_not_forced_out() {
         cluster.up.remove(&leader).unwrap(),
         cluster.rt.handle().clone(),
     );
-    std::thread::scope(|s| {
+    let lost = NotForced::Log(LogError::LeaderUnavailable(SHARD)).to_string();
+    let stayed = std::thread::scope(|s| {
         let forced = s.spawn(|| rt.block_on(store.force_out(SHARD, back, &shown, &APPROVED)));
         std::thread::sleep(Duration::from_secs(25));
-        assert!(!forced.is_finished());
+        let too_early = forced.is_finished();
         cluster.start(back);
-        let forced = forced.join().unwrap();
-        assert!(matches!(forced, Err(NotForced::Answers)), "{forced:?}");
+        let forced = forced.join().unwrap().unwrap_err();
+        if forced.to_string() == lost {
+            eprintln!("another leader came: from the beginning");
+            return false;
+        }
+        assert!(!too_early, "{forced:?}");
+        assert!(matches!(forced, NotForced::Answers), "{forced:?}");
+        true
     });
+    if !stayed {
+        return false;
+    }
     cluster.up.insert(leader, store);
     assert_eq!(cluster.voters(), [1, 2, 3, 4]);
     eventually("the removal without a loss", || {
@@ -1200,6 +1217,7 @@ fn a_voter_that_comes_back_in_time_is_not_forced_out() {
         cluster.rt.block_on(removal).is_ok()
     });
     assert_eq!(cluster.log(cluster.leader()), [1, 2]);
+    true
 }
 
 /// ADR-047 R3-13: node 3 hears nothing from the others, and they make a fourth

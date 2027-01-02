@@ -1,0 +1,10 @@
+--- a/crates/kiseki-server/src/storage_admin.rs
++++ b/crates/kiseki-server/src/storage_admin.rs
+@@ -3306,6 +3306,7 @@
+     match role {
+         AdminRole::ClusterAdmin => true,
+         AdminRole::SreOnCall => SRE_ON_CALL_RPCS.contains(&rpc),
++        AdminRole::SreIncidentResponse if rpc == "DrainNode" => true,
+         AdminRole::SreIncidentResponse => {
+             SRE_ON_CALL_RPCS.contains(&rpc) || SRE_INCIDENT_RESPONSE_EXTRA_RPCS.contains(&rpc)
+         }

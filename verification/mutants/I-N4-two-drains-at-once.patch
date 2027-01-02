@@ -1,0 +1,10 @@
+--- a/crates/kiseki-server/src/storage_admin/drains.rs
++++ b/crates/kiseki-server/src/storage_admin/drains.rs
+@@ -75,7 +75,6 @@
+     /// (`drain_driver`, `I-N2`, `I-N3`).
+     pub(super) async fn begin_drain(&self, admin: &str, node: u64) -> Result<(), Status> {
+         // Until it is in force: two at once would each count the other among those that stay.
+-        let _alone = self.one_drain.lock().await;
+         let control = self.of_node(node).await?;
+         let draining = control.store.state().draining_nodes().await;
+         if draining.contains(&NodeId(node)) {

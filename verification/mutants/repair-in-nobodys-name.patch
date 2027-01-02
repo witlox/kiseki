@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/storage_admin.rs
++++ b/crates/kiseki-server/src/storage_admin.rs
+@@ -2230,7 +2230,7 @@
+                 ")"
+             ];
+             let repaired = self
+-                .audited(&admin, None, action, repaired, |healthy| {
++                .audited("storage-admin-rpc", None, action, repaired, |healthy| {
+                     said(*healthy).into()
+                 })
+                 .await;

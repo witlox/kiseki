@@ -133,8 +133,7 @@ Binaries produced (`[[bin]]` targets):
 | Binary | Crate | Role |
 |--------|-------|------|
 | `kiseki-server` | `kiseki-server` | Storage node (log + chunk + composition + view + gateways + audit + advisory + key store) |
-| `kiseki-admin` | `kiseki-server` | Remote cluster-administration CLI (REST API on `:9090`) |
-| `kiseki-storage` | `kiseki-server` | gRPC client for `StorageAdminService` (ADR-025) |
+| `kiseki-admin` | `kiseki-server` | The administrators' CLI: gRPC with a certificate, and HTTP on `:9090` for some reads |
 | `kiseki-client` | `kiseki-client` | Client CLI: staging, cache management, FUSE mount (`kiseki-client mount`) |
 | `kiseki-profile` | `kiseki-profile` | Test-only performance driver |
 

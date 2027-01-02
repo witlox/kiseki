@@ -212,7 +212,7 @@ kiseki-admin metadata-capacity   # alias: meta-capacity
                                  #   metadata-role device capacity +
                                  #   cluster_max_files (ADR-030)
 kiseki-admin capacity            # alias: df — storage capacity, usage, dedup
-kiseki-admin device list         # the data devices of the node at the endpoint
+kiseki-admin device list --control <node>:9100   # the data devices of that node
 ```
 
 **Illustrative shape of the capacity view** (not a captured transcript —

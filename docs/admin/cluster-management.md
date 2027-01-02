@@ -11,19 +11,25 @@ devices, maintenance and upgrades. Each section gives **what ships
 today** with real commands first, then marks the specified behaviour
 that is **not built** or **not enforced**, citing the ADR or invariant.
 
-Two operator CLIs ship:
+Administrators have one tool, **`kiseki-admin`**. It is also in the image of
+the server: `docker exec <container> kiseki-admin …`.
 
-- **`kiseki-admin`** — raw HTTP to the metrics port (default `:9090`).
-  Global flags go **before** the subcommand: `--json` for
-  machine-readable output and `--endpoint URL` (or `KISEKI_ENDPOINT`) to
-  target a specific node. A trailing `--json` is silently ignored.
-- **`kiseki-storage`** — gRPC client for `StorageAdminService`, which
-  the server serves on its data-path port (`KISEKI_DATA_ADDR`, default
-  `:9100`). The CLI's own default endpoint is `http://localhost:50051`,
-  so always pass `--endpoint http://<node>:9100` (or set
-  `KISEKI_STORAGE_ENDPOINT`).
+- What changes devices, pools, shards, keys or nodes goes over gRPC, with the
+  administrator's certificate: `--control HOST:PORT[,HOST:PORT...]`, `--ca`,
+  `--cert` and `--key`, or `KISEKI_CONTROL`, `KISEKI_ADMIN_CA`,
+  `KISEKI_ADMIN_CERT` and `KISEKI_ADMIN_KEY`. The addresses are the nodes'
+  management addresses (`KISEKI_MGMT_ADDR`), or their data addresses (`:9100`)
+  where they have none. A cluster without certificates needs `--no-tls`
+  written out. On this page the variables are set, and `--control` is only
+  written where a command is about one node.
+- Some reads, and the `tenant` and `topology` families, go over plain HTTP to
+  one node's metrics port (default `:9090`): `--endpoint URL` or
+  `KISEKI_ENDPOINT`.
+- `--json` for machine-readable output goes **before** the subcommand.
 
-> **Authentication.** Every route that `kiseki-admin` calls (`/admin/*`,
+Which command asks which node is in the [CLI reference](../api/cli.md#kiseki-admin).
+
+> **The token for HTTP.** Every HTTP route that `kiseki-admin` calls (`/admin/*`,
 > `/ui/*`) needs the admin token. Set `KISEKI_ADMIN_TOKEN` to the server's
 > value where you run it. There is no option for the token, as other users
 > of the machine can see a command's options. HTTP 401 means that no token
@@ -32,7 +38,6 @@ Two operator CLIs ship:
 > way: use a trusted network or a tunnel. Do not set
 > `KISEKI_ADMIN_AUTH_DISABLED=true` outside development: it opens the admin
 > API to anyone who can reach port 9090.
-> `kiseki-storage` (gRPC on 9100) is not behind this check.
 
 `kiseki-server` itself has `status`, `pool list`, `device list`
 and `shard list` subcommands, but they are
@@ -43,7 +48,6 @@ kiseki-admin --version
 kiseki-admin status                       # cluster summary
 kiseki-admin --json nodes | jq            # all nodes, JSON output
 kiseki-admin --endpoint http://node2:9090 status
-kiseki-storage --endpoint http://node1:9100 cluster status
 ```
 
 ## Tenant management
@@ -80,16 +84,17 @@ destroy its key ([crypto-shred](key-management.md#crypto-shred)).
 
 ```bash
 kiseki-admin drain 3                       # request drain on node-id 3
-kiseki-admin drain status                  # show all active drains
 kiseki-admin drain cancel 3
+kiseki-admin drain status                  # show all active drains, over HTTP
 ```
 
 A drain takes a node out of the cluster for good, alive or dead:
 
-1. It is refused (`409`) if too few nodes would be left: 3 that do not drain in a
+1. It is refused (`FAILED_PRECONDITION`) if too few nodes would be left: 3 that do not drain in a
    cluster of 3 to 5 nodes, 6 from 6 nodes on. So a cluster of exactly 3 or 6
    nodes needs one more first, and a production cluster cannot take one yet
-   (see [Adding a node](#adding-a-node)).
+   (see [Adding a node](#adding-a-node)). It is refused as well for a node that
+   drains already or is out; then nothing was changed.
 2. In every shard another node that has caught up takes the node's place as a
    voter, and then the node is removed from the shard. A shard keeps at least 3
    voters all the time. One shard does so at a time, or in a cluster of 20 nodes
@@ -272,8 +277,8 @@ Raft group.
 
 ```bash
 kiseki-admin shards                                        # per-shard leader map
-kiseki-storage --endpoint http://node1:9100 shards list [--tenant <id>]
-kiseki-storage --endpoint http://node1:9100 shards get <shard-id>
+kiseki-admin shard list --control node1:9100 [--tenant <tenant-id>]   # those that node1 has
+kiseki-admin shard show <shard-id> --control node1:9100
 ```
 
 ### A bucket that begins with several shards
@@ -303,21 +308,19 @@ A cluster admin can make a bucket for a tenant with `kiseki-admin topology names
 A cluster splits large and busy shards by itself (below). You can also split one by hand:
 
 ```bash
-kiseki-admin shard split <shard-id> [--pivot <64-hex-char key>]   # via HTTP → gRPC
-kiseki-storage --endpoint http://node1:9100 shards split <shard-id>
-kiseki-storage --endpoint http://node1:9100 shards merge <left> <right>
+kiseki-admin shard split <shard-id>
+kiseki-admin shard merge <shard-id> <shard-id>
 ```
 
-Without `--pivot` the split point is the midpoint of the shard's key
-range. Any node can be asked. `--pivot` is
-passed on but not yet used: the split point is always the midpoint.
+The split point is the midpoint of the shard's key range. Any node that has
+the shard can be asked.
 
 In a cluster a shard is split while clients read and write it (ADR-033
 §3a). For the moment of the change, writes to the upper half of the keys
 wait; a client may get a 503 and has to try again, as for any 503. The
 command returns when the split is made. `ABORTED` means that it was given
 up and nothing has changed. `DEADLINE_EXCEEDED` (after 18 s) means that it
-goes on; `shards list` shows the new shard once it is made. Not split:
+goes on; `shard list` shows the new shard once it is made. Not split:
 
 - the bootstrap shard, and any shard that is in no namespace;
 - on a single node, a shard that has data (GH #223);
@@ -325,7 +328,7 @@ goes on; `shards list` shows the new shard once it is made. Not split:
 
 #### Shard merge
 
-`shards merge` takes two shards whose keys are next to each other, in either order. The one with the higher keys gets the other's (ADR-034 §2a), while clients read and write.
+`shard merge` takes two shards whose keys are next to each other, in either order. The one with the higher keys gets the other's (ADR-034 §2a), while clients read and write.
 For a moment writes to the lower half of the keys wait. It is refused if the bucket would then have fewer than three shards for every two nodes, and while
 one of the two is being split or merged. Upgrade all nodes before the first merge.
 
@@ -432,7 +435,6 @@ kiseki-admin maintenance off --shard <shard-id> --control …
 
 The shard takes no new writes until you turn it off; the others go on. It is refused while the shard is being split or merged. See
 [Maintenance mode](#maintenance-mode) for what goes on meanwhile.
-`kiseki-storage shards maintenance <shard-id> on|off` does the same, and has to be sent to the node that leads the control plane.
 
 ### Cross-shard operations
 
@@ -446,22 +448,23 @@ cross-shard moves via copy + delete.
 
 Affinity pools are groups of storage devices sharing a device class.
 Pools are the unit of capacity management and durability policy.
-All pool verbs below are `kiseki-storage --endpoint http://<node>:9100 …`.
+Each node has its own pools. All verbs below are about the one node after `--control`:
+to change a pool in the whole cluster, ask each node.
 
 ### Viewing pools
 
 ```bash
-kiseki-storage --endpoint http://node1:9100 pools list
-kiseki-storage --endpoint http://node1:9100 pools get fast-nvme
-kiseki-storage --endpoint http://node1:9100 pools status fast-nvme
+kiseki-admin pool list --control node1:9100
+kiseki-admin pool show fast-nvme --control node1:9100
+kiseki-admin pool status fast-nvme --control node1:9100
 ```
 
 ### Creating a pool
 
 ```bash
-kiseki-storage --endpoint http://node1:9100 pools create fast-nvme \
-  --class nvme --durability erasure_coding --data-shards 4 --parity-shards 2
-# or: --durability replication --copies 3
+kiseki-admin pool create fast-nvme --control node1:9100 \
+  --device-class nvme --durability erasure_coding --ec-data 4 --ec-parity 2
+# or: --durability replication --replication-copies 3
 ```
 
 **Important**: EC parameters are immutable per pool after creation
@@ -470,8 +473,8 @@ kiseki-storage --endpoint http://node1:9100 pools create fast-nvme \
 ### Setting pool durability
 
 ```bash
-kiseki-storage --endpoint http://node1:9100 pools set-durability fast-nvme \
-  --durability erasure_coding --data-shards 4 --parity-shards 2
+kiseki-admin pool set-durability fast-nvme --control node1:9100 \
+  --durability erasure_coding --ec-data 4 --ec-parity 2
 ```
 
 **What ships:** the RPC rejects any pool that already holds data
@@ -490,11 +493,11 @@ A device is one of a node's data devices: a path of `KISEKI_RAW_DEVICES`, or the
 that is not set. A node speaks of its own devices only, so ask the node that has the device.
 
 ```bash
-kiseki-admin --endpoint http://node1:9090 device list
-kiseki-admin --endpoint http://node1:9090 device show <device-id>
-kiseki-admin --endpoint http://node1:9090 device evacuate <device-id> [--throughput <mb/s>]
-kiseki-admin --endpoint http://node1:9090 device cancel <device-id>
-kiseki-admin --endpoint http://node1:9090 device remove <device-id>
+kiseki-admin device list --control node1:9100
+kiseki-admin device show <device-id> --control node1:9100
+kiseki-admin device evacuate <device-id> [--throughput <mb/s>] --control node1:9100
+kiseki-admin device cancel <device-id> --control node1:9100
+kiseki-admin device remove <device-id> --control node1:9100
 ```
 
 To take a disk out of a running node:
@@ -606,7 +609,7 @@ upgrade must be done with **all nodes stopped**:
    state back. See
    [Backup & Recovery](backup-recovery.md#copying-the-disks-of-a-stopped-node).
 5. **Upgrade the binaries** on all nodes (`kiseki-server`, and
-   `kiseki-admin`, `kiseki-storage`, `kiseki-client` where installed).
+   `kiseki-admin` and `kiseki-client` where installed).
 6. **Start nodes one at a time** and read each node's log before
    starting the next. A boot that would move a tier store refuses to
    start with an `ADR-049 I-CP-Move tripped` error — see the

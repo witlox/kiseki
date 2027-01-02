@@ -27,7 +27,6 @@ HERE = Path(__file__).resolve().parent
 PROGRAMS = [
     "kiseki-server",
     "kiseki-admin",
-    "kiseki-storage",
     "kiseki-keyserver",
     "kiseki-client",
     "libkiseki_client.so",
