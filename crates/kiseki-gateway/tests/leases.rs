@@ -572,14 +572,18 @@ impl Drop for Behind {
 /// The token comes first: a repeat is not told that all is well by a server that remembers it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_repeat_is_judged_too() {
-    let there = There::new().await;
+    // Each change has a cluster of its own. In one, the second to come waits until the server
+    // sees the first, which it does not here, and does not get into the log.
+    let (there, other) = (There::new().await, There::new().await);
     let (one, two) = (Node::of(&there), Node::of(&there));
-    let [f_name, g_name, h_name] = names_together(&there, "f").await;
+    let (three, four) = (Node::of(&other), Node::of(&other));
+    let [f_name, g_name, _] = names_together(&there, "f").await;
     let f = file(&there, &f_name, b"before").await;
-    let h = file(&there, &h_name, b"before").await;
+    let h = file(&other, "h", b"before").await;
     let by = [proof(&f, &one.take(&f, SHORT).await)];
-    let to_flush = [proof(&h, &one.take(&h, SHORT).await)];
-    one.under(&to_flush, write(&h, 0, b"after!", 10))
+    let to_flush = [proof(&h, &three.take(&h, SHORT).await)];
+    three
+        .under(&to_flush, write(&h, 0, b"after!", 10))
         .await
         .unwrap();
     let renamed = || rename(&f_name, &g_name, 11);
@@ -587,22 +591,22 @@ async fn a_repeat_is_judged_too() {
     {
         let _behind = Behind::now();
         let (first, second) =
-            tokio::join!(one.under(&by, renamed()), one.under(&to_flush, flushed()));
+            tokio::join!(one.under(&by, renamed()), three.under(&to_flush, flushed()));
         assert_eq!(why(&first).0, Code::Unavailable, "{first:?}");
         assert_eq!(why(&second).0, Code::Unavailable, "{second:?}");
     }
     // Both were made.
     assert!(two.has(&g_name).await && !two.has(&f_name).await);
-    assert_eq!(two.read(&h).await, b"after!");
+    assert_eq!(four.read(&h).await, b"after!");
     let done = |now: np::LeaseGrant| Fenced {
         current: now.fencing_token,
         taken: Some(true),
     };
     let of_f = done(two.take_after(&f).await);
-    let of_h = done(two.take_after(&h).await);
+    let of_h = done(four.take_after(&h).await);
 
     assert_eq!(fenced(&one.under(&by, renamed()).await), of_f);
-    assert_eq!(fenced(&one.under(&to_flush, flushed()).await), of_h);
+    assert_eq!(fenced(&three.under(&to_flush, flushed()).await), of_h);
 }
 
 /// A server stores what it holds when somebody reads the file. The holder does not hear of it,

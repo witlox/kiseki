@@ -22512,6 +22512,7 @@ Four tests were missing. The code was right each time:
   - *Not run:* systemd units, separate disks, containers, the AWS command line, mounts with TLS or Kerberos in a real kernel, and the alert rules in a real Prometheus.
 
 **Found on the way, and added to the work:**
+- *`a_repeat_is_judged_too` failed once on main (2027-01-02, after #712), and the test was at fault.* It makes two changes at once while the server does not see what the log took, and expected both in the log. The second to come waits until the server sees the first, so it is not in the log, and the client is told to ask again. With the flush 300 ms later it failed each time with the values of CI. Each change has a cluster of its own now: six runs and the late flush pass, and the planted bug `I-NG18-a-repeat-is-not-judged` is caught by it alone.
 - *A directory's NFSv4 `change` attribute never changes* (`nfs_ops.rs::directory_attrs`; #556). A kernel client goes by it, and so can show an old listing for as long as it likes. Step 1b, a bug.
 - *The release leaves the keyserver out.* `release.yml` builds `kiseki-keyserver` and does not package it. Without it there is no production cluster. Part of the release step.
 - *The install in the docs makes no production cluster:* its unit files and examples have no keyservers, and most have no TLS. Rewritten in step 7.
