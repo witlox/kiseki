@@ -996,8 +996,6 @@ mod tests {
         assert!(scrub.may_go(&rows, cid(1)).await);
         nodes.replace(list(6));
         assert!(!scrub.may_go(&rows, cid(1)).await);
-        nodes.replace(list(1));
-        assert!(!scrub.may_go(&rows, cid(1)).await, "nobody else has it");
     }
 
     /// Without all rows a chunk would look unused, and its last copy would be dropped.

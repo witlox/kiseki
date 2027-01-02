@@ -1,8 +1,7 @@
 //! ADR-058 D3: whose an S3 request is. One place says it, from the head of the
 //! request, before a byte of the body is read; the handlers are told.
 
-use std::collections::HashMap;
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 
 use axum::http::{HeaderMap, Method, StatusCode, Uri};
 use kiseki_common::ids::OrgId;
@@ -12,6 +11,7 @@ use zeroize::Zeroizing;
 pub use crate::mem_gateway::rights::NotGiven;
 use crate::mem_gateway::same_tenant;
 use crate::s3_auth::{AccessKeyStore, AuthError, SignedBody};
+use crate::s3_server::S3Peers;
 
 /// An access key: its secret, and whom it acts for.
 pub type FoundKey = (Zeroizing<String>, Requester);
@@ -344,21 +344,14 @@ impl Caller {
 
     /// Where the request can be sent instead: a signed one nowhere, since the
     /// name of the host is signed too (ADR-058 D4).
-    pub(crate) fn redirects<'a>(
-        &self,
-        peers: &'a HashMap<u64, String>,
-    ) -> &'a HashMap<u64, String> {
-        static NOWHERE: LazyLock<HashMap<u64, String>> = LazyLock::new(HashMap::new);
-        if self.signed.is_some() {
-            &NOWHERE
-        } else {
-            peers
-        }
+    pub(crate) fn redirects<'a>(&self, peers: &'a S3Peers) -> Option<&'a S3Peers> {
+        Some(peers).filter(|_| self.signed.is_none())
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
     use std::sync::Mutex;
 
     use axum::body::Body;

@@ -612,6 +612,9 @@ pub struct InMemoryGateway {
     /// per-chunk placement is the rendezvous-hashing-selected
     /// subset of size `target_copies`.
     cluster_placement: Vec<u64>,
+    /// The live list of the nodes. With it `cluster_placement` and
+    /// `target_copies` say nothing.
+    cluster_nodes: Option<kiseki_common::cluster_nodes::ClusterNodes>,
     /// Number of fragments stamped into `NewChunkMeta.placement`
     /// per fresh write (Phase 16c step 2). 0 means "carry the whole
     /// `cluster_placement` list" — kept as a backwards-compatible
@@ -994,6 +997,7 @@ impl InMemoryGateway {
             put_phase_duration_metric: std::sync::RwLock::new(None),
             put_phase_children: std::sync::RwLock::new(None),
             cluster_placement: Vec::new(),
+            cluster_nodes: None,
             target_copies: 0,
             ask_again_after: kiseki_chunk::dying::ASK_AGAIN_AFTER,
             retry_metrics: None,
@@ -2490,7 +2494,16 @@ impl InMemoryGateway {
         })
     }
 
-    /// Configure cluster placement for fresh chunks (Phase 16b step 2).
+    /// A new chunk goes to the nodes there are when it is written, in the form that fits
+    /// how many they are ([`kiseki_chunk_cluster::ForNew`]).
+    #[must_use]
+    pub fn with_cluster_nodes(mut self, nodes: kiseki_common::cluster_nodes::ClusterNodes) -> Self {
+        self.cluster_nodes = Some(nodes);
+        self
+    }
+
+    /// Configure cluster placement for fresh chunks (Phase 16b step 2). Tests only, as
+    /// [`Self::with_target_copies`]: a server has [`Self::with_cluster_nodes`].
     /// `placement` lists the candidate node ids; the actual per-chunk
     /// placement is selected via rendezvous hashing in the write path.
     /// Empty list = single-node mode.
@@ -3402,7 +3415,9 @@ impl InMemoryGateway {
     fn placement_of(&self, chunk_id: &kiseki_common::ids::ChunkId) -> Vec<u64> {
         let (nodes, copies) = (&self.cluster_placement, self.target_copies);
         self.chunks.placed_elsewhere(chunk_id).unwrap_or_else(|| {
-            if copies > 0 {
+            if let Some(nodes) = &self.cluster_nodes {
+                kiseki_chunk_cluster::ForNew::now(nodes).place(chunk_id)
+            } else if copies > 0 {
                 kiseki_chunk_cluster::pick_placement(chunk_id, nodes, copies)
             } else {
                 nodes.clone()

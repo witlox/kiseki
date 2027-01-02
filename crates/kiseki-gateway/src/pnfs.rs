@@ -11,6 +11,7 @@
 //! `op_layoutget` with the new flow.
 
 use aws_lc_rs::{constant_time, hmac};
+use kiseki_common::cluster_nodes::ClusterNodes;
 use kiseki_common::ids::{CompositionId, NamespaceId, OrgId};
 use kiseki_common::locks::LockOrDie;
 
@@ -511,6 +512,8 @@ pub fn host_port_to_uaddr(host_port: &str) -> String {
 pub struct MdsLayoutManager {
     inner: std::sync::Mutex<MdsLayoutInner>,
     config: MdsLayoutConfig,
+    /// The live list of the nodes, each with its data server.
+    nodes: Option<ClusterNodes>,
     mac_key: std::sync::RwLock<PnfsFhMacKey>,
 }
 
@@ -636,8 +639,17 @@ impl MdsLayoutManager {
                 draining_ds: std::collections::BTreeSet::new(),
             }),
             config,
+            nodes: None,
             mac_key: std::sync::RwLock::new(mac_key),
         }
+    }
+
+    /// A new layout names the data servers of the nodes there are when it is asked for. As long
+    /// as they have none, those of the configuration.
+    #[must_use]
+    pub fn following(mut self, nodes: ClusterNodes) -> Self {
+        self.nodes = Some(nodes);
+        self
     }
 
     /// Read access to the live MAC key. Used by the DS to validate
@@ -730,17 +742,23 @@ impl MdsLayoutManager {
         // Build the layout. Storage nodes may be empty — fall back to a
         // single self-DS-bound layout in that case (in-process tests).
         let stripe_size = self.config.stripe_size_bytes.max(1);
-        let nodes: Vec<String> = if self.config.storage_ds_addrs.is_empty() {
+        let now = self.nodes.as_ref().map(ClusterNodes::who_may_get);
+        let live = now.iter().flat_map(|nodes| nodes.iter());
+        let live: Vec<&String> = live.filter_map(|(_, at)| at.ds.as_ref()).collect();
+        let all = if live.is_empty() {
+            self.config.storage_ds_addrs.iter().collect()
+        } else {
+            live
+        };
+        let nodes: Vec<String> = if all.is_empty() {
             vec!["127.0.0.1:2052".into()]
         } else {
             // ADR-038 / I-PN6: a draining node's DS is excluded from new
             // layouts (state code 2), so its drain recall is not undone by
-            // the next LAYOUTGET. The configured DS set stands in for the
+            // the next LAYOUTGET. The cluster's nodes stand in for the
             // namespace's active node set, which is not modelled here.
             let inner = self.inner.lock().lock_or_die("pnfs.inner");
-            self.config
-                .storage_ds_addrs
-                .iter()
+            all.into_iter()
                 .filter(|addr| {
                     let state = if inner.draining_ds.contains(*addr) {
                         2
@@ -1083,6 +1101,31 @@ mod mds_layout_tests {
 
     fn comp(idx: u128) -> CompositionId {
         CompositionId(uuid::Uuid::from_u128(idx))
+    }
+
+    #[test]
+    fn a_new_layout_names_the_nodes_there_are() {
+        use kiseki_common::cluster_nodes::NodeAddresses;
+        let list = |ids: &[u64]| {
+            let at = |id: &u64| NodeAddresses {
+                ds: Some(format!("n{id}:2052")),
+                ..NodeAddresses::default()
+            };
+            ids.iter().map(|id| (*id, at(id))).collect()
+        };
+        let nodes = ClusterNodes::new(list(&[]));
+        let mgr = MdsLayoutManager::new(fixed_key(), cfg_with_nodes(vec!["here:2052"]))
+            .following(nodes.clone());
+        let named = |c: u128| -> Vec<String> {
+            let (tenant, ns) = (OrgId(uuid::Uuid::nil()), NamespaceId(uuid::Uuid::nil()));
+            let layout = mgr.layout_get(tenant, ns, comp(c), 0, 1, LayoutIoMode::Read, 1);
+            layout.stripes.into_iter().map(|s| s.ds_addr).collect()
+        };
+        assert_eq!(named(1), ["here:2052"], "a node by itself");
+        nodes.replace(list(&[1, 2]));
+        assert_eq!(named(2), ["n1:2052", "n2:2052"]);
+        nodes.replace(list(&[1, 2, 4]));
+        assert_eq!(named(3), ["n1:2052", "n2:2052", "n4:2052"]);
     }
 
     /// ADR-038 / I-PN6: a draining node's DS is excluded from layouts

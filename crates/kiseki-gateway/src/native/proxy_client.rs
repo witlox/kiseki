@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+use kiseki_common::cluster_nodes::ClusterNodes;
 use kiseki_common::ids::NodeId;
 use parking_lot::RwLock;
 use rustls::pki_types::ServerName;
@@ -49,6 +50,8 @@ pub struct ProxyClient {
     /// update can detect when an existing channel points at a stale
     /// address (e.g., leader moved IPs) and refresh the channel.
     nodes: RwLock<HashMap<NodeId, ProxyEntry>>,
+    /// Where the nodes are. Without it only those that were registered are known.
+    live: Option<ClusterNodes>,
     /// What this node shows the others, and asks of them. `None` on a cluster
     /// without TLS.
     tls: Option<Arc<rustls::ClientConfig>>,
@@ -75,8 +78,33 @@ impl ProxyClient {
     pub fn new() -> Self {
         Self {
             nodes: RwLock::new(HashMap::new()),
+            live: None,
             tls: None,
             answer_timeout: ANSWER_TIMEOUT,
+        }
+    }
+
+    /// Forward to the nodes there are when something is forwarded, where they are then.
+    #[must_use]
+    pub fn following(mut self, nodes: ClusterNodes) -> Self {
+        self.live = Some(nodes);
+        self
+    }
+
+    /// Registers `node` where it is now, or forgets it if it is gone.
+    fn look_up(&self, node: NodeId) {
+        let Some(now) = self.live.as_ref().map(ClusterNodes::who_can_have) else {
+            return;
+        };
+        let at = now.get(node.0).and_then(|at| at.data.as_deref());
+        let known = self.nodes.read();
+        if known.get(&node).map(|entry| entry.data_addr.as_str()) == at {
+            return;
+        }
+        drop(known);
+        match at {
+            Some(at) => self.register_node(node, at.to_owned()),
+            None => self.forget_node(node),
         }
     }
 
@@ -112,8 +140,7 @@ impl ProxyClient {
     }
 
     /// Register a peer node's data-path gRPC address. The channel is
-    /// built lazily on first `forward(...)`. Called by the runtime
-    /// when the local topology snapshot is replaced.
+    /// built lazily on first `forward(...)`. With [`Self::following`] nobody has to.
     pub fn register_node(&self, node_id: NodeId, data_addr: String) {
         let mut guard = self.nodes.write();
         // If the entry exists and the address didn't change, keep
@@ -145,6 +172,7 @@ impl ProxyClient {
     /// # Errors
     /// The node has no address here, or does not answer.
     pub async fn acquire_channel(&self, leader_node_id: NodeId) -> Result<Channel, ProxyError> {
+        self.look_up(leader_node_id);
         // Fast path: read lock, channel already built.
         {
             let guard = self.nodes.read();
@@ -248,6 +276,41 @@ mod tests {
     async fn a_leader_without_an_address_is_not_dialed() {
         let err = ProxyClient::new().acquire_channel(nid(99)).await;
         assert!(matches!(err, Err(ProxyError::LeaderAddrUnknown(n)) if n == nid(99)));
+    }
+
+    /// Nobody tells it that there is another node, or that one is elsewhere.
+    #[tokio::test]
+    async fn it_forwards_to_where_the_nodes_are_now() {
+        use kiseki_common::cluster_nodes::NodeAddresses;
+        let at = |data: &[(u64, &str)]| {
+            let one = |(id, data): &(u64, &str)| {
+                let at = NodeAddresses {
+                    data: Some((*data).to_owned()),
+                    ..NodeAddresses::default()
+                };
+                (*id, at)
+            };
+            data.iter().map(one).collect()
+        };
+        // Nobody listens there: it is the address that is asked for.
+        let nodes = ClusterNodes::new(at(&[(2, "127.0.0.1:1")]));
+        let client = ProxyClient::new().following(nodes.clone());
+        let ask = |n| client.acquire_channel(nid(n));
+        assert!(matches!(
+            ask(4).await,
+            Err(ProxyError::LeaderAddrUnknown(_))
+        ));
+        nodes.replace(at(&[(2, "127.0.0.1:1"), (4, "127.0.0.2:1")]));
+        assert!(matches!(ask(4).await, Err(ProxyError::Transport(_))));
+        nodes.replace(at(&[(4, "127.0.0.3:1")]));
+        assert!(matches!(ask(4).await, Err(ProxyError::Transport(_))));
+        let known = client.registered_nodes();
+        assert_eq!(known, [(nid(4), "127.0.0.3:1".to_owned())]);
+        nodes.replace(at(&[]));
+        assert!(matches!(
+            ask(4).await,
+            Err(ProxyError::LeaderAddrUnknown(_))
+        ));
     }
 
     #[test]

@@ -522,6 +522,45 @@ async fn fresh_chunk_write_carries_configured_placement() {
     );
 }
 
+/// A new chunk goes to the nodes there are when it is written, and how many get a piece
+/// goes by how many they are.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_place_of_a_new_chunk_follows_the_nodes() {
+    use kiseki_common::cluster_nodes::{ClusterNodes, NodeAddresses};
+    let list = |n: u64| (1..=n).map(|id| (id, NodeAddresses::default())).collect();
+    let log = Arc::new(RecordingLog::default());
+    let nodes = ClusterNodes::new(list(5));
+    let gw = setup(Arc::clone(&log) as Arc<dyn LogOps + Send + Sync>);
+    let gw = gw.with_cluster_nodes(nodes.clone());
+    let write = |byte: u8| {
+        let plain = kiseki_gateway::WriteRequest {
+            who: Requester::unidentified(test_tenant()),
+            namespace_id: test_namespace(),
+            data: vec![byte; 4096],
+            name: Some(uuid::Uuid::new_v4().to_string()),
+            conditional: None,
+            workflow_ref: None,
+            idempotency_key: None,
+            comp_id_override: None,
+            tier: None,
+            surface: kiseki_gateway::WriteSurface::S3,
+            continues: None,
+            content_type: None,
+        };
+        gw.write(plain)
+    };
+    write(0xC2).await.expect("write");
+    nodes.replace(list(6));
+    write(0xC3).await.expect("write");
+    let calls = log.chunk_and_delta_calls.lock().unwrap();
+    let place = |call: usize| &calls[call].new_chunks[0].placement;
+    assert_eq!(place(0).len(), 3, "three copies on five nodes");
+    assert!(!place(0).contains(&6));
+    let mut six = place(1).clone();
+    six.sort_unstable();
+    assert_eq!(six, [1, 2, 3, 4, 5, 6], "a fragment on each of six");
+}
+
 /// Phase 16c step 2: when the cluster has more nodes than the
 /// `target_copies` knob allows, the gateway must pick exactly
 /// `target_copies` of them (via deterministic CRUSH-style hashing)

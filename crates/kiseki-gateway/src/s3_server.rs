@@ -56,17 +56,38 @@ pub(crate) struct S3State<G: GatewayOps> {
     /// read-path latency invisible. Wiring it here closes that gap.
     request_duration_metric: Option<Arc<prometheus::HistogramVec>>,
     /// ADR-008 rev 2 / ADR-014 — `NodeId → s3 host:port` resolver for
-    /// 307 redirect targets. Populated from `cluster/info` peer map
-    /// at startup. Empty in dev / test deploys; the 307 path falls
+    /// 307 redirect targets. Empty in dev / test deploys; the 307 path falls
     /// back to 503 + `Retry-After` when the leader hint can't be
     /// resolved to a host.
-    #[allow(dead_code)] // implementer-step wires the 307 redirect path
-    peer_s3_addrs: std::collections::HashMap<u64, String>,
+    peers: S3Peers,
     /// ADR-008 rev 2 — `kiseki_native_topology_stale_leader_redirects_total`
     /// counter, labeled by `protocol` ("s3", "native"). Optional;
     /// metric-less deploys take a no-op bump.
     #[allow(dead_code)] // implementer-step wires the metric bump on 307
     stale_leader_redirects_total: Option<Arc<prometheus::IntCounterVec>>,
+}
+
+/// Where each node serves S3.
+pub enum S3Peers {
+    /// Always there.
+    Fixed(HashMap<u64, String>),
+    /// Where the nodes are that there are when somebody is redirected.
+    Live(kiseki_common::cluster_nodes::ClusterNodes),
+}
+
+impl From<HashMap<u64, String>> for S3Peers {
+    fn from(peers: HashMap<u64, String>) -> Self {
+        Self::Fixed(peers)
+    }
+}
+
+impl S3Peers {
+    fn addr_of(&self, node: u64) -> Option<String> {
+        match self {
+            Self::Fixed(peers) => peers.get(&node).cloned(),
+            Self::Live(nodes) => nodes.who_may_get().get(node)?.s3.clone(),
+        }
+    }
 }
 
 impl<G: GatewayOps> S3State<G> {
@@ -158,7 +179,7 @@ pub fn s3_router<G: GatewayOps + Send + Sync + 'static>(
     s3_router_with_peers(gateway, access, None, None, None, HashMap::new(), None)
 }
 
-/// The S3 API for whom `access` admits. `peer_s3_addrs` has where each node
+/// The S3 API for whom `access` admits. `peers` has where each node
 /// serves S3 (ADR-008 rev 2, ADR-014);
 /// the 307 path falls back to 503 when the leader hint can't be
 /// resolved.
@@ -169,7 +190,7 @@ pub fn s3_router_with_peers<G: GatewayOps + Send + Sync + 'static>(
     recording: Option<Arc<Edge>>,
     requests_total: Option<Arc<prometheus::IntCounterVec>>,
     request_duration: Option<Arc<prometheus::HistogramVec>>,
-    peer_s3_addrs: HashMap<u64, String>,
+    peers: impl Into<S3Peers>,
     stale_leader_redirects_total: Option<Arc<prometheus::IntCounterVec>>,
 ) -> Router {
     let state = Arc::new(S3State {
@@ -179,7 +200,7 @@ pub fn s3_router_with_peers<G: GatewayOps + Send + Sync + 'static>(
         exchange: Exchange::default(),
         requests_total_metric: requests_total,
         request_duration_metric: request_duration,
-        peer_s3_addrs,
+        peers: peers.into(),
         stale_leader_redirects_total,
     });
 
@@ -404,7 +425,7 @@ async fn perspective_layer<G: GatewayOps + Send + Sync + 'static>(
 ///
 /// `request_scheme` MUST be the current request's URI scheme ("http"
 /// or "https") to avoid the TLS-downgrade vector (adversary finding
-/// S3). `peer_s3_addrs` maps `NodeId` → "host:port" for the cluster;
+/// S3). `peers` maps `NodeId` → "host:port" for the cluster;
 /// an empty or stale map falls back to 503 (adversary finding S6 +
 /// closure of the unresolvable-hint case).
 ///
@@ -423,7 +444,7 @@ fn leader_unavailable_response(
     request_path_and_query: &str,
     _shard_id: kiseki_common::ids::ShardId,
     leader_hint: Option<u64>,
-    peer_s3_addrs: &std::collections::HashMap<u64, String>,
+    peers: Option<&S3Peers>,
     metric: Option<&prometheus::IntCounterVec>,
     tenant_label: &str,
 ) -> axum::response::Response {
@@ -445,7 +466,7 @@ fn leader_unavailable_response(
         // Mid-election: no peer to redirect to. 503 + Retry-After.
         return service_unavailable_with_retry_after();
     };
-    let Some(peer_addr) = peer_s3_addrs.get(&leader) else {
+    let Some(peer_addr) = peers.and_then(|peers| peers.addr_of(leader)) else {
         // Leader not in peer map (e.g. evicted node still in the
         // shard map). Fall back to 503.
         return service_unavailable_with_retry_after();
@@ -588,7 +609,7 @@ async fn put_or_upload_part<G: GatewayOps + Send + Sync + 'static>(
         .map_or_else(|| format!("/{bucket}/{key}"), |pq| pq.as_str().to_owned());
 
     let tenant_label = tenant_label(&caller);
-    let peers = caller.redirects(&state.peer_s3_addrs);
+    let peers = caller.redirects(&state.peers);
 
     // Without a body it would store an empty object, or an empty part.
     if headers.contains_key("x-amz-copy-source") {
@@ -1337,7 +1358,7 @@ async fn post_multipart<G: GatewayOps + Send + Sync + 'static>(
         .map_or_else(|| format!("/{bucket}/{key}"), |pq| pq.as_str().to_owned());
 
     let tenant_label = tenant_label(&caller);
-    let peers = caller.redirects(&state.peer_s3_addrs);
+    let peers = caller.redirects(&state.peers);
 
     let refused = |e| {
         let (shard_id, leader) = match e {
@@ -1457,7 +1478,7 @@ async fn delete_or_abort<G: GatewayOps + Send + Sync + 'static>(
 
     let method = axum::http::Method::DELETE;
     let tenant_label = tenant_label(&caller);
-    let peers = caller.redirects(&state.peer_s3_addrs);
+    let peers = caller.redirects(&state.peers);
 
     let refused = |e| match e {
         GatewayError::LeaderUnavailable {
@@ -1550,7 +1571,7 @@ async fn create_bucket<G: GatewayOps + Send + Sync + 'static>(
         .map_or_else(|| format!("/{bucket}"), |pq| pq.as_str().to_owned());
 
     let tenant_label = tenant_label(&caller);
-    let peers = caller.redirects(&state.peer_s3_addrs);
+    let peers = caller.redirects(&state.peers);
 
     if !is_bucket_name(&bucket) {
         let why = "The specified bucket is not valid.";
@@ -2661,12 +2682,31 @@ mod tests {
 
     // === ADR-008 rev 2 / ADR-014 — S3 307 on LeaderUnavailable ===
 
-    fn build_peer_map() -> std::collections::HashMap<u64, String> {
+    /// A write is sent to where its shard's leader is now.
+    #[test]
+    fn a_redirect_goes_to_where_the_node_is_now() {
+        use kiseki_common::cluster_nodes::{ClusterNodes, NodeAddresses};
+        let at = |s3: &str| NodeAddresses {
+            s3: Some(s3.to_owned()),
+            ..NodeAddresses::default()
+        };
+        let nodes = ClusterNodes::new([(1, at("n1:9000"))].into());
+        let peers = S3Peers::Live(nodes.clone());
+        assert_eq!(
+            (peers.addr_of(1), peers.addr_of(4)),
+            (Some("n1:9000".into()), None)
+        );
+        nodes.replace([(1, at("n1:9001")), (4, at("n4:9000"))].into());
+        assert_eq!(peers.addr_of(1), Some("n1:9001".into()));
+        assert_eq!(peers.addr_of(4), Some("n4:9000".into()));
+    }
+
+    fn build_peer_map() -> S3Peers {
         let mut m = std::collections::HashMap::new();
         m.insert(1, "10.0.0.1:9000".to_owned());
         m.insert(2, "10.0.0.2:9000".to_owned());
         m.insert(3, "10.0.0.3:9000".to_owned());
-        m
+        m.into()
     }
 
     /// PUT against `LeaderUnavailable{leader_hint=Some(2)}` MUST emit
@@ -2680,7 +2720,7 @@ mod tests {
             "/mybucket/mykey?uploadId=abc",
             kiseki_common::ids::ShardId(uuid::Uuid::from_u128(1)),
             Some(2),
-            &build_peer_map(),
+            Some(&build_peer_map()),
             None,
             "unauthenticated",
         );
@@ -2709,7 +2749,7 @@ mod tests {
             "/mybucket/mykey",
             kiseki_common::ids::ShardId(uuid::Uuid::from_u128(1)),
             Some(2),
-            &build_peer_map(),
+            Some(&build_peer_map()),
             None,
             "unauthenticated",
         );
@@ -2785,7 +2825,7 @@ mod tests {
             "/mybucket/mykey",
             kiseki_common::ids::ShardId(uuid::Uuid::from_u128(1)),
             Some(2),
-            &build_peer_map(),
+            Some(&build_peer_map()),
             None,
             "unauthenticated",
         );
@@ -2810,7 +2850,7 @@ mod tests {
             "/mybucket/mykey",
             kiseki_common::ids::ShardId(uuid::Uuid::from_u128(1)),
             None, // no leader hint — mid-election
-            &build_peer_map(),
+            Some(&build_peer_map()),
             None,
             "unauthenticated",
         );
@@ -2831,7 +2871,7 @@ mod tests {
             "/mybucket/mykey",
             kiseki_common::ids::ShardId(uuid::Uuid::from_u128(1)),
             Some(99), // not in peer map
-            &build_peer_map(),
+            Some(&build_peer_map()),
             None,
             "unauthenticated",
         );
@@ -2858,7 +2898,7 @@ mod tests {
             "/mybucket/mykey",
             kiseki_common::ids::ShardId(uuid::Uuid::from_u128(1)),
             Some(2),
-            &build_peer_map(),
+            Some(&build_peer_map()),
             Some(&counter),
             "unauthenticated",
         );
