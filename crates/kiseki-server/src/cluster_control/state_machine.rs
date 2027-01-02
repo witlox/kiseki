@@ -850,7 +850,12 @@ impl StateMachineInner {
                 } else {
                     NodeState::Active
                 };
-                if !self.node_state(*node_id).can_transition_to(to) {
+                let now = self.node_state(*node_id);
+                if now == NodeState::Evicted {
+                    let reason = format!("node {} is out of the cluster for good", node_id.0);
+                    return ControlResponse::AccessRejected { reason };
+                }
+                if !now.can_transition_to(to) {
                     return ControlResponse::Applied;
                 }
                 if *draining {
@@ -3299,6 +3304,19 @@ mod split_rule_tests {
 
     fn mid(start: [u8; 32], end: [u8; 32]) -> [u8; 32] {
         kiseki_log::auto_split::compute_midpoint(&start, &end).expect("divisible")
+    }
+
+    /// The bootstrap namespace is in no map, and yet it is somebody's (I-A7): by its name as by its
+    /// id.
+    #[tokio::test]
+    async fn the_bootstrap_namespace_belongs_to_the_bootstrap_tenant() {
+        let state = ControlStateMachine::new();
+        let id = bootstrap_namespace().0.to_string();
+        for named in [BOOTSTRAP_NAMESPACE.0, id.as_str()] {
+            let whose = state.namespace_tenant(named).await;
+            assert_eq!(whose, Some(OrgId::BOOTSTRAP), "{named}");
+        }
+        assert_eq!(state.namespace_tenant("nobodys").await, None);
     }
 
     /// One namespace "ns" holding shard 10 over the full range.

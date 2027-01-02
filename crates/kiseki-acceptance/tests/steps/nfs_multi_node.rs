@@ -656,10 +656,6 @@ async fn then_layout_references_ds_addrs(w: &mut KisekiWorld, want_count: usize)
 
 #[when("the client opens a session to a DS from the layout and reads the first stripe")]
 async fn when_ds_read(w: &mut KisekiWorld) {
-    use kiseki_client::remote_nfs::transport::RpcTransport;
-    use kiseki_gateway::nfs4_server::op;
-    use kiseki_gateway::nfs_xdr::{XdrReader, XdrWriter};
-
     let mirror_count: usize = w
         .cluster
         .name_index_state

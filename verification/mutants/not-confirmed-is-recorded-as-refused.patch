@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/storage_admin.rs
++++ b/crates/kiseki-server/src/storage_admin.rs
+@@ -375,7 +375,7 @@
+             Err(status)
+                 if matches!(
+                     status.code(),
+-                    Code::Unknown | Code::Unavailable | Code::DeadlineExceeded
++                    Code::Unknown
+                 ) =>
+             {
+                 tracing::warn!(error = %status, action = %action, "not known whether it was done");

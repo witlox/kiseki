@@ -1,0 +1,20 @@
+--- a/crates/kiseki-server/src/storage_admin.rs
++++ b/crates/kiseki-server/src/storage_admin.rs
+@@ -2164,14 +2164,9 @@
+                 }
+                 Ok(())
+             };
+-            self.audited(
+-                &admin,
+-                None,
+-                audit_text!["scrub ", Named(&scrub_id)],
+-                begun,
+-                |()| AuditText::default(),
+-            )
+-            .await?;
++            let _ = &admin;
++            let done: Result<(), Status> = begun.await;
++            done?;
+             Ok(Response::new(pb::TriggerScrubResponse { scrub_id }))
+         })
+         .await

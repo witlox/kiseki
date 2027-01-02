@@ -96,7 +96,8 @@ A drain takes a node out of the cluster for good, alive or dead:
 1. It is refused (`FAILED_PRECONDITION`) if too few nodes would be left: 3 that do not drain in a
    cluster of 3 to 5 nodes, 6 from 6 nodes on. So a cluster of exactly 3 or 6
    nodes needs one more first, and a production cluster cannot take one yet
-   (see [Adding a node](#adding-a-node)).
+   (see [Adding a node](#adding-a-node)). It is refused as well for a node that
+   drains already or is out; then nothing was changed.
 2. In every shard another node that has caught up takes the node's place as a
    voter, and then the node is removed from the shard. A shard keeps at least 3
    voters all the time. One shard does so at a time, or in a cluster of 20 nodes

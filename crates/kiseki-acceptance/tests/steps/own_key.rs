@@ -13,6 +13,7 @@ use super::native_gateway::tenant_https;
 use super::s3_keys::{admin, admin_beside, admin_with, rights_file, OPEN};
 use crate::KisekiWorld;
 
+#[allow(dead_code)] // the tests of the server use more of it
 #[path = "../../../kiseki-server/src/own_keys/fake_vault.rs"]
 mod fake_vault;
 use fake_vault::FakeVault;

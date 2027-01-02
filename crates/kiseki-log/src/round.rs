@@ -542,6 +542,20 @@ mod tests {
         assert_eq!(next(&[(1, 30_000), (2, 30_000)], Some(at(20_001))), None);
     }
 
+    /// The floor can stop at the very time of the last write. That one is settled then, and with
+    /// nothing above the floor an idle shard asks for no higher one.
+    #[test]
+    fn a_floor_at_the_time_of_a_write_settles_it() {
+        let write = at(20_000);
+        let mut settled = Settled::default();
+        assert!(settled.enter(write));
+        let clocks = (1..=3).map(|n| (NodeId(n), 30_000)).collect();
+        let floor = next_floor(&clocks, &voters(3), None, None).unwrap();
+        assert_eq!(floor.0.physical_ms, write.0.physical_ms);
+        assert!(settled.settle(floor).contains(&write));
+        assert_eq!(settled.len_above(), 0);
+    }
+
     #[test]
     fn a_fence_is_lifted_from_a_voter_that_has_promised_the_floor() {
         let floor = crate::intent::test_intent(7).perspective_seq;

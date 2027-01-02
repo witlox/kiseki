@@ -499,16 +499,27 @@ pub async fn has_no_keys(w: &mut KisekiWorld, merged: &str) -> bool {
     }
 }
 
-/// `DrainNode` at the node that leads the control plane, which alone takes it.
+/// `DrainNode` as the tool asks for it: first at a node that does not lead the control plane, which
+/// says so in the words that the tool knows, then at the one that does.
 async fn ask_for_drain(w: &KisekiWorld, node_id: u64) -> Result<(), tonic::Status> {
-    let port = {
+    let ports = {
         let guard = cluster(w);
         let leader = control_leader(guard).await;
-        guard.node(leader).ports.grpc_data
+        let other = guard.running_nodes().find(|n| n.node_id != leader);
+        let other = other.expect("more than one node runs").ports.grpc_data;
+        [other, guard.node(leader).ports.grpc_data]
     };
-    let mut client = admin_client_for_port(port).await;
-    let ask = pb::DrainNodeRequest { node_id };
-    client.drain_node(ask).await.map(drop)
+    let mut answer = Ok(());
+    for port in ports {
+        let mut client = admin_client_for_port(port).await;
+        let ask = pb::DrainNodeRequest { node_id };
+        answer = client.drain_node(ask).await.map(drop);
+        let goes_on = |s: &tonic::Status| s.message() == kiseki_control::access_keys::NOT_LEADER;
+        if !answer.as_ref().is_err_and(goes_on) {
+            break;
+        }
+    }
+    answer
 }
 
 #[when(regex = r"^the operator requests a drain of node-(\d+)$")]
@@ -606,6 +617,10 @@ async fn then_abort_audited(w: &mut KisekiWorld, node_id: u64) {
 async fn when_operator_drains(w: &mut KisekiWorld, node_id: u64) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     while let Err(last) = ask_for_drain(w, node_id).await {
+        // An answer before it was not confirmed, and it is in force.
+        if last.message().contains("drains already") {
+            break;
+        }
         assert!(
             std::time::Instant::now() < deadline,
             "drain of node-{node_id} not accepted within 30s (last: {last})"
@@ -1237,49 +1252,6 @@ async fn then_every_shard_has_leader(w: &mut KisekiWorld, secs: u64) {
     );
 }
 
-/// Deterministic bench tenant/namespace UUIDs — must match
-/// `kiseki-client::bench::bench_default_ids` so a no-flag `kiseki-client
-/// bench` writes to the namespace this step creates.
-const BENCH_TENANT_UUID: &str = "00000000-0000-0000-0000-000000000001";
-const BENCH_NAMESPACE_UUID: &str = "6658810a-1c4d-564c-a888-7564b5e9e576";
-
-/// GH #102: create the *bench* namespace (the deterministic UUIDs the
-/// bench client defaults to) with an explicit shard count, so a
-/// subsequent `kiseki-client bench` exercises the multi-shard
-/// native-proxied write/read path that failed 100% on reads in the
-/// 2026-05-27 GCP run.
-#[when(regex = r"^the admin creates the bench namespace with (\d+) shards via admin HTTP$")]
-async fn when_create_bench_namespace(w: &mut KisekiWorld, shards: u32) {
-    let ports: Vec<(u64, u16)> = {
-        let g = cluster(w);
-        g.nodes().map(|n| (n.node_id, n.ports.metrics)).collect()
-    };
-    let body = serde_json::json!({
-        "namespace_id": BENCH_NAMESPACE_UUID,
-        "tenant_id": BENCH_TENANT_UUID,
-        "shards": shards,
-    });
-    let http = reqwest::Client::new();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-    let mut last = String::new();
-    loop {
-        for (node_id, port) in &ports {
-            let url = format!("http://127.0.0.1:{port}/admin/topology/namespaces");
-            if let Ok(resp) = http.post(&url).json(&body).send().await {
-                let status = resp.status();
-                if status.is_success() {
-                    return;
-                }
-                last = format!("node-{node_id} HTTP {status}");
-            }
-        }
-        if std::time::Instant::now() >= deadline {
-            panic!("bench namespace-create not accepted within 30s (last: {last})");
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-    }
-}
-
 /// Locate the host-built `kiseki-client` binary (native feature) the
 /// bench runs from. Mirrors `find_server_binary` in the harness.
 pub(super) fn find_kiseki_client() -> Option<std::path::PathBuf> {
@@ -1305,93 +1277,6 @@ pub(super) fn find_kiseki_client() -> Option<std::path::PathBuf> {
         }
     }
     None
-}
-
-/// GH #102: drive the exact GCP tool — `kiseki-client bench` over the
-/// TCP-framed native port (`ds_tcp`, ADR-042 §2.2) — against node-1, on
-/// the multi-shard bench namespace. `get-heavy` self-warms (writes
-/// objects, then reads them); on the 2026-05-27 GCP run that returned
-/// 0 ops / all errors ("AEAD authentication failed" after EC decode).
-/// Asserts the shape lands ops with no errors.
-#[then(regex = r"^kiseki-client (put-heavy|get-heavy|mixed) via node-1 lands ops over native TCP$")]
-async fn then_bench_lands_ops(w: &mut KisekiWorld, shape: String) {
-    let port = cluster(w).node(1).ports.ds_tcp;
-    let Some(client) = find_kiseki_client() else {
-        panic!(
-            "kiseki-client binary not found — build with \
-             `cargo build -p kiseki-client --features native --bin kiseki-client` \
-             or set KISEKI_CLIENT_BIN",
-        );
-    };
-    let endpoint = format!("kiseki://127.0.0.1:{port}");
-    let shape_arg = shape.clone();
-    // `std::process` (tokio's `process` feature isn't enabled in this
-    // crate) on a blocking pool so the bench's ~12 s run doesn't stall
-    // the async worker.
-    let client_str = client.to_string_lossy().into_owned();
-    let out = tokio::task::spawn_blocking(move || {
-        // Hard wall-clock cap via coreutils `timeout` — a 5 s bench
-        // that runs longer is wedged (e.g. a binary/protocol mismatch
-        // or a real write/read hang); `timeout` SIGKILLs it at 60 s
-        // (exit 124) so the step fails fast instead of blocking the
-        // whole test run for tens of minutes.
-        std::process::Command::new("timeout")
-            .args([
-                "60",
-                &client_str,
-                "bench",
-                "--endpoint",
-                &endpoint,
-                "--shape",
-                &shape_arg,
-                "--concurrency",
-                "8",
-                "--object-size",
-                "4096",
-                "--duration-secs",
-                "5",
-                "--warmup-objects",
-                "16",
-                "--json",
-            ])
-            .output()
-    })
-    .await
-    .expect("join bench task")
-    .unwrap_or_else(|e| panic!("spawn kiseki-client bench: {e}"));
-    if out.status.code() == Some(124) {
-        panic!(
-            "kiseki-client {shape} bench did NOT finish within 60s (5s bench) — wedged. \
-             stderr={}",
-            String::from_utf8_lossy(&out.stderr),
-        );
-    }
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let line = stdout
-        .lines()
-        .rev()
-        .find(|l| l.trim_start().starts_with('{'))
-        .unwrap_or_else(|| {
-            panic!(
-                "bench produced no JSON result. status={:?} stderr={}",
-                out.status,
-                String::from_utf8_lossy(&out.stderr),
-            )
-        });
-    let result: serde_json::Value = serde_json::from_str(line).expect("parse bench JSON result");
-    let ops = result
-        .get("ops")
-        .and_then(serde_json::Value::as_u64)
-        .unwrap_or(0);
-    let errors = result
-        .get("errors")
-        .and_then(serde_json::Value::as_u64)
-        .unwrap_or(u64::MAX);
-    assert!(
-        ops > 0 && errors == 0,
-        "GH #102: `{shape}` on the multi-shard bench namespace must land ops with no errors, \
-         got ops={ops} errors={errors}. Full: {result}",
-    );
 }
 
 /// GH #102 end-to-end guard (adversary Finding 3, ADR-044). N clients
@@ -2225,6 +2110,16 @@ fn audit_event_naming(events: &[serde_json::Value], needle: &str) -> Option<serd
         .cloned()
 }
 
+/// The record of how an action ended that has `needle` in it. Each has one from before it, too.
+fn outcome_naming(events: &[serde_json::Value], needle: &str) -> Option<serde_json::Value> {
+    events.iter().find(|e| ended(e, needle)).cloned()
+}
+
+fn ended(event: &serde_json::Value, needle: &str) -> bool {
+    let said = event.get("description").and_then(serde_json::Value::as_str);
+    said.is_some_and(|d| d.contains(needle) && !d.ends_with(": requested"))
+}
+
 #[when(regex = r"^the cluster admin triggers RepairChunk on node-(\d+) for the written chunk$")]
 async fn when_admin_repair_written_chunk(w: &mut KisekiWorld, node_id: u64) {
     let etag = w
@@ -2350,11 +2245,11 @@ async fn then_audit_records_repair_accepted(w: &mut KisekiWorld, node_id: u64) {
         .expect("repair_id missing — the RepairChunk step must run first");
     let guard = cluster(w);
     let events = audit_events_on_node_once(guard.node(node_id), |e| {
-        audit_event_naming(e, &repair_id).is_some()
+        outcome_naming(e, &repair_id).is_some()
     })
     .await;
 
-    let event = audit_event_naming(&events, &repair_id).unwrap_or_else(|| {
+    let event = outcome_naming(&events, &repair_id).unwrap_or_else(|| {
         panic!(
             "no audit event names repair_id {repair_id} on node-{node_id}. \
              The repair succeeded, so the audit record is what is missing. \
@@ -2382,7 +2277,7 @@ async fn then_audit_records_repair_accepted(w: &mut KisekiWorld, node_id: u64) {
         .and_then(serde_json::Value::as_str)
         .unwrap_or_default();
     assert!(
-        desc.contains("accepted"),
+        desc.contains(": applied"),
         "a successful repair must be recorded as accepted, not as a \
          refusal (ADR-057 §2): {desc}",
     );
@@ -2418,7 +2313,7 @@ async fn then_audit_log_append_only(w: &mut KisekiWorld, node_id: u64) {
                 e.get("type").and_then(serde_json::Value::as_str) == Some("AdminAction")
                     && e.get("description")
                         .and_then(serde_json::Value::as_str)
-                        .is_some_and(|d| d.contains("failed"))
+                        .is_some_and(|d| d.contains("chunk repair of") && d.contains(": refused"))
             })
             .count()
     };
@@ -2492,20 +2387,14 @@ async fn then_every_replica_holds_every_repair(w: &mut KisekiWorld) {
         let events = audit_events_on_node_once(guard.node(node), |e| {
             repairs
                 .iter()
-                .all(|(_, hex)| audit_event_naming(e, hex).is_some())
+                .all(|(_, hex)| outcome_naming(e, hex).is_some())
         })
         .await;
         let seqs: Vec<u64> = repairs
             .iter()
             .map(|(by, hex)| {
-                let matching: Vec<&serde_json::Value> = events
-                    .iter()
-                    .filter(|e| {
-                        e.get("description")
-                            .and_then(serde_json::Value::as_str)
-                            .is_some_and(|d| d.contains(hex.as_str()))
-                    })
-                    .collect();
+                let matching: Vec<&serde_json::Value> =
+                    events.iter().filter(|e| ended(e, hex)).collect();
                 assert_eq!(
                     matching.len(),
                     1,
@@ -2541,11 +2430,11 @@ async fn then_each_repair_carries_its_origin(w: &mut KisekiWorld) {
     let events = audit_events_on_node_once(reader, |e| {
         repairs
             .iter()
-            .all(|(_, hex)| audit_event_naming(e, hex).is_some())
+            .all(|(_, hex)| outcome_naming(e, hex).is_some())
     })
     .await;
     for (by, hex) in &repairs {
-        let event = audit_event_naming(&events, hex)
+        let event = outcome_naming(&events, hex)
             .unwrap_or_else(|| panic!("node-{by}'s refused repair is missing"));
         let expected = format!("127.0.0.1:{}", guard.node(*by).ports.raft);
         assert_eq!(
@@ -2566,11 +2455,11 @@ async fn then_audit_records_repair_refused(w: &mut KisekiWorld, node_id: u64) {
         .expect("repair_chunk_hex missing — the RepairChunk step must run first");
     let guard = cluster(w);
     let events = audit_events_on_node_once(guard.node(node_id), |e| {
-        audit_event_naming(e, &chunk_hex).is_some()
+        outcome_naming(e, &chunk_hex).is_some()
     })
     .await;
 
-    let event = audit_event_naming(&events, &chunk_hex).unwrap_or_else(|| {
+    let event = outcome_naming(&events, &chunk_hex).unwrap_or_else(|| {
         panic!(
             "no audit event names chunk {chunk_hex} on node-{node_id}. The \
              RPC refused with NOT_FOUND, so a refused admin action went \
@@ -2587,16 +2476,13 @@ async fn then_audit_records_repair_refused(w: &mut KisekiWorld, node_id: u64) {
         .get("description")
         .and_then(serde_json::Value::as_str)
         .unwrap_or_default();
-    // The sharp assertion: §2 puts emission inside the same `Result` arm
-    // as the outcome so a refusal cannot be recorded as an acceptance.
-    // This is what a shared helper taking the outcome as an argument
-    // would eventually get wrong.
+    // ADR-057 §2: what is recorded is the `Result` of the repair.
     assert!(
-        desc.contains("failed"),
+        desc.contains(": refused"),
         "a refused repair must be recorded as refused: {desc}",
     );
     assert!(
-        !desc.contains("accepted"),
+        !desc.contains(": applied"),
         "a refused repair was recorded as ACCEPTED — the audit trail now \
          claims a repair happened that did not: {desc}",
     );

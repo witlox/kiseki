@@ -4,7 +4,6 @@
 use std::sync::Arc;
 
 pub struct KmsState {
-    pub circuit_open: bool,
     /// D26a: the scenario's own keyserver and its break-glass request.
     pub break_glass_keyserver: Option<Arc<crate::steps::keyserver_fixture::KeyserverFixture>>,
     pub break_glass_window_secs: u64,
@@ -18,7 +17,6 @@ pub struct KmsState {
 impl KmsState {
     pub fn new() -> Self {
         Self {
-            circuit_open: false,
             break_glass_keyserver: None,
             break_glass_window_secs: 0,
             break_glass_request: None,

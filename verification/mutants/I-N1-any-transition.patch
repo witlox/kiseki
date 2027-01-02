@@ -1,11 +1,16 @@
 --- a/crates/kiseki-server/src/cluster_control/state_machine.rs
 +++ b/crates/kiseki-server/src/cluster_control/state_machine.rs
-@@ -657,7 +657,7 @@
-                 } else {
+@@ -842,11 +842,11 @@
                      NodeState::Active
                  };
--                if !self.node_state(*node_id).can_transition_to(to) {
-+                if !self.node_state(*node_id).can_transition_to(to) && *draining {
+                 let now = self.node_state(*node_id);
+-                if now == NodeState::Evicted {
++                if now == NodeState::Evicted && *draining {
+                     let reason = format!("node {} is out of the cluster for good", node_id.0);
+                     return ControlResponse::AccessRejected { reason };
+                 }
+-                if !now.can_transition_to(to) {
++                if !now.can_transition_to(to) && *draining {
                      return ControlResponse::Applied;
                  }
                  if *draining {

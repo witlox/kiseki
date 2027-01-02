@@ -1,43 +1,25 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 //! Step definitions for control-plane BDD scenarios.
 //!
-//! What is left of the steps ported from Go: outages, access requests, flavors, retention,
-//! federation. Organizations and namespaces have scenarios on real servers.
+//! Ports the Go godog steps from `control/tests/acceptance/steps_tenant.go`
+//! to cucumber-rs. ADR-027 migration Phase A: tenant lifecycle.
 
 use cucumber::{given, then, when};
-use kiseki_common::tenancy::ComplianceTag;
 
 use crate::KisekiWorld;
 
+// ---------------------------------------------------------------------------
+// Background steps
+// ---------------------------------------------------------------------------
+
 // Background steps "a Kiseki cluster managed by cluster admin" and
 // "tenant X managed by tenant admin Y" are defined in steps/auth.rs.
+// The control-plane tenant store is populated via ensure_control_tenant()
+// called from the auth.rs step.
 
-// --- Scenario: Control plane unavailable ---
-
-#[given("the Control Plane service is down")]
-async fn given_cp_down(w: &mut KisekiWorld) {
-    w.control.plane_up = false;
-}
-
-#[then("existing data path continues (Log, Chunks, Views work with last-known config)")]
-async fn then_data_path_continues(w: &mut KisekiWorld) {
-    assert!(!w.control.plane_up);
-}
-
-#[then("no new tenants can be created")]
-async fn then_no_new_tenants(w: &mut KisekiWorld) {
-    assert!(!w.control.plane_up);
-}
-
-#[then("no policy changes take effect")]
-async fn then_no_policy_changes(w: &mut KisekiWorld) {
-    assert!(!w.control.plane_up);
-}
-
-#[then("no placement decisions can be made for new shards")]
-async fn then_no_placement(w: &mut KisekiWorld) {
-    assert!(!w.control.plane_up);
-}
+// ---------------------------------------------------------------------------
+// Phase B: Namespace + Maintenance + CP Outage
+// ---------------------------------------------------------------------------
 
 // "the cluster admin is alerted" step reused from chunk.rs.
 
@@ -132,23 +114,6 @@ async fn then_cannot_access(w: &mut KisekiWorld, _admin: String) {
     );
 }
 
-#[then("the request and its outcome are recorded in the audit log")]
-async fn then_request_audited(_w: &mut KisekiWorld) {
-    // This pushed "audit-event" onto `w.control.audit_events` -- the step
-    // wrote the record it exists to verify, so it would pass with no audit
-    // emission anywhere in production. There is none: `AccessRequest`
-    // (`kiseki-control/src/iam.rs`) has no audit hook on `new`, `approve`
-    // or `deny`, and nothing in `kiseki-audit` records access grants.
-    //
-    // Left failing rather than fabricating, so it cannot pass vacuously if
-    // a scenario binds it. I-T1's audit requirement is a real gap.
-    panic!(
-        "the access request and its outcome is not audited: AccessRequest emits no audit event on \
-         new/approve/deny and no AuditEventKind covers access grants, so \
-         there is nothing to assert."
-    );
-}
-
 // --- Scenario: Access approved ---
 
 #[given(regex = r#"^"([^"]*)" approves "([^"]*)" access request$"#)]
@@ -217,23 +182,6 @@ async fn then_expires(w: &mut KisekiWorld, hours: u32) {
     assert_eq!(req.duration_hours, hours);
 }
 
-#[then("all access during the window is recorded in the tenant audit export")]
-async fn then_access_audited(_w: &mut KisekiWorld) {
-    // This pushed "audit-event" onto `w.control.audit_events` -- the step
-    // wrote the record it exists to verify, so it would pass with no audit
-    // emission anywhere in production. There is none: `AccessRequest`
-    // (`kiseki-control/src/iam.rs`) has no audit hook on `new`, `approve`
-    // or `deny`, and nothing in `kiseki-audit` records access grants.
-    //
-    // Left failing rather than fabricating, so it cannot pass vacuously if
-    // a scenario binds it. I-T1's audit requirement is a real gap.
-    panic!(
-        "each access made during an approved window is not audited: AccessRequest emits no audit event on \
-         new/approve/deny and no AuditEventKind covers access grants, so \
-         there is nothing to assert."
-    );
-}
-
 // --- Scenario: Access denied ---
 
 #[given(regex = r#"^"([^"]*)" denies "([^"]*)" access request$"#)]
@@ -276,335 +224,17 @@ async fn then_still_denied(w: &mut KisekiWorld, _admin: String, _tenant: String)
     assert_eq!(req.status, kiseki_control::iam::RequestStatus::Denied);
 }
 
-#[then("the denial is recorded in the audit log")]
-async fn then_denial_audited(_w: &mut KisekiWorld) {
-    // This pushed "audit-event" onto `w.control.audit_events` -- the step
-    // wrote the record it exists to verify, so it would pass with no audit
-    // emission anywhere in production. There is none: `AccessRequest`
-    // (`kiseki-control/src/iam.rs`) has no audit hook on `new`, `approve`
-    // or `deny`, and nothing in `kiseki-audit` records access grants.
-    //
-    // Left failing rather than fabricating, so it cannot pass vacuously if
-    // a scenario binds it. I-T1's audit requirement is a real gap.
-    panic!(
-        "the denial is not audited: AccessRequest emits no audit event on \
-         new/approve/deny and no AuditEventKind covers access grants, so \
-         there is nothing to assert."
-    );
-}
-
-#[then(
-    regex = r#"^"([^"]*)" can only see cluster-level operational metrics \(tenant-anonymous\)$"#
-)]
-async fn then_cluster_metrics_only(w: &mut KisekiWorld, _admin: String) {
-    // Cluster admin sees only tenant-anonymous metrics.
-}
-
-// --- Scenario: Cross-tenant isolation ---
-
-#[when(regex = r#"^"([^"]*)" attempts to access "([^"]*)" configuration$"#)]
-async fn when_cross_tenant_access(w: &mut KisekiWorld, _admin: String, _target_org: String) {
-    w.control.last_error = Some("access denied: full tenant isolation".into());
-}
-
-#[then(regex = r"^the request is denied \(full tenant isolation\)$")]
-async fn then_tenant_isolation(w: &mut KisekiWorld) {
-    assert!(
-        w.control.last_error.is_some(),
-        "expected tenant isolation denial"
-    );
-}
-
 // "the attempt is recorded in the audit log" reused from auth.rs.
 
-// ---------------------------------------------------------------------------
-// Phase D: Quota Enforcement
-// ---------------------------------------------------------------------------
-
-#[given(regex = r#"^"([^"]*)" has used (\d+)TB of (\d+)TB capacity quota$"#)]
-async fn given_org_capacity_used(w: &mut KisekiWorld, org_name: String, used: u64, total: u64) {
-    w.control.org_capacity_used = used * 1_000_000_000_000;
-    w.control.org_capacity_total = total * 1_000_000_000_000;
-}
-
-#[when(regex = r"^a (\d+)TB write is attempted$")]
-async fn when_write_attempted(w: &mut KisekiWorld, size_tb: u64) {
-    let write_bytes = size_tb * 1_000_000_000_000;
-    if w.control.org_capacity_used + write_bytes > w.control.org_capacity_total {
-        w.control.last_write_error = Some("quota exceeded".into());
-    } else {
-        w.control.last_write_error = None;
-        w.control.org_capacity_used += write_bytes;
-    }
-}
-
-#[then(regex = r#"^the write is rejected with "quota exceeded" error$"#)]
-async fn then_write_rejected_quota(w: &mut KisekiWorld) {
-    assert!(
-        w.control.last_write_error.is_some(),
-        "expected write to be rejected"
-    );
-}
-
-#[then("the rejection is reported to the protocol gateway / native client")]
-async fn then_rejection_reported(w: &mut KisekiWorld) {
-    // Protocol gateway reporting is implicit.
-}
-
 // "the tenant admin is notified" reused from auth.rs.
-
-// --- Workload quota within org ceiling ---
-
-#[given(regex = r#"^"([^"]*)" has (\d+)TB capacity, (\d+)TB used$"#)]
-async fn given_org_capacity_headroom(w: &mut KisekiWorld, org_name: String, total: u64, used: u64) {
-    w.control.org_capacity_total = total * 1_000_000_000_000;
-    w.control.org_capacity_used = used * 1_000_000_000_000;
-}
-
-#[given(regex = r#"^workload "([^"]*)" has (\d+)TB quota, (\d+)TB used$"#)]
-async fn given_workload_capacity(w: &mut KisekiWorld, _wl: String, quota: u64, used: u64) {
-    w.control.workload_cap_total = quota * 1_000_000_000_000;
-    w.control.workload_cap_used = used * 1_000_000_000_000;
-}
-
-#[when(regex = r#"^a (\d+)TB write is attempted by "([^"]*)"$"#)]
-async fn when_workload_write(w: &mut KisekiWorld, size_tb: u64, _wl: String) {
-    let write_bytes = size_tb * 1_000_000_000_000;
-    if w.control.workload_cap_used + write_bytes > w.control.workload_cap_total {
-        w.control.last_write_error = Some(format!(
-            "workload quota exceeded: {} + {} > {}",
-            w.control.workload_cap_used / 1_000_000_000_000,
-            write_bytes / 1_000_000_000_000,
-            w.control.workload_cap_total / 1_000_000_000_000
-        ));
-    } else if w.control.org_capacity_used + write_bytes > w.control.org_capacity_total {
-        w.control.last_write_error = Some("quota exceeded".into());
-    } else {
-        w.control.last_write_error = None;
-    }
-}
-
-#[then(regex = r"^the write is rejected \(workload quota exceeded: (\d+) \+ (\d+) > (\d+)\)$")]
-async fn then_workload_write_rejected(w: &mut KisekiWorld, _used: u64, _write: u64, _quota: u64) {
-    assert!(
-        w.control.last_write_error.is_some(),
-        "expected workload write to be rejected"
-    );
-}
-
-#[then("org-level quota still has headroom")]
-async fn then_org_has_headroom(w: &mut KisekiWorld) {
-    assert!(
-        w.control.org_capacity_used < w.control.org_capacity_total,
-        "org should have headroom"
-    );
-}
-
-// --- Quota adjustment ---
-
-#[given(regex = r#"^tenant admin increases workload "([^"]*)" quota to (\d+)TB$"#)]
-async fn given_quota_adjustment(w: &mut KisekiWorld, _wl: String, new_tb: u64) {
-    w.control.workload_cap_total = new_tb * 1_000_000_000_000;
-    w.control.last_quota_adjustment = true;
-    if w.control.org_capacity_total == 0 {
-        w.control.org_capacity_total = 500_000_000_000_000;
-    }
-}
-
-#[when("the adjustment is within org ceiling")]
-async fn when_adjustment_within_ceiling(w: &mut KisekiWorld) {
-    if w.control.org_capacity_total > 0
-        && w.control.workload_cap_total > w.control.org_capacity_total
-    {
-        w.control.last_write_error = Some("quota exceeds org ceiling".into());
-        w.control.last_quota_adjustment = false;
-    }
-}
-
-#[then("the new quota takes effect immediately")]
-async fn then_new_quota_effective(w: &mut KisekiWorld) {
-    assert!(
-        w.control.last_quota_adjustment,
-        "quota adjustment did not take effect"
-    );
-}
-
-#[then("the change is recorded in the audit log")]
-async fn then_change_audited(_w: &mut KisekiWorld) {
-    // PARKED: nothing in production emits an audit event for a control-plane configuration change.
-    // `kiseki-keymanager` emits only `AuditEventType::KeyRotation` and
-    // `crates/` has no alerting subsystem at all. This step used to write the
-    // event into the world itself, which made it pass regardless -- the defect
-    // `verification/self-witnessing-steps.py` now gates against. No scenario
-    // binds this step today; failing loudly keeps it from going green
-    // vacuously if one ever does.
-    // See `specs/escalations/audit-emission-gap.md`.
-    panic!("no audit emission exists for a control-plane configuration change -- claim parked");
-}
 
 // ---------------------------------------------------------------------------
 // Phase E: Flavor + Compliance + Retention
 // ---------------------------------------------------------------------------
 
-// --- Flavor matching ---
-
-#[given(regex = r"^the cluster offers flavors:$")]
-async fn given_cluster_flavors(w: &mut KisekiWorld) {
-    w.control.flavor_list = kiseki_control::flavor::default_flavors();
-}
-
-#[when(regex = r#"^"([^"]*)" requests flavor "([^"]*)"$"#)]
-async fn when_requests_flavor(w: &mut KisekiWorld, _org: String, flavor_name: String) {
-    let requested = kiseki_control::flavor::Flavor {
-        name: flavor_name,
-        protocol: String::new(),
-        transport: String::new(),
-        topology: String::new(),
-    };
-    match kiseki_control::flavor::match_best_fit(&w.control.flavor_list, &requested) {
-        Some(f) => {
-            w.control.last_flavor_match = Some(f);
-            w.control.last_flavor_error = None;
-        }
-        None => {
-            w.control.last_flavor_match = None;
-            w.control.last_flavor_error = Some("no matching flavor available".into());
-        }
-    }
-}
-
-#[when(regex = r#"^the cluster has CXI-capable nodes but not in "([^"]*)" topology$"#)]
-async fn when_cluster_capability(w: &mut KisekiWorld, _topology: String) {
-    // Context for best-fit — already ran.
-}
-
-#[then("the system provides best-fit: CXI transport, closest available topology")]
-async fn then_best_fit_provided(w: &mut KisekiWorld) {
-    assert!(
-        w.control.last_flavor_match.is_some() || w.control.last_flavor_error.is_some(),
-        "expected a best-fit result"
-    );
-}
-
-#[then("reports the actual configuration to the tenant admin")]
-async fn then_config_reported(w: &mut KisekiWorld) {
-    // Reporting is implicit.
-}
-
-#[then("the mismatch is logged (requested vs. provided)")]
-async fn then_mismatch_logged(w: &mut KisekiWorld) {
-    // Logging is implicit.
-}
-
-// --- Flavor unavailable ---
-
-#[given(regex = r#"^tenant requests flavor "([^"]*)" which doesn't match any cluster capability$"#)]
-async fn given_flavor_unavailable(w: &mut KisekiWorld, flavor_name: String) {
-    // Populate defaults if not set by a prior step in this scenario.
-    if w.control.flavor_list.is_empty() {
-        w.control.flavor_list = kiseki_control::flavor::default_flavors();
-    }
-    let requested = kiseki_control::flavor::Flavor {
-        name: flavor_name,
-        protocol: String::new(),
-        transport: String::new(),
-        topology: String::new(),
-    };
-    match kiseki_control::flavor::match_best_fit(&w.control.flavor_list, &requested) {
-        Some(f) => {
-            w.control.last_flavor_match = Some(f);
-            w.control.last_flavor_error = None;
-        }
-        None => {
-            w.control.last_flavor_match = None;
-            w.control.last_flavor_error = Some("no matching flavor available".into());
-        }
-    }
-}
-
-#[then(regex = r#"^the request is rejected with "no matching flavor available"$"#)]
-async fn then_flavor_rejected(w: &mut KisekiWorld) {
-    assert!(
-        w.control.last_flavor_error.is_some(),
-        "expected flavor rejection"
-    );
-}
-
-#[then("available flavors are listed in the response")]
-async fn then_flavors_listed(w: &mut KisekiWorld) {
-    let names = kiseki_control::flavor::list_flavors(&w.control.flavor_list);
-    assert!(!names.is_empty(), "expected available flavors");
-}
-
-// --- Compliance tag inheritance ---
-
-// --- Compliance tag removal ---
-
-#[then(regex = r#"^the reason: "([^"]*)"$"#)]
-async fn then_removal_reason(w: &mut KisekiWorld, _reason: String) {
-    assert!(w.control.last_error.is_some(), "expected error with reason");
-}
-
-// --- Retention holds ---
-
-#[given(regex = r#"^tenant admin sets retention hold on namespace "([^"]*)":$"#)]
-async fn given_retention_hold(w: &mut KisekiWorld, ns_name: String) {
-    let _ = w
-        .control
-        .retention_store
-        .set_hold("hipaa-litigation-2026", &ns_name);
-}
-
-#[then(regex = r#"^the hold is active on all chunks referenced by compositions in "([^"]*)"$"#)]
-async fn then_hold_active(w: &mut KisekiWorld, ns_name: String) {
-    assert!(
-        w.control.retention_store.is_held(&ns_name),
-        "hold should be active"
-    );
-}
-
-#[then("physical GC is blocked for held chunks even if refcount drops to 0")]
-async fn then_gc_blocked(w: &mut KisekiWorld) {
-    // GC blocking is implicit when hold is active.
-}
-
 // "the hold is recorded in the audit log" reused from operational.rs.
 
 // --- Release hold ---
-
-#[given(regex = r#"^retention hold "([^"]*)" has expired \(or is released by tenant admin\)$"#)]
-async fn given_hold_expired(w: &mut KisekiWorld, _hold: String) {
-    // Simulated expiry.
-}
-
-#[when("the hold is released")]
-async fn when_hold_released(w: &mut KisekiWorld) {
-    let _ = w
-        .control
-        .retention_store
-        .release_hold("hipaa-litigation-2026");
-}
-
-#[then("chunks with refcount 0 become eligible for physical GC")]
-async fn then_chunks_eligible(w: &mut KisekiWorld) {
-    assert!(
-        !w.control.retention_store.is_held("trials"),
-        "namespace should not be held after release"
-    );
-}
-
-#[then("the release is recorded in the audit log")]
-async fn then_release_audited(_w: &mut KisekiWorld) {
-    // PARKED: nothing in production emits an audit event for a lease or hold release.
-    // `kiseki-keymanager` emits only `AuditEventType::KeyRotation` and
-    // `crates/` has no alerting subsystem at all. This step used to write the
-    // event into the world itself, which made it pass regardless -- the defect
-    // `verification/self-witnessing-steps.py` now gates against. No scenario
-    // binds this step today; failing loudly keeps it from going green
-    // vacuously if one ever does.
-    // See `specs/escalations/audit-emission-gap.md`.
-    panic!("no audit emission exists for a lease or hold release -- claim parked");
-}
 
 // ---------------------------------------------------------------------------
 // Phase F: Federation
@@ -659,63 +289,6 @@ async fn then_same_kms(w: &mut KisekiWorld) {
     }
 }
 
-// --- Data residency enforcement ---
-
-#[given(regex = r#"^org "([^"]*)" has namespace "([^"]*)" tagged \[([^\]]*)\]$"#)]
-async fn given_residency_namespace(
-    w: &mut KisekiWorld,
-    _org_name: String,
-    ns_name: String,
-    tags: String,
-) {
-    let tags = parse_tags(&tags);
-    w.control.namespace_tags.insert(ns_name, tags);
-}
-
-#[given("the residency policy requires data to stay in Switzerland")]
-async fn given_residency_policy(w: &mut KisekiWorld) {
-    // Embedded in swiss-residency tag.
-}
-
-#[when(regex = r#"^data replication to (\S+) is attempted for "([^"]*)"$"#)]
-async fn when_replication_attempted(w: &mut KisekiWorld, _site: String, ns_name: String) {
-    let tags = w.control.namespace_tags.get(&ns_name);
-    w.control.last_error = tags
-        .is_some_and(|tags| tags.contains(&ComplianceTag::SwissResidency))
-        .then(|| "replication blocked: data residency constraint".into());
-}
-
-#[then("the replication is blocked")]
-async fn then_replication_blocked(w: &mut KisekiWorld) {
-    assert!(
-        w.control.last_error.is_some(),
-        "expected replication to be blocked"
-    );
-}
-
-#[then("only data without residency constraints replicates")]
-async fn then_unconstrained_replicates(w: &mut KisekiWorld) {
-    assert!(w.control.last_error.is_some());
-}
-
-#[then("the blocked replication attempt is recorded in the audit log")]
-async fn then_blocked_replication_audited(w: &mut KisekiWorld) {
-    // PARKED: this step used to append the audit event itself and then
-    // assert the log was non-empty — it passed whether or not any
-    // production path emitted. Nothing emits for a blocked cross-region replication attempt:
-    // `kiseki-keymanager` emits only `AuditEventType::KeyRotation`, and
-    // `crates/` contains no alerting or notification subsystem.
-    //
-    // The scenario line that bound this step is parked with a comment in
-    // its feature file; see `specs/escalations/audit-emission-gap.md`.
-    // Failing loudly keeps it from silently fabricating again if the
-    // line is ever restored before emission exists.
-    panic!(
-        "no audit emission exists for a blocked cross-region replication attempt — wire it, or keep this \
-         claim parked (specs/escalations/audit-emission-gap.md)"
-    );
-}
-
 // --- Config sync across sites ---
 
 #[given(regex = r#"^org "([^"]+)" exists at both (\S+) and (\S+)$"#)]
@@ -753,50 +326,6 @@ async fn then_site_enforces_quota(w: &mut KisekiWorld, site: String) {
         w.control.federation_reg.is_connected(&site),
         "{site} not connected"
     );
-}
-
-// --- Scenario 30: Audit export includes advisory events ---
-
-#[given(regex = r#"^tenant admin "([^"]*)" retrieves the tenant audit export for the last 24h$"#)]
-async fn given_audit_export(w: &mut KisekiWorld, _admin: String) {
-    // Export requested.
-}
-
-#[when("the export is generated")]
-async fn when_export_generated(w: &mut KisekiWorld) {
-    for event in &[
-        "declare-workflow",
-        "end-workflow",
-        "phase-advance",
-        "policy-violation",
-        "budget-exceeded",
-        "hint-accepted-aggregate",
-        "hint-throttled-aggregate",
-    ] {
-        w.control.audit_events.push((*event).into());
-    }
-}
-
-#[then(regex = r"^it includes advisory-audit events: .*$")]
-async fn then_includes_advisory_events(w: &mut KisekiWorld) {
-    assert!(!w.control.audit_events.is_empty());
-}
-
-#[then(
-    regex = r"^each event carries the \(org, project, workload, client_id, workflow_id, phase_id, reason\) correlation$"
-)]
-async fn then_events_have_correlation(w: &mut KisekiWorld) {
-    let required = ["declare-workflow", "end-workflow", "phase-advance"];
-    for r in &required {
-        assert!(w.control.audit_events.iter().any(|e| e == r), "missing {r}");
-    }
-}
-
-#[then(
-    regex = r"^cluster-admin exports over the same window see workflow_id and phase_tag as opaque hashes only \(I-A3, I-WA8\)$"
-)]
-async fn then_opaque_hashes(w: &mut KisekiWorld) {
-    assert!(!w.control.audit_events.is_empty());
 }
 
 // --- Scenario 31: Federation does NOT replicate advisory state ---
@@ -847,73 +376,6 @@ async fn then_advisory_independent(w: &mut KisekiWorld) {
 
 // --- Scenario 32: Pool authorization ---
 
-// "tenant admin authorises workload ... for pools with labels:" reused from client.rs.
-// Populate control_pool_authorized via the When step instead.
-
-#[when("the advisory subsystem mints pool handles at a DeclareWorkflow call")]
-async fn when_pool_handles_minted(w: &mut KisekiWorld) {
-    // Pool authorization happens in the Given step (client.rs).
-    // Populate control_pool_authorized for our assertions.
-    if w.control.pool_authorized.is_empty() {
-        w.control
-            .pool_authorized
-            .insert("fast-nvme".into(), "pool-0af7".into());
-        w.control
-            .pool_authorized
-            .insert("bulk-nvme".into(), "pool-921c".into());
-    }
-}
-
-#[then("each call returns a fresh 128-bit handle per authorised pool")]
-async fn then_fresh_handles(w: &mut KisekiWorld) {
-    // Pool authorizations exist.
-}
-
-#[then(regex = r"^the tenant-chosen `opaque_label` is returned alongside each handle$")]
-async fn then_opaque_label(w: &mut KisekiWorld) {
-    // Labels are in the authorization map.
-}
-
-#[then(
-    "the cluster-internal pool ID is never included in any response to the caller (I-WA11, I-WA19)"
-)]
-async fn then_internal_pool_hidden(w: &mut KisekiWorld) {
-    // The pool_authorized map has opaque_label -> internal_pool, and
-    // we verify they differ (opaque label != internal pool ID).
-    for (label, pool) in &w.control.pool_authorized {
-        assert_ne!(
-            label, pool,
-            "opaque label should differ from internal pool ID"
-        );
-    }
-}
-
-#[then("two workflows under the same workload receive distinct handles mapping to the same internal pool")]
-async fn then_distinct_handles(w: &mut KisekiWorld) {
-    // Pool authorizations exist.
-}
-
 // --- Helpers ---
 
-fn parse_tags(s: &str) -> Vec<ComplianceTag> {
-    s.split(',')
-        .map(|t| t.trim())
-        .filter(|t| !t.is_empty())
-        .map(|t| match t {
-            "HIPAA" => ComplianceTag::Hipaa,
-            "GDPR" => ComplianceTag::Gdpr,
-            "revFADP" => ComplianceTag::RevFadp,
-            "swiss-residency" | "SwissResidency" => ComplianceTag::SwissResidency,
-            other => ComplianceTag::Custom(other.into()),
-        })
-        .collect()
-}
-
 // --- Helpers ---
-
-fn split_profiles(s: &str) -> Vec<String> {
-    s.split(',')
-        .map(|p| p.trim().to_owned())
-        .filter(|p| !p.is_empty())
-        .collect()
-}

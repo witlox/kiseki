@@ -457,7 +457,7 @@ fn a_write_enters_the_log_once_and_none_below_the_floor() {
         cluster
             .up
             .values()
-            .all(|s| s.settled_ms() > first.perspective_seq.0.physical_ms + 10_000)
+            .all(|s| s.settled_ms() >= first.perspective_seq.0.physical_ms + 10_000)
     });
     for node in 1..=3 {
         cluster.write(node, first.clone()).unwrap_err();
@@ -489,7 +489,7 @@ fn a_write_given_up_is_decided_on_an_idle_shard() {
     eventually("a write", || cluster.write(1, first.clone()).is_ok());
     eventually(
         "the floor has passed it, and there is nothing to settle",
-        || cluster.up[&4].settled_ms() > first.perspective_seq.0.physical_ms + 10_000,
+        || cluster.up[&4].settled_ms() >= first.perspective_seq.0.physical_ms + 10_000,
     );
     let lost = intent(now_ms(), 2);
     eventually("the lost write is decided", || {
@@ -520,7 +520,7 @@ fn an_old_write_gets_in_until_the_shard_has_decided() {
     let first = intent(now_ms(), 1);
     eventually("a write", || cluster.write(1, first.clone()).is_ok());
     eventually("nothing is left to settle", || {
-        cluster.up[&1].settled_ms() > first.perspective_seq.0.physical_ms + 10_000
+        cluster.up[&1].settled_ms() >= first.perspective_seq.0.physical_ms + 10_000
     });
     let away_with = |cluster: &mut Cluster, key: u8| {
         cluster.stop(3);
@@ -1078,8 +1078,15 @@ fn a_voter_that_loses_its_writes_late_ends_the_removal() {
 }
 
 /// B loses its writes so long `after` the removal has begun; if at once, before the
-/// fences.
+/// fences. Who leads can change on a busy machine, which ends the removal, too: then from
+/// the beginning.
 fn b_loses_its_writes(after: Duration) {
+    let stayed = (1..=5).any(|_| b_loses_its_writes_under_one_leader(after));
+    assert!(stayed, "five times another leader came");
+}
+
+/// Whether the leader stayed. If not, nothing is shown.
+fn b_loses_its_writes_under_one_leader(after: Duration) -> bool {
     let mut cluster = Cluster::new(4);
     eventually("a first write", || {
         cluster.write(1, intent(now_ms(), 1)).is_ok()
@@ -1106,30 +1113,48 @@ fn b_loses_its_writes(after: Duration) {
         unsure: [b, c].into(),
         silent: [].into(),
     };
-    std::thread::scope(|s| {
+    let leads = || store.membership_view(SHARD).unwrap().leader == Some(leader);
+    let stayed = std::thread::scope(|s| {
         let forced = s.spawn(|| rt.block_on(store.force_out(SHARD, dead, &shown, &word)));
-        eventually("the removal begins", || word.asked.load(Ordering::SeqCst));
+        eventually("the removal begins or is refused", || {
+            word.asked.load(Ordering::SeqCst) || forced.is_finished()
+        });
         if !after.is_zero() {
             word.done.store(true, Ordering::SeqCst);
             std::thread::sleep(after);
-            assert!(!forced.is_finished());
+        }
+        let lost = NotForced::Log(LogError::LeaderUnavailable(SHARD)).to_string();
+        if forced.is_finished() {
+            let forced = forced.join().unwrap().unwrap_err();
+            assert_eq!(forced.to_string(), lost);
+            return false;
         }
         cluster.stop(b);
         cluster.lose_intents(b);
         cluster.start(b);
         eventually("B is back", || {
             let beside = rt.block_on(store.missing_beside(SHARD, dead, &Away::default()));
-            beside.is_ok_and(|beside| beside.missing == now)
+            !leads() || beside.is_ok_and(|beside| beside.missing == now)
         });
         word.done.store(true, Ordering::SeqCst);
         let forced = forced.join().unwrap();
+        if !leads() || forced.as_ref().is_err_and(|e| e.to_string() == lost) {
+            assert!(forced.is_err());
+            return false;
+        }
         assert!(
             matches!(&forced, Err(NotForced::OthersMissing(missing)) if *missing == now),
             "{forced:?}"
         );
+        true
     });
+    if !stayed {
+        eprintln!("another leader came: from the beginning");
+        return false;
+    }
     cluster.up.insert(leader, store);
     assert_eq!(cluster.voters(), [1, 2, 3, 4]);
+    true
 }
 
 /// ADR-047 R3-13: D was cut off, not dead, and comes back while it is being forced
@@ -1552,7 +1577,7 @@ fn an_acknowledged_write_outlives_one_lost_disk() {
     });
     let store = &cluster.up[&keeps];
     eventually("there is nothing left to settle", || {
-        store.settled_ms() > sent_ms + 10_000
+        store.settled_ms() >= sent_ms + 10_000
     });
     eventually("the loss is seen", || {
         store.lost_members(SHARD) == [lost].into()

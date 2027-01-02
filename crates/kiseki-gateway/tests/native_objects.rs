@@ -358,3 +358,69 @@ async fn an_object_in_pieces_asks_who_the_token_names() {
     let in_pieces = get_in_pieces(&mut client, "person:dave", "f").await;
     assert_eq!(in_pieces.unwrap(), content);
 }
+
+/// `I-NG2`, clause (A): what comes in pieces is there when its `Commit` was answered, and
+/// not before. A stream that ends early, or whose client goes away, leaves nothing, and the
+/// same request made again is a new one.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_object_without_its_commit_is_never_there() {
+    use np::put_object_chunk::Kind;
+    let there = there();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = format!("http://{}", listener.local_addr().unwrap());
+    let service = GatewayDataServiceServer::new(GrpcAdapter::new(Arc::clone(&there.server)));
+    let arriving = tokio_stream::wrappers::TcpListenerStream::new(listener);
+    tokio::spawn(
+        Server::builder()
+            .add_service(service)
+            .serve_with_incoming(arriving),
+    );
+    let mut client = GatewayDataServiceClient::connect(address).await.unwrap();
+    let alice = &showing("person:alice");
+
+    let mut pieces = vec![Kind::First(np::PutObjectRequest {
+        control: control(),
+        namespace_id: namespace(),
+        name: "cut-off".into(),
+        data: Vec::new(),
+    })];
+    pieces.extend((0..8).map(|n| Kind::Data(vec![n; 1 << 20])));
+    let chunks = |pieces: &[Kind]| {
+        let of = pieces.iter().cloned();
+        of.map(|kind| np::PutObjectChunk { kind: Some(kind) })
+            .collect::<Vec<_>>()
+    };
+    let nothing = || async {
+        assert_eq!(
+            there.get(alice, "cut-off").await.unwrap_err().code(),
+            Code::NotFound
+        );
+        assert_eq!(there.list(alice).await.unwrap(), Vec::<String>::new());
+    };
+
+    let early = with_token("person:alice", tokio_stream::iter(chunks(&pieces)));
+    let told = client.put_object_stream(early).await.unwrap_err();
+    assert_eq!(told.code(), Code::Aborted, "{told:?}");
+    nothing().await;
+
+    // It sends all of it but the last piece, and is gone.
+    let (pass, sent) = tokio::sync::mpsc::channel(1);
+    let arriving = tokio_stream::wrappers::ReceiverStream::new(sent);
+    let mut other = client.clone();
+    let call = tokio::spawn(async move {
+        other
+            .put_object_stream(with_token("person:alice", arriving))
+            .await
+    });
+    for chunk in chunks(&pieces) {
+        pass.send(chunk).await.unwrap();
+    }
+    call.abort();
+    assert!(call.await.unwrap_err().is_cancelled());
+    nothing().await;
+
+    pieces.push(Kind::Commit(np::PutObjectCommit {}));
+    let whole = with_token("person:alice", tokio_stream::iter(chunks(&pieces)));
+    client.put_object_stream(whole).await.unwrap();
+    assert_eq!(there.get(alice, "cut-off").await.unwrap().len(), 8 << 20);
+}

@@ -1,6 +1,10 @@
 # Comments that claim wiring that does not exist
 
-**Status** (triaged 2026-12-15 against `specs/theorem.md`, from this file's own text; not re-verified against code): **open** — finding 1 (decrypt cache not wiped after crypto-shred) violates clause (N)'s shred condition, corollary C2; the mechanism is decided by ADR-057 R4 (Accepted) and unbuilt. Findings 2–4 are documentation-level.
+**Status** (2027-01-02): **partly open.** Findings 1 and 4 are met. Left, finding 3:
+`slab_store.rs::delete_owners` has no caller in production, and neither has
+`emit_chunk_and_delta_with_forwarding`.
+
+**Earlier status** (triaged 2026-12-15 against `specs/theorem.md`, from this file's own text; not re-verified against code): **open** — finding 1 (decrypt cache not wiped after crypto-shred) violates clause (N)'s shred condition, corollary C2; the mechanism is decided by ADR-057 R4 (Accepted) and unbuilt. Findings 2–4 are documentation-level.
 
 **Date**: 2026-12-13
 **From**: implementer (enforcement-parity, stale-comment pass)

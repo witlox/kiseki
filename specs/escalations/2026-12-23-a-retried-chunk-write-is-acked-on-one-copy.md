@@ -1,6 +1,11 @@
 # A chunk write that is tried again after it lost its quorum is acknowledged without one
 
-**Status:** FIX BUILT on `fix/retried-chunk-write`, second review owed. All forms below were reproduced first.
+**Status** (2027-01-02): **closed.** Merged as #564; tests
+`a_replicated_write_that_is_tried_again_gets_its_quorum` and
+`an_erasure_coded_write_that_is_tried_again_elsewhere_gets_its_quorum`. No record of the
+second review was found.
+
+**Earlier status:** FIX BUILT on `fix/retried-chunk-write`, second review owed. All forms below were reproduced first.
 What was built is in `specs/implementation/enforcement-parity.md`, "I-L5: a chunk write that is tried again gets
 its quorum" and "I-C2: each node frees its own copy".
 **Found:** 2026-12-23, by the third adversary review of the NFS write buffers.

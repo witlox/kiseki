@@ -70,6 +70,7 @@ jobs:
                                    tenacity pydantic structlog requests
 
       - name: Run single-node e2e tests
+        id: single
         working-directory: tests/e2e
         # Ignore the 3-node test files. They use the `cluster` fixture,
         # which calls `docker compose down -v` to clear any single-node
@@ -84,9 +85,13 @@ jobs:
             --ignore=test_cross_node_replication.py
 
       - name: Teardown single-node
+        # Also if the step before has failed, so that one run shows all that fails.
+        if: ${{ !cancelled() && steps.single.conclusion != 'skipped' }}
         run: docker compose down -v
 
       - name: Run multi-node e2e tests
+        # Also if the step before has failed, so that one run shows all that fails.
+        if: ${{ !cancelled() && steps.single.conclusion != 'skipped' }}
         working-directory: tests/e2e
         env:
           # helpers/cluster.py:stop_cluster dumps `docker compose logs` here

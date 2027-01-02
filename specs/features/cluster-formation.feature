@@ -196,6 +196,10 @@ Feature: Cluster formation — multi-node Raft group bootstrap and join
     And the gateway retries to shard-2 (range [0x55, 0xAA))
     And the delta is accepted
 
+  # How many splits run at once (max(1, nodes/5)):
+  # kiseki-control/src/shard_topology.rs (max_concurrent_splits_formula) and, that a
+  # node keeps to it, kiseki-server/src/by_itself/tests.rs
+  # (only_so_many_at_a_time).
   @library
   Scenario: Ratio-floor splits respect shard cap (ADV-033-7)
     Given the cluster scales from 3 to 50 Active nodes
@@ -203,7 +207,6 @@ Feature: Cluster formation — multi-node Raft group bootstrap and join
     When the ratio-floor evaluator fires
     Then splits fire until shard count reaches min(ceil(1.5 * 50), 64) = 64
     And not 75 (the shard_cap takes precedence)
-    And at most max(1, 50/5) = 10 splits are in flight concurrently
 
   @library
   Scenario: GetNamespaceShardMap requires tenant authorization (ADV-033-9)

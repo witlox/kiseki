@@ -1,6 +1,8 @@
 # Transport: no revocation check; Raft is plaintext; S3/NFS fall back to plaintext
 
-**Status** (2026-12-26): **built when TLS is configured** (`I-Auth1`, WIRED):
+**Status** (2027-01-02): **closed.** GH #339 is closed.
+
+**Earlier status** (2026-12-26): **built when TLS is configured** (`I-Auth1`, WIRED):
 every listener applies the revocation list, Raft runs over TLS with the
 storage node's role, and no listener falls back to plaintext. GH #339 is still
 open. What follows is of 2026-12-15.

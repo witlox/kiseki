@@ -185,15 +185,10 @@ Feature: Protocol Gateway — Wire protocol translation and tenant-layer encrypt
 
   # --- Failure paths ---
 
-  @library
-  Scenario: Gateway crash — client reconnects
-    Given "gw-nfs-pharma" crashes
-    When the gateway is restarted (or a new instance spun up)
-    Then NFS clients detect connection loss
-    And clients reconnect to the new gateway instance
-    And NFS state (opens, locks) is lost — clients re-establish
-    And no committed data is lost (durability is in the Log + Chunk Storage)
-    And in-flight uncommitted writes are lost
+  # "Gateway crash — client reconnects" on real servers: persistence.feature, "An
+  # acknowledged S3 object survives a clean server restart", and multi-node-raft.feature,
+  # "What is made over NFS without a byte in it is on every node and outlasts a restart
+  # (I-V2)".
 
   # PARKED (audit-emission gap): the step asserting this claim wrote the
   # audit event itself and then asserted the log was non-empty, so it
@@ -251,7 +246,9 @@ Feature: Protocol Gateway — Wire protocol translation and tenant-layer encrypt
     Then the request is placed in the batch QoS class
     And a hint requesting { priority: interactive } is rejected with hint-rejected reason "priority_not_allowed" without affecting the underlying request (I-WA14)
 
-  @library
+  # Not built: IO_ADVISE is answered and nothing is done with it
+  # (kiseki-gateway/tests/nfs_records.rs), and nothing reads ahead on a server.
+  @library @deferred-feature
   Scenario: Access-pattern hint routed from protocol metadata
     Given an NFSv4.1 client submits read with `io_advise` hints indicating sequential access
     When the gateway maps the advisory to a Workflow Advisory hint { access_pattern: sequential }

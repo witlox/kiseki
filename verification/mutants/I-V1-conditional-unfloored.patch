@@ -1,11 +1,11 @@
---- a/crates/kiseki-gateway/src/mem_gateway.rs
-+++ b/crates/kiseki-gateway/src/mem_gateway.rs
-@@ -5137,7 +5137,7 @@
-         // name back.
-         let barrier = std::time::Instant::now();
-         let named = req.name.is_some() && req.continues.is_none();
--        let known = if named && !decoupled {
-+        let known = if named && !decoupled && req.conditional.is_none() {
-             // As a delete: that PUT may be on a shard this node has not heard of.
-             self.await_floor_of_now(req.namespace_id).await?
-         } else if named && self.may_have_directories(req.namespace_id)? {
+--- a/crates/kiseki-gateway/src/mem_gateway/changes.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/changes.rs
+@@ -366,7 +366,7 @@
+             // it, and enters the log after it, would take the name back. As for a
+             // delete, that PUT may be on a shard this node has not heard of.
+             (None, Some(name)) if !decoupled => {
+-                if !self.await_floor_of_now(namespace).await? {
++                if req.conditional.is_none() && !self.await_floor_of_now(namespace).await? {
+                     // Confirmed unknown: the answer `create` gives without a condition.
+                     return Err(no_namespace(namespace));
+                 }

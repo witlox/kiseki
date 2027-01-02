@@ -5,7 +5,10 @@
 important, why isn't it wired up?" about `should_refuse_skew_writes`
 **Severity**: HIGH — correctness, and an invariant marked `Confirmed`
 that is not implemented
-**Status**: open — an implementation gap against two **accepted** ADRs.
+**Status** (2027-01-02): **partly open.** The distance to the other clocks is measured
+(`clock_watch.rs`). What is left is in GH #547.
+
+**Earlier status**: open — an implementation gap against two **accepted** ADRs.
 Since 2026-12-29 the nodes compare their clocks
 and show the difference (Phase 30, `clock_watch.rs`), and `should_refuse_writes`
 is gone: who takes a write refuses it (ADR-047 R3-3). Still open: §1, every

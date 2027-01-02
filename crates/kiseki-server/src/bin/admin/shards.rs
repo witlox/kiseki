@@ -311,7 +311,7 @@ where
     F: std::future::Future<Output = Result<T, tonic::Status>>,
 {
     let asked = Asked {
-        not_leader: &format!("shard {shard} not found"),
+        not_leader: Some(&format!("shard {shard} not found")),
         ..A_NODE
     };
     on_leader(nodes, &asked, call)

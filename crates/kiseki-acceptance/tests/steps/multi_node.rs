@@ -2888,46 +2888,6 @@ async fn then_node_issued_n_get_calls(w: &mut KisekiWorld, node_id: u64, expecte
 // deterministic fault injection without iptables/netfilter.
 // ---------------------------------------------------------------------------
 
-#[given(regex = r"^node-(\d+)'s incoming fabric PutFragment is slowed to (\d+) ms per call$")]
-async fn given_node_fabric_slow(w: &mut KisekiWorld, node_id: u64, ms: u64) {
-    let guard = cluster(w);
-    let node = guard.node(node_id);
-    let url = node.admin_url(&format!("admin/test/fabric/slow-ms/{ms}"));
-    let resp = node
-        .http
-        .post(&url)
-        .send()
-        .await
-        .unwrap_or_else(|e| panic!("POST {url}: {e}"));
-    assert!(
-        resp.status().is_success(),
-        "set fabric slow on node-{node_id}: {}",
-        resp.status(),
-    );
-    // Snapshot baseline now so the matching `node-N issued at
-    // least N fabric GetFragment calls` assertion (used in the
-    // D-10 scenario) measures only THIS scenario's reads.
-    snapshot_fabric_get_baselines(w).await;
-}
-
-#[then(regex = r"^node-(\d+)'s incoming fabric slow-down is removed$")]
-async fn then_node_fabric_slow_removed(w: &mut KisekiWorld, node_id: u64) {
-    let guard = cluster(w);
-    let node = guard.node(node_id);
-    let url = node.admin_url("admin/test/fabric/slow-ms/0");
-    let resp = node
-        .http
-        .post(&url)
-        .send()
-        .await
-        .unwrap_or_else(|e| panic!("POST {url}: {e}"));
-    assert!(
-        resp.status().is_success(),
-        "clear fabric slow on node-{node_id}: {}",
-        resp.status(),
-    );
-}
-
 #[given(regex = r"^node-(\d+)'s incoming fabric is denied$")]
 async fn given_node_fabric_deny(w: &mut KisekiWorld, node_id: u64) {
     set_node_fabric_deny(w, node_id, true).await;

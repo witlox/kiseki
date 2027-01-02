@@ -52,6 +52,21 @@ Feature: Control Plane - Tenancy, IAM, policy, placement, federation
     Then the cluster admin sees the approval with its end, and that bucket's namespace, and another cluster admin sees neither
     And retention-hold list shows a hold that the cluster admin sets on the bucket, and the one that a HIPAA tag makes
 
+  # --- Namespaces ---
+
+  # A new namespace and its shards: "Multi-shard namespace-create elects a
+  # raft leader for every shard, distributed across nodes"
+  # (multi-node-raft.feature). That the tags of the tenant count for all its namespaces:
+  # "A tenant has its data compressed, except where HIPAA applies (I-K14)"
+  # there.
+
+  # Not built: a namespace has no affinity policy, and where its shards go does not ask for one.
+  @library @deferred-feature
+  Scenario: The shards of a namespace are placed by its affinity policy
+    Given tenant admin creates namespace "patient-data" under "org-pharma"
+    When the Control Plane processes the request
+    Then the shard is placed on nodes per affinity policy
+
   # --- Federation ---
 
   @library
@@ -67,14 +82,8 @@ Feature: Control Plane - Tenancy, IAM, policy, placement, federation
     And data replication carries ciphertext (no key material)
     And both sites connect to the same tenant KMS per tenant
 
-  # PARKED (audit-emission gap): the step asserting this claim wrote the
-  # audit event itself and then asserted the log was non-empty, so it
-  # passed whether or not any production path emits. No emitter exists:
-  # `kiseki-keymanager` emits only `KeyRotation` and there is no
-  # alerting subsystem in `crates/` at all. The claim is recorded in
-  # `specs/escalations/audit-emission-gap.md` and the step now fails
-  # loudly rather than fabricating. Restore the line when emission lands.
-  @library
+  # Not built: nothing replicates data to another site, and no check asks for this tag.
+  @library @deferred-feature
   Scenario: Data residency enforcement in federation
     Given org "org-pharma" has namespace "swiss-patients" tagged [swiss-residency]
     And the residency policy requires data to stay in Switzerland
@@ -91,14 +100,12 @@ Feature: Control Plane - Tenancy, IAM, policy, placement, federation
 
   # --- Failure paths ---
 
-  @library
-  Scenario: Control plane unavailable - data path continues
-    Given the Control Plane service is down
-    Then existing data path continues (Log, Chunks, Views work with last-known config)
-    And no new tenants can be created
-    And no policy changes take effect
-    And no placement decisions can be made for new shards
-    And the cluster admin is alerted
+  # Without the control plane nothing is made or changed, and reads go on for
+  # seconds only (F-O8 in failure-modes.md; until 2026-12-28 the data path
+  # went on). Checked in crates/kiseki-gateway/tests/rights_made.rs
+  # (nothing_is_made_when_the_rights_are_not_known) and rights_change.rs
+  # (nothing_changes_when_the_rights_are_not_known). Nobody is alerted: there
+  # are no alerts yet.
 
   @library
   Scenario: Quota enforcement during control plane outage

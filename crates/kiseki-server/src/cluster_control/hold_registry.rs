@@ -316,6 +316,10 @@ fn unconfirmed(op: &str, why: &str, reach: Reach) -> Status {
             "not confirmed",
             "Look at `tenant list`: if the name is there, it was made",
         ),
+        Reach::Majority if op == "SetNodeDraining" => (
+            "not confirmed",
+            "Look at `drain status` before you try again",
+        ),
         Reach::Majority if op == "RequestAccess" => (
             "not confirmed",
             "Ask again; the tenant may then see two requests",
@@ -503,6 +507,9 @@ mod tests {
         let said = unconfirmed("CreateOrganization", "no answer", Reach::Majority);
         let look = "Look at `tenant list`: if the name is there, it was made";
         assert!(said.message().ends_with(look), "{said}");
+        let said = unconfirmed("SetNodeDraining", "no answer", Reach::Majority);
+        let advice = "Look at `drain status` before you try again";
+        assert!(said.message().ends_with(advice));
     }
 
     /// ADR-051, `I-C2b`: what a cluster admin is shown is what removal goes by: the holds that

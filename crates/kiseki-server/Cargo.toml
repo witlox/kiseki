@@ -63,7 +63,6 @@ kiseki-chunk-cluster = { workspace = true }
 kiseki-composition = { workspace = true }
 kiseki-view = { workspace = true }
 kiseki-gateway = { workspace = true }
-kiseki-client = { workspace = true }
 kiseki-advisory = { workspace = true }
 kiseki-control = { workspace = true }
 kiseki-proto = { workspace = true }
