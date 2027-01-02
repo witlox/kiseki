@@ -1,12 +1,11 @@
-diff --git a/crates/kiseki-server/src/bin/kiseki_admin.rs b/crates/kiseki-server/src/bin/kiseki_admin.rs
 --- a/crates/kiseki-server/src/bin/kiseki_admin.rs
 +++ b/crates/kiseki-server/src/bin/kiseki_admin.rs
-@@ -2636,7 +2636,7 @@
+@@ -2506,7 +2506,7 @@
              let name = kiseki_transport::roles::unique_cluster_role_id(&leaf, asked.role);
              match call(channel, name.unwrap_or_default()).await {
                  Ok(answer) => return Ok(answer),
--                Err(s) if s.message() == asked.not_leader => {
+-                Err(s) if Some(s.message()) == asked.not_leader => {
 +                Err(s) if s.code() == tonic::Code::Unavailable => {
-                     passed.push(format!("{what} {addr}: {}", asked.not_leader));
+                     passed.push(format!("{what} {addr}: {}", s.message()));
                  }
                  Err(s) => return Err(format!("{what} {addr}: {:?}: {}", s.code(), s.message())),
