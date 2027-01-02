@@ -1510,8 +1510,7 @@ impl InMemoryGateway {
         open_in
             .filter(|ns| *ns == namespace)
             .and_then(|ns| self.compositions.namespace(ns))
-            .filter(|ns| same_tenant(ns.tenant_id, tenant))
-            .is_some()
+            .is_some_and(|ns| same_tenant(ns.tenant_id, tenant))
     }
 
     /// What the object of `upload` is going to be called, if this node has that upload

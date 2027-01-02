@@ -70,8 +70,8 @@ fn no_answer(node: NodeId) -> GatewayError {
     ))
 }
 
-fn open_to_proto(upload: &OpenUpload) -> Option<pb::OpenUpload> {
-    Some(pb::OpenUpload {
+fn open_to_proto(upload: &OpenUpload) -> pb::OpenUpload {
+    pb::OpenUpload {
         upload_id: upload.id.clone(),
         tenant_id: Some(pb::OrgId {
             value: upload.tenant.0.to_string(),
@@ -79,7 +79,7 @@ fn open_to_proto(upload: &OpenUpload) -> Option<pb::OpenUpload> {
         namespace_id: Some(pb::NamespaceId {
             value: upload.namespace.0.to_string(),
         }),
-    })
+    }
 }
 
 fn invalid(what: &str) -> Status {
@@ -164,7 +164,7 @@ impl UploadsElsewhere for AskUploads {
         part_number: u32,
     ) -> Result<LookedAt, GatewayError> {
         let ask = pb::LookAtUploadRequest {
-            upload: open_to_proto(upload),
+            upload: Some(open_to_proto(upload)),
             part_number,
         };
         let told = self.client(node).await?.look_at_upload(ask).await;
@@ -184,7 +184,7 @@ impl UploadsElsewhere for AskUploads {
         part: NewPart,
     ) -> Result<(), GatewayError> {
         let ask = pb::AddPartRequest {
-            upload: open_to_proto(upload),
+            upload: Some(open_to_proto(upload)),
             part_number: part.number,
             chunk_id: Some(pb::ChunkId {
                 value: part.chunk.chunk_id.0.to_vec(),
@@ -211,7 +211,7 @@ impl UploadsElsewhere for AskUploads {
             }),
         };
         let ask = pb::CompleteUploadRequest {
-            upload: open_to_proto(upload),
+            upload: Some(open_to_proto(upload)),
             every_part: listed.is_none(),
             parts: listed.into_iter().flatten().map(part).collect(),
             rights: rights.unwrap_or_default(),
@@ -232,7 +232,7 @@ impl UploadsElsewhere for AskUploads {
 
     async fn abort(&self, node: NodeId, upload: &OpenUpload) -> Result<(), GatewayError> {
         let ask = pb::AbortUploadRequest {
-            upload: open_to_proto(upload),
+            upload: Some(open_to_proto(upload)),
         };
         let told = self.client(node).await?.abort_upload(ask).await;
         told.map(|_| ()).map_err(|e| from_status(node, &e))
