@@ -9,7 +9,7 @@
 //! `kiseki_node_metadata_capacity_bytes{kind=...}` gauge so the cluster
 //! aggregator can derive `cluster_max_files` from the
 //! smallest `soft_limit / per-file metadata footprint`. See
-//! `docs/performance/capacity-planning.md`.
+//! `docs/install/planning.md`.
 
 use std::path::Path;
 

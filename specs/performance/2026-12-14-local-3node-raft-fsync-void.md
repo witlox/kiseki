@@ -148,7 +148,7 @@ the signature of a serialising mutex.
 
 **Both W5 and #226 lever 3 are right about different regimes**, and
 production is the loaded one. Confirms by measurement what
-`docs/performance/roadmap.md` §W5 had concluded by reasoning, and
+`specs/performance/roadmap-2026-06.md` §W5 had concluded by reasoning, and
 quantifies the `composition_record` 13.5 ms binder's mechanism.
 
 Caveat: `one durable append` read 16.122 ms in this run against

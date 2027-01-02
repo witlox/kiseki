@@ -810,7 +810,7 @@ What satisfiability does and does not say:
 
 What exists outside `verification/theorem/` is weaker in specific ways:
 
-- The 24 Anneal units (`verification/inplace_*`) prove per-function
+- The Anneal units (`verification/inplace_*`) prove per-function
   contracts against production MIR. Each supports some lemma; none
   states a clause.
 - The protocol modules (`verification/protocols/`) prove statements over

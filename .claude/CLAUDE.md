@@ -12,7 +12,7 @@ prune it.
 
 | Question | File |
 |---|---|
-| What is the state? | `specs/fidelity/INDEX.md` — the banner |
+| What is the state? | root `CLAUDE.md`; `specs/fidelity/INDEX.md` says where the rest is |
 | What are we doing; what was decided? | `specs/implementation/enforcement-parity.md` |
 | What is known broken? | `specs/escalations/` |
 
@@ -78,7 +78,8 @@ Three test tiers, cascading. Each higher tier includes the lower:
 GitHub Actions mirrors the tiers:
 - `ci.yml` runs Tier 1 on PR + push (merge-blocking).
 - `bdd.yml` runs Tier 2 on push-to-main + nightly (advisory).
-- `release.yml` runs Tier 3 weekly + on `workflow_dispatch` (gates the release).
+- `e2e.yml` runs the end-to-end suite on a push to a branch `e2e/<name>`.
+- `release.yml` runs Tier 3 on `workflow_dispatch`, and then makes the tag and the release.
 
 To mark a unit test as slow so Tier 1 skips it:
 ```rust

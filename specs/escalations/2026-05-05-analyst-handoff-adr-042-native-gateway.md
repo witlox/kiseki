@@ -84,7 +84,7 @@ Most gate-0 hot spots have been addressed at the spec layer. Architect's draft o
 - [x] Invariants are testable (every I-NG* maps to at least one Gherkin step; I-NG count is now 14 invariants — original 10 plus I-NG6a/b/c split + I-NG11 stream cap + I-NG12 fencing + I-NG13 topology version + I-NG14 lease/drain)
 - [x] Assumptions are explicit and falsifiable (20 A-NG entries: original 11 plus A-NG12..A-NG20 added in gate-0 amendments)
 - [x] Failure modes documented with severity (11 F-NG entries: original 7 plus F-NG8 cert revoke / F-NG9 clock skew / F-NG10 proxy mid-fail / F-NG11 replay attack)
-- [x] Cross-context interactions: audit (ADR-009), encryption (ADR-002), discovery (ADR-008), I-L8 honored (ADR-026), durability (docs/operations/durability.md), drain (ADR-035 — I-NG14), CRL (ADR-023 — A-NG17/A-NG19), time invariants (I-T1/I-T2 — A-NG18)
+- [x] Cross-context interactions: audit (ADR-009), encryption (ADR-002), discovery (ADR-008), I-L8 honored (ADR-026), durability (docs/operate/durability.md), drain (ADR-035 — I-NG14), CRL (ADR-023 — A-NG17/A-NG19), time invariants (I-T1/I-T2 — A-NG18)
 - [x] No TODOs / TBD markers in the spec text
 - [x] **In-process gateway floor measurement (graduation gate from A-NG11 amendment)** — measured 2026-05-05 on the workstation host with `kiseki-profile --protocol in-process` (new driver added to `crates/kiseki-profile/src/protocols.rs`).
 

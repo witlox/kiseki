@@ -19,7 +19,7 @@ ADR-027). gRPC is used for inter-process and network boundaries.
 |---|---|---|---|
 | `ControlService` | Rust control plane (kiseki-control) | Rust server, CLI | Management network |
 | `KeyManagerService` | Rust keyserver (kiseki-keymanager) | Rust server | Internal network |
-| `DiscoveryService` | Rust server | Rust client | Data fabric |
+| `GET /cluster/info` (HTTP) | Rust server | Rust client | Management port (ADR-008 rev 2) |
 | `WorkflowAdvisoryService` | Rust server (kiseki-advisory) | Rust client (and any tenant-authorized caller) | Data fabric (separate listener, ADR-021 §1) |
 | `LogService` | Rust server (kiseki-log) | Rust client, gateways | Data fabric |
 | `StorageAdminService` | Rust server (kiseki-server) | Cluster admin, SRE | Management network (ADR-025) |

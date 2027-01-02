@@ -57,7 +57,7 @@ services:
       # we explicitly opt out so e2e tests can scrape /cluster/info,
       # /admin/* and /ui without a token. Production deployments
       # leave both unset and set KISEKI_ADMIN_TOKEN /
-      # KISEKI_CLIENT_TOKEN. See `docs/admin/dashboard.md`.
+      # KISEKI_CLIENT_TOKEN. See `docs/operate/dashboard.md`.
       KISEKI_ADMIN_AUTH_DISABLED: "true"
       KISEKI_CLUSTER_INFO_PUBLIC: "true"
       # F-1 (2026-05-15): buffer composition-store writes + drive a

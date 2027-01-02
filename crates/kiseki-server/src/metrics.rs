@@ -184,7 +184,7 @@ pub struct KisekiMetrics {
     /// node's metadata-role device capacity. `kind` is one of `total`
     /// / `used` / `soft_limit` / `hard_limit` / `small_file_budget`.
     /// The cluster aggregator takes the smallest `kind=soft_limit` of all nodes
-    /// to derive `cluster_max_files` (see `docs/performance/capacity-planning.md`).
+    /// to derive `cluster_max_files` (see `docs/install/planning.md`).
     pub node_metadata_capacity_bytes: IntGaugeVec,
     /// Of the shards that this node leads, how many have their inline threshold for which
     /// reason (`I-SF2`, `I-SF7`).

@@ -135,6 +135,6 @@ landed:
    correctness contract is preserved by `fsync_barrier()`'s
    tri-state — no behavior change when env vars unset.
 
-But **§W6 in `docs/performance/roadmap.md` needs the predicted-vs-
+But **§W6 in `specs/performance/roadmap-2026-06.md` needs the predicted-vs-
 measured table prepended** and the "8 → 3 ms" predictions deleted.
 That's the next commit on this branch / a separate doc PR.

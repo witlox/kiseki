@@ -7,7 +7,7 @@
 //! resolved path against the prior path. If they differ AND a
 //! non-empty fjall keyspace exists at the prior path, the boot
 //! refuses (I-CP-Move) — the operator must run
-//! `kiseki-admin storage migrate` first.
+//! The operator moves the store first.
 //!
 //! Acceptance criteria covered:
 //!   - Q23 / N-2: pointer file is written atomically (tmp + rename),
@@ -92,7 +92,7 @@ pub enum TierMatchOutcome {
     /// Prior path differs from the new resolved path, AND a
     /// non-empty fjall keyspace still exists at the prior path.
     /// I-CP-Move trips: REFUSE TO OPEN. The operator must run
-    /// `kiseki-admin storage migrate` (§D8) before retrying.
+    /// Move the store before retrying.
     RefuseMove {
         tier: FjallStoreTier,
         prior: PathBuf,

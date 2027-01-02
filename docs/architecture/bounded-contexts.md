@@ -10,8 +10,8 @@ Invariant rows are paraphrases.
 [`specs/invariants.md`](https://github.com/witlox/kiseki/blob/main/specs/invariants.md)
 is authoritative, and the lemma index of
 [The Correctness Theorem](theorem.md) assigns each invariant its role:
-lemma, corollary or obligation. The rows state what is required. Known
-gaps between these rules and the shipped code are tracked in
+lemma, corollary or obligation. The rows state what is required. What is known
+to be broken is in
 [`specs/escalations/`](https://github.com/witlox/kiseki/tree/main/specs/escalations).
 
 Workflow Advisory is cross-cutting, not a context; it is described in
@@ -172,12 +172,10 @@ clients on that protocol; restart and reconnect recover.
 **Crate**: `kiseki-client`
 
 **Purpose**: Client library in the workload process. Expose POSIX
-(FUSE) and the native API, detect access patterns, select the transport
-(CXI, then verbs, then TCP), and cache. See
+(FUSE) and the native API over TCP, and cache. See
 [Client-Side Cache](client-cache.md).
 
-**Key entities**: Native client instance, FUSE mount, Transport
-selector.
+**Key entities**: Native client instance, FUSE mount.
 
 **Trust boundary**: Runs on tenant compute, inside the tenant's client
 domain (theorem D11). It seals nothing: the server seals every write.
@@ -234,14 +232,12 @@ own in a HashiCorp Vault they are only one half, and that key opens the other.
 | I-K6 | Key rotation does not lose access to old data until explicit cutover |
 | I-K7 | Authenticated encryption everywhere |
 | I-K8 | Keys are never logged, printed, transmitted in the clear, or stored in config files |
-| I-K10 | Chunk IDs are a per-tenant HMAC by default; the plain hash only for tenants that opt in to cross-tenant dedup |
+| I-K10 | Chunk IDs are a per-tenant HMAC by default; the plain hash only for tenants that opt in to cross-tenant dedup (no tenant can: that is not built) |
 | I-K16 | The provider abstraction is opaque to callers |
 | I-K17 | Wrap and unwrap bind the wrapped object's ID as AAD |
 
 Crypto-shred makes the tenant's objects unreadable to everyone, Kiseki
-included. The one exception is a chunk shared through opt-in
-cross-tenant dedup that another tenant still references (theorem C2,
-D12 (b)). Losing the tenant KMS is indistinguishable from crypto-shred
+included (theorem C2). Losing the tenant KMS is indistinguishable from crypto-shred
 (theorem C3, I-K11).
 
 **Failure domain**: KMS unavailability blocks new encrypt and decrypt
@@ -254,12 +250,13 @@ operations. This context must be as available as the Log (I-K12).
 **Crate**: `kiseki-control`
 
 **Purpose**: Declarative API for tenancy, IAM, policy, placement,
-discovery, compliance tagging and federation. Manages cluster-level and
+discovery and compliance tagging. Manages cluster-level and
 tenant-level configuration. Its state, including the namespace shard map
 (I-L15), is a Raft log of its own (theorem D5b).
 
-**Key entities**: Organization, Project, Workload, Cluster admin, Tenant
-admin, Flavor, Compliance regime tag, Retention hold, Federation peer.
+**Key entities**: Organization, Cluster admin, Tenant admin, Flavor,
+Compliance regime tag, Retention hold. Projects, workloads and federation
+peers are in the domain model and not built.
 
 **Key invariants**:
 
@@ -288,7 +285,8 @@ configuration.
 
 **Purpose**: Carry workflow hints from clients to storage, and
 caller-scoped telemetry from storage back to clients. Route advisory
-signals to the context best able to act on them (ADR-020).
+signals to the context best able to act on them (ADR-020). Hints are counted and
+answered; nothing acts on one yet.
 
 **Key entities**: Workflow, Phase, Hint, Advisory channel, Hint budget.
 

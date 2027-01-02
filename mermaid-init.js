@@ -10,7 +10,7 @@
 //
 // DIAGRAM COLOUR LANGUAGE — keep this consistent across every figure so a
 // reader learns it once. Apply with `classDef` + `class` in the diagram (see
-// docs/operations/durability.md for a worked example):
+// docs/operate/durability.md for a worked example):
 //
 //   data     teal    chunks, fragments, the bytes being stored
 //   meta     amber   delta log, compositions, the ordering spine

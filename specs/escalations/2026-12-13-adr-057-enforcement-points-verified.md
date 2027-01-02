@@ -149,7 +149,7 @@ in full, it is deliberate and self-documenting: it parses the tenant id,
 emits `crypto_shred_force_override_event`, and returns a message stating
 *"crypto-shred audit event recorded for tenant X; **tenant-side KMS
 destruction is the authoritative step** (see
-docs/admin/key-management.md)"*. For an **external**-KMS tenant that is
+docs/secure/keys.md)"*. For an **external**-KMS tenant that is
 the correct division of labour.
 
 The gap is that **it never branches on provider type.** Every tenant is

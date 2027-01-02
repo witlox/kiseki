@@ -134,5 +134,5 @@ profile, only to functionally test. That is the methodology hole.
 The fix is to make **multi-node profiling** a routine local capability
 (Step 1) and to require **flame-graph evidence** as the gate on every
 perf claim (Step 4 / Step 5). The work is grouped under the existing
-[`docs/performance/roadmap.md`](../../docs/performance/roadmap.md)
+[`specs/performance/roadmap-2026-06.md`](../performance/roadmap-2026-06.md)
 priorities; this finding feeds back into how we pick the next item there.

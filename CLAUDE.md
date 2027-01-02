@@ -56,10 +56,10 @@ Details: `docs/architecture/formal-verification.md`, `verification/README.md`.
 
 | What | How many | Command |
 |---|---|---|
-| Tier 1, fast | 5,878 tests and 129 smoke scenarios (2027-01-02) | `make` |
+| Tier 1, fast | 5,919 tests and 129 smoke scenarios (2027-01-02) | `make` |
 | Slow tests | 88 marked `slow:` or for measuring | `cargo nextest run --profile slow --run-ignored=only` |
-| All scenarios | 403 run, all pass (CI run 53254756983, 2027-01-02); 100 more do not run (99 `@deferred-feature`, specified and not built; 1 `@e2e-deferred`) | `gh workflow run bdd.yml --ref <branch>`, about 45 minutes |
-| End to end | 18 Python files over docker compose | `make e2e`, or push a branch `e2e/<name>`. On GitHub 2027-01-02 (run 53219045633): 67 passed, 7 skipped. Six of those need a mount by a real kernel or a FUSE mount under load, which only a developer machine has; last run there 2026-12-16, where #375 failed (an NFSv4.1 write that hangs) |
+| All scenarios | 404 run, all pass (CI run 53263847564, 2027-01-02); 112 more do not run (111 `@deferred-feature`, specified and not built; 1 `@e2e-deferred`) | `gh workflow run bdd.yml --ref <branch>`, about 45 minutes |
+| End to end | 18 Python files over docker compose | `make e2e`, or push a branch `e2e/<name>`. On GitHub 2027-01-02 (run 53263848041): 67 passed, 6 skipped. Six of those need a mount by a real kernel or a FUSE mount under load, which only a developer machine has; last run there 2026-12-16, where #375 failed (an NFSv4.1 write that hangs) |
 
 - Most scenarios that matter start real `kiseki-server` processes, up to
   seven, through `ClusterHarness`. Some older step files still use stores in memory.
@@ -81,9 +81,8 @@ europe-west1. Not run since 2026-05. See `docs/performance/README.md`.
 - Core: Rust (22 production crates + `kiseki-acceptance` & `kiseki-profile` test crates)
 - Boundary: gRPC / protobuf (service definitions in `specs/architecture/proto/kiseki/v1/`)
 - Client bindings: Rust native + C FFI (`kiseki-client/include/kiseki_client.h`),
-  Python via PyO3 (`kiseki-client/src/python.rs`, `python` feature). A **C++
-  wrapper is planned, not written** — ADR-043 §D5 names it as a cdylib
-  consumer; the tree contains no `.cpp`/`.hpp` and no `cxx` dependency.
+  Python via PyO3 (`kiseki-client/src/python.rs`, `python` feature). For C++ the
+  header has a small class `kiseki::Client` around the C functions.
 - Crypto: aws-lc-rs, AES-256-GCM, HKDF-SHA256. **FIPS is opt-in and off by
   default** — `kiseki-crypto`'s `fips` feature (`default = []`) gates
   `aws-lc-rs/fips`, nothing in the workspace enables it, and CI only

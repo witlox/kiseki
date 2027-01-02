@@ -41,7 +41,7 @@ requires `Authorization: Bearer <KISEKI_ADMIN_TOKEN>` by default;
 `KISEKI_CLIENT_TOKEN` is recognised on `/cluster/info` only — the
 two-tier ACL is the smallest viable shape that lets CLI clients
 bootstrap topology without granting them admin powers. Operator
-guidance is in `docs/admin/dashboard.md` §"Authenticating to the
+guidance is in `docs/operate/dashboard.md` §"Authenticating to the
 admin tier".
 
 **Still deferred**: SAN-based binding (so the token carries a
@@ -91,7 +91,7 @@ path are in place. Repair-queue still lives behind
 tenant-side KMS destruction remains the authoritative step (ADR-014
 §K11 — KMS loss = data loss). The CLI prompts the operator to retype
 the tenant id unless `--yes` is passed. See
-`docs/admin/key-management.md` § "Operator CLI" for the runbook.
+`docs/secure/keys.md` § "Operator CLI" for the runbook.
 
 ### 5. Multi-node `kiseki-admin config show --all` quality of life
 

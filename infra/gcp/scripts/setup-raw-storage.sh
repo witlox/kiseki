@@ -155,7 +155,7 @@ Recommended for production: leave one fast device out of the pool, make a file
 system on it, and mount it at KISEKI_DATA_DIR (${meta_dir}).
 
 See specs/architecture/adr/030-dynamic-small-file-placement.md and
-docs/performance/capacity-planning.md.
+docs/install/planning.md.
 ==========================================================================
 WARNING
 else
@@ -279,7 +279,7 @@ Environment=KISEKI_ALLOW_PLAINTEXT_NFS=true
 # admin/client tokens should leave this off.
 Environment=KISEKI_CLUSTER_INFO_PUBLIC=true
 
-# Closes #56: kiseki-admin hits /ui/api/cluster which is admin-gated.
+# Closes #56: kiseki-admin hits /admin/cluster which is admin-gated.
 # Without this, kiseki-admin status reported `Nodes: 0/0` against a
 # healthy cluster because the 401 body parsed as zero counts. Mirrors
 # the local docker-compose.3node.yml `KISEKI_ADMIN_AUTH_DISABLED:
@@ -301,7 +301,7 @@ Environment=KISEKI_ADMIN_AUTH_DISABLED=true
 #     100 ms when unset); set it explicitly so per-knob tuning is
 #     visible in the systemd unit.
 # 100 ms = 1 minor election timeout = the same cadence ADR-022 §4
-# uses for the loss-window analysis in docs/operations/durability.md.
+# uses for the loss-window analysis in docs/operate/durability.md.
 Environment=KISEKI_RAFT_FLUSH_INTERVAL_MS=100
 Environment=KISEKI_COMPOSITION_FLUSH_INTERVAL_MS=100
 Environment=KISEKI_CHUNK_FLUSH_INTERVAL_MS=100

@@ -1,0 +1,34 @@
+# systemd unit of a keyserver. Steps: docs/install/keyservers.md
+#
+#   install -m 0644 kiseki-keyserver.service /etc/systemd/system/
+#   install -m 0600 keyserver.env /etc/kiseki/keyserver.env           (then edit it)
+
+[Unit]
+Description=Kiseki keyserver
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=kiseki-keys
+Group=kiseki-keys
+ExecStart=/usr/local/bin/kiseki-keyserver
+EnvironmentFile=/etc/kiseki/keyserver.env
+# It ends cleanly by SIGINT only.
+KillSignal=SIGINT
+Restart=on-failure
+RestartSec=5
+
+# The production profile does not start if it cannot lock the memory that holds keys.
+LimitMEMLOCK=infinity
+LimitCORE=0
+LimitNOFILE=65536
+
+NoNewPrivileges=yes
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/kiseki-keyserver
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

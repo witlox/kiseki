@@ -20,7 +20,7 @@ superseded by the 2026-06-01 GCP passes).
 - [`2026-05-29-adr047-committer-redesign.md`](2026-05-29-adr047-committer-redesign.md) — the design this analysis concludes is the load-bearing lever and simultaneously not buildable as specified.
 - [`../performance/2026-06-10-gcp-p123-validation.md`](../performance/2026-06-10-gcp-p123-validation.md) — latest measured snapshot (PUT ceiling 22.3k, GET 296.8k).
 - [`../../docs/performance/targets.md`](../../docs/performance/targets.md) §360k-retraction — the audited budget (100–200k conditional).
-- [`../../docs/performance/roadmap.md`](../../docs/performance/roadmap.md) — live gap+plan layer (overtaken; see §5).
+- [`../../specs/performance/roadmap-2026-06.md`](../performance/roadmap-2026-06.md) — live gap+plan layer (overtaken; see §5).
 - [`../../specs/architecture/adr/042-native-gateway-data-service.md`](../../specs/architecture/adr/042-native-gateway-data-service.md) §14 — the per-binding budget the architecture actually commits to.
 
 ---

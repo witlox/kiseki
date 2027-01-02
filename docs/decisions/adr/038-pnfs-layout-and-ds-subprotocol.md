@@ -467,6 +467,9 @@ bypasses MDS-side advisory budgets (ADR-021).
 follow-up ADR-039 or extension to ADR-021 §7 will add per-DS,
 per-tenant token buckets before any multi-tenant production use.
 
+*As built (2027-01-02): neither the limit nor this check exists (#560). The data server of pNFS
+serves the bootstrap tenant only, so no other tenant can flood it yet.*
+
 A startup check enforces this: kiseki-server refuses to start with
 `pnfs.enabled = true` AND `tenant_count > 1` AND
 `ds_rate_limit_enabled = false` (default). Single-tenant deployments

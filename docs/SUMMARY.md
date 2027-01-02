@@ -2,69 +2,76 @@
 
 [Introduction](README.md)
 
----
+# Install
 
-# User Guide
+- [Try It on One Machine](install/try-it.md)
+- [Plan a Cluster](install/planning.md)
+- [Certificates and Roles](install/certificates.md)
+- [Keyservers](install/keyservers.md)
+- [Storage Nodes](install/storage-nodes.md)
+- [First Tenant, Bucket and Rights](install/first-tenant.md)
 
-- [Getting Started](guide/getting-started.md)
-- [S3 API](guide/s3-api.md)
-- [NFS Access](guide/nfs-access.md)
-- [FUSE Mount](guide/fuse-mount.md)
-- [Python SDK](guide/python-sdk.md)
-- [Client Cache & Staging](guide/client-cache.md)
+# Connect Clients
 
-# Administration
+- [S3](clients/s3.md)
+- [NFS](clients/nfs.md)
+- [FUSE Mount](clients/fuse-mount.md)
+- [Client Cache and Staging](clients/client-cache.md)
+- [Python and C](clients/python-and-c.md)
 
-- [Deployment](admin/deployment.md)
-- [Configuration Reference](admin/configuration.md)
-- [Cluster Management](admin/cluster-management.md)
-- [Web page](admin/dashboard.md)
-- [Backup & Recovery](admin/backup-recovery.md)
-- [Monitoring & Observability](admin/monitoring.md)
-- [Key Management](admin/key-management.md)
+# Operate
 
-# Architecture
+- [Monitoring and Alerts](operate/monitoring.md)
+- [Web page](operate/dashboard.md)
+- [Nodes](operate/nodes.md)
+- [Disks and Pools](operate/disks.md)
+- [Shards](operate/shards.md)
+- [Maintenance and Limits](operate/maintenance-and-limits.md)
+- [Upgrades](operate/upgrades.md)
+- [Backup](operate/backup.md)
+- [Durability](operate/durability.md)
+- [Tuning](operate/tuning.md)
+- [Troubleshooting](operate/troubleshooting.md)
 
-- [System Overview](architecture/overview.md)
-- [Bounded Contexts](architecture/bounded-contexts.md)
-- [The Correctness Theorem](architecture/theorem.md)
-- [Data Flow](architecture/data-flow.md)
-- [Write Durability](architecture/write-durability.md)
-- [Encryption Model](architecture/encryption.md)
-- [Raft Consensus](architecture/raft.md)
-- [Transport Layer](architecture/transports.md)
-- [Client-Side Cache (ADR-031)](architecture/client-cache.md)
-- [Formal Verification (Lean 4)](architecture/formal-verification.md)
+# Secure
 
-# Security
+- [Security Model](secure/model.md)
+- [Authentication](secure/authentication.md)
+- [Identities and Rights in a Tenant](secure/identities-and-rights.md)
+- [Tenant Isolation](secure/tenant-isolation.md)
+- [Keys](secure/keys.md)
+- [A Tenant's Own Key](secure/tenants-own-key.md)
+- [Retention and Deleting a Tenant](secure/retention-and-shred.md)
+- [Audit Records](secure/audit.md)
 
-- [Security Model](security/model.md)
-- [Authentication](security/authentication.md)
-- [Tenant Isolation](security/tenant-isolation.md)
+# Develop
 
-# Operations
+- [Build and Test](develop/build-and-test.md)
+- [gRPC Services](develop/grpc.md)
+- [Architecture](architecture/overview.md)
+  - [Bounded Contexts](architecture/bounded-contexts.md)
+  - [The Correctness Theorem](architecture/theorem.md)
+  - [Data Flow](architecture/data-flow.md)
+  - [Write Durability](architecture/write-durability.md)
+  - [Encryption Model](architecture/encryption.md)
+  - [Raft Consensus](architecture/raft.md)
+  - [Transport Layer](architecture/transports.md)
+  - [Client-Side Cache (ADR-031)](architecture/client-cache.md)
+  - [Formal Verification (Lean 4)](architecture/formal-verification.md)
+  - [Write Durability Stack (operational)](architecture/write-durability-stack.md)
 
-- [Troubleshooting](operations/troubleshooting.md)
-- [Performance Tuning](operations/performance.md)
+# Performance
+
 - [Performance Benchmarks](performance/README.md)
-  - [Theoretical Ceiling](performance/theoretical-ceiling.md)
-  - [Performance Targets](performance/targets.md)
-  - [Perf Capacity Planning](performance/capacity-planning.md)
-  - [Performance Roadmap](performance/roadmap.md)
-  - [Competitive Targets — kiseki vs the field](performance/competitive-targets.md)
-  - [Optimization Backlog](performance/optimization-backlog.md)
-  - [Manual Perf-Phase Runbook](performance/manual-phase-runbook.md)
-- [Durability & Data-Loss Windows](operations/durability.md)
-- [Write Durability Stack (operational)](operations/write-durability-stack.md)
-- [Capacity Planning](operations/capacity.md)
-- [ADR-049 Migration Runbook](operations/adr-049-migration-runbook.md)
+- [Theoretical Ceiling](performance/theoretical-ceiling.md)
+- [Performance Targets](performance/targets.md)
 
-# API Reference
+# Reference
 
-- [gRPC Services](api/grpc.md)
-- [REST & Admin API](api/rest.md)
-- [CLI Reference](api/cli.md)
-- [Environment Variables](api/environment.md)
+- [Settings](reference/settings.md)
+- [Command Line](reference/cli.md)
+- [REST and Admin API](reference/rest.md)
+- [Release Notes](reference/release-notes.md)
 
 # Decisions
 

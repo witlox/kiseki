@@ -49,7 +49,7 @@ pub struct Envelope {
 /// #155: `#[tracing::instrument]` was dropped from this signature —
 /// per-call span allocation + field formatting is measurable on the
 /// hot path even when the subscriber filters DEBUG out (S10/S11 in
-/// `docs/performance/optimization-backlog.md`). The internal
+/// `specs/performance/optimization-backlog-2026-05.md`). The internal
 /// `tracing::warn!` calls below are kept; they only fire on error.
 pub fn seal_envelope(
     aead_ctx: &Aead,

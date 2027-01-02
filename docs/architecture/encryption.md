@@ -10,10 +10,9 @@ nothing observable depends on that tenant's plaintext, beyond the
 declared declassification of D12. Crypto-shred is corollary C2 of the
 same clause.
 
-This page states the required design. Whether the shipped system meets
-it is tracked in
-[`specs/escalations/`](https://github.com/witlox/kiseki/tree/main/specs/escalations)
-and `specs/implementation/enforcement-parity.md`.
+What an operator and a tenant's admin do with the keys is in
+[Keys](../secure/keys.md) and [A tenant's own key](../secure/tenants-own-key.md); what is protected against whom
+in the [security model](../secure/model.md).
 
 ---
 
@@ -23,7 +22,7 @@ and `specs/implementation/enforcement-parity.md`.
 ┌──────────────────────────────────────────────────────┐
 │               Tenant layer (access)                  │
 │                                                      │
-│  Tenant KEK (controlled by the tenant admin)         │
+│  Tenant KEK (destroyed by the tenant's admin)        │
 │  wraps each object secret and the tenant root        │
 │                                                      │
 │  Destroying the tenant KEK = crypto-shred            │
@@ -54,8 +53,8 @@ derived.
 
 **Tenant layer.** The tenant KEK wraps each object secret and the tenant
 root. It encrypts no data, so there is no double encryption (ADR-002).
-The tenant admin controls the tenant KEK through the tenant KMS
-(ADR-028).
+The cluster's keyservers keep it. With [a key of its own](../secure/tenants-own-key.md) the
+tenant holds one half of it (ADR-028).
 
 ---
 
@@ -82,12 +81,9 @@ per epoch. It never sees object IDs or object secrets (I-K12, ADR-007).
 | Chunk, including inline content below the ADR-030 threshold | The chunk ID (I-K10) | A convergent keyed hash of the chunk's plaintext, domain-separated from the chunk ID. Every writer of the same content reaches the same secret, which dedup needs (ADR-044) |
 | Delta payload (names, attributes, inline data) | A random 128-bit ID drawn at seal time | 32 random bytes drawn at seal time (I-K7) |
 
-For a chunk, the secret's key is scoped by the tenant's dedup policy.
-Under the default per-tenant policy it is derived from the tenant root.
-Under the opt-in cross-tenant policy it is a fixed public scope, so
-anyone holding a candidate plaintext can compute the secret. That is
-exactly the confirmation D12 (b) declassifies for opted-in tenants
-(ADR-003 Rev 2, `A-K4`).
+For a chunk, the secret's key is derived from the tenant root. The design also has an opt-in
+policy under which tenants share equal chunks (ADR-003 Rev 2, `A-K4`). **It is not built**: every
+tenant has the per-tenant policy, and no command changes that.
 
 The **tenant root** is 32 random bytes generated at tenant creation and
 stored only wrapped under the tenant KEK. The tenant's dedup key and its
@@ -105,9 +101,6 @@ with the `object_id` bound as AAD (I-K17):
   reference in that tenant's delta. It is not in the chunk envelope.
   Replication, the composition base, snapshots and views copy it as an
   opaque blob and never unwrap it.
-- **Dedup hit.** When a second tenant writes content that is already
-  stored, it attaches its own wrapping of the same secret to its own
-  reference. It needs no other tenant's KEK (I-T1).
 
 ---
 
@@ -148,22 +141,11 @@ authenticated metadata (see the glossary entry *Envelope*).
 
 ## Chunk ID derivation
 
-| Dedup policy | Chunk ID | Cross-tenant dedup |
-|---|---|---|
-| Per-tenant (**default**) | Keyed hash of the plaintext under the tenant's dedup key | No |
-| Cross-tenant (tenant opt-in) | Plain hash of the plaintext | Yes |
+A chunk's ID is a keyed hash of its plaintext under the tenant's dedup key (I-K10, I-X2): keyed BLAKE3 by default,
+HMAC-SHA256 under the FIPS hash profile (ADR-044). Both have 32 bytes.
 
-This is I-K10 and I-X2. ADR-044 defines two hash profiles. By default
-the keyed hash is keyed BLAKE3 and the plain hash is BLAKE3. The FIPS
-profile uses HMAC-SHA256 and SHA-256 instead. Both produce 32-byte IDs.
-
-Under the default policy, a chunk ID reveals nothing across tenants.
-Within one tenant, equal chunks still have equal IDs, which D12 (c)
-declassifies. A tenant that opts in to cross-tenant dedup accepts that
-its chunk IDs let anyone holding a candidate plaintext confirm that it
-is stored (D12 (b), `A-K4`). Changing a tenant's policy changes every
-chunk ID, so it requires re-ingestion or a background migration
-(`A-K3`).
+So an ID reveals nothing across tenants. Within one tenant, equal chunks have equal IDs, which the theorem
+declassifies (D12 (c)).
 
 ---
 
@@ -189,33 +171,15 @@ content: names, attributes and chunk plaintext.
 
 ## Key rotation
 
-Key rotation is epoch-based (I-K6):
+**The system master key** can be rotated (I-K6). A rotation makes a new epoch, and new data is sealed
+under it. Old data keeps its epoch, and stays readable. Nothing is sealed again by itself: a cluster admin
+retires old epochs, the storage nodes seal anew what is under them, and only then can the old
+keys be destroyed ([how](../secure/keys.md#retiring-old-epochs)). To seal a chunk again takes its object secret, so a node
+does it while it has the tenant's key. Where the tenant's provider does not answer, the chunk stays on its old epoch, and the
+old key stays too.
 
-1. The admin triggers rotation, at system or tenant level.
-2. A new epoch is created with fresh key material.
-3. New data is sealed under the current epoch.
-4. Old data keeps its epoch until background re-encryption migrates it.
-   Two epochs coexist during the rotation window.
-5. Full re-encryption is available as an explicit admin action for
-   key-compromise incidents.
-
-Under ADR-003 Rev 2, the two kinds of rotation differ:
-
-- **Master-key rotation.** Re-encrypting an object needs its object
-  secret, so it runs in a component acting for a tenant that references
-  the object (consistent with I-T4). If an object's tenant KMS is
-  unreachable, the object stays on the old epoch, and the old master
-  key is kept until the last such object has migrated. A cutover forced
-  earlier makes those objects unreadable, and the admin action must
-  report which ones.
-- **Tenant KEK rotation.** This re-wraps the 32-byte object secrets and
-  the tenant root, never data. It is background and audited. The
-  provider switch is atomic after 100% re-wrap (I-K20).
-
-The tenant root is stable across KEK rotation, so dedup continues.
-Rotation therefore does not recover from a captured tenant root.
-Recovery from that is a new root, which ends dedup with the tenant's
-existing chunks (ADR-003 Rev 2, Consequences).
+**A tenant's key cannot be rotated.** The design re-wraps the object secrets and the tenant root (I-K20); that is
+[not built](../secure/keys.md#rotation-of-a-tenants-key).
 
 ---
 
@@ -224,36 +188,17 @@ existing chunks (ADR-003 Rev 2, Consequences).
 Destroying the tenant KEK renders the tenant's data unreadable (I-K5,
 corollary C2):
 
-```
-1. Set a retention hold, if compliance requires one (I-C2b)
-2. Destroy the tenant KEK at the tenant KMS
-3. Every object secret wrapped under that KEK becomes unopenable,
-   so no DEK for those objects can be derived
-4. Chunk ciphertext stays on disk, system-encrypted, until GC
-5. Physical GC runs separately, when refcount = 0 and no retention
-   hold is active
-```
+1. If compliance requires it, a hold is set on the tenant's buckets.
+2. The tenant's key is destroyed on the keyservers.
+3. No object secret that was wrapped under it can be opened, so no DEK of these objects can be derived.
 
-- An object that only this tenant references becomes unreadable to
-  everyone, Kiseki included. That covers every delta payload and every
-  chunk of a tenant on the default per-tenant dedup.
-- **Exception:** an opt-in cross-tenant chunk that another tenant still
-  references stays readable through that tenant's own wrapping. Its
-  content is that tenant's data too (D12 (b)).
-- **Ordering contract (I-C2b):** set the hold, then crypto-shred, then
-  let the hold expire; only then is the chunk GC-eligible. This prevents
-  a race with GC.
-- **Propagation (ADR-011, I-K15).** Cached tenant key material expires
-  within the tenant's cache TTL: between 5 s and 300 s, default 60 s.
-  The shred also broadcasts an active invalidation. The same TTL governs
-  unwrapped object secrets, DEKs derived from them, and the unwrapped
-  tenant root (ADR-003 Rev 2).
-- **Client caches (I-CC12).** A periodic key health check detects
-  `KEK_DESTROYED`, by default every 30 s, and wipes the tenant's cached
-  plaintext. Maximum detection latency is
-  the larger of `key_health_interval` and `max_disconnect_seconds`: a
-  client that is cut off learns of nothing until the latter. Clause (N)'s
-  shred line holds after the larger of the I-K15 and I-CC12 bounds.
+- Every delta payload and every chunk of the tenant becomes unreadable to everyone, Kiseki included.
+- **Order (I-C2b).** A shred is refused while the tenant has data that must be retained and is under no hold.
+- **How fast (ADR-011, I-K15).** A node keeps a tenant's keys, and what was opened with them, for 60 s by default and
+  300 s at most. Nobody tells the nodes of a shred: they notice when they ask for the key again.
+- **Client caches (I-CC12).** A mount asks every 30 s whether the key still exists, and wipes what it has when it does not. One that is
+  cut off wipes it after 300 s without an answer. Clause (N)'s shred line holds after the larger of these bounds.
+- **The space is not given back.** The ciphertext stays on the disks ([what a shred does not reach](../secure/retention-and-shred.md#crypto-shred)).
 
 Losing a tenant KMS without backups is indistinguishable from a
 crypto-shred (corollary C3). Kiseki provides no system-side escrow
@@ -277,7 +222,7 @@ A tenant's keys come from one of two places, chosen before its first key is made
 - **Validated before use.** One node wraps and opens the share, another one opens
   it, and then the tenant's admin puts the key into force (I-K18).
 - KMIP, PKCS#11 and the key services of clouds are not built. How to set it up:
-  [Key management](../admin/key-management.md#external-kms-providers-adr-028).
+  [A tenant's own key](../secure/tenants-own-key.md).
 - **Internal provider trade-off.** Internal mode does not give the full
   two-layer guarantee of ADR-002. An operator with access to both the
   system key manager and the tenant key store has full access (I-K19).
@@ -287,25 +232,9 @@ A tenant's keys come from one of two places, chosen before its first key is made
 
 ## FIPS
 
-Assumption `A-R1` makes FIPS a deployment-profile requirement: a
-regulated deployment (HIPAA safe harbor and similar) runs the FIPS
-profile, and the default BLAKE3 profile carries no FIPS compliance
-claim. Both profiles satisfy the theorem's Ax-C. The
-cryptographic backend is `aws-lc-rs`, which offers a validated module
-for:
-
-- AES-256-GCM authenticated encryption;
-- HKDF-SHA256 key derivation;
-- SHA-256 and HMAC-SHA256 (the FIPS hash profile for chunk IDs and
-  chunk secrets).
-
-BLAKE3, the default hash profile (ADR-044 rev 2), is not a
-FIPS-approved primitive. A FIPS deployment uses the SHA-256 profile. The
-system encryption layer stays on the FIPS module whichever tenant KMS
-provider is chosen (ADR-028, Security Considerations).
-
-> **Implementation note (unverified against code).** FIPS mode is a
-> build option that is off by default.
+**The released programs are not FIPS builds**, and no FIPS build is tested. `kiseki-crypto` has a feature `fips` that takes the
+validated module of `aws-lc-rs`. Nothing turns it on. Even then the default hash for chunk IDs, BLAKE3, is not an approved
+primitive; the profile with SHA-256 would be needed (ADR-044 rev 2, assumption `A-R1`).
 
 ---
 

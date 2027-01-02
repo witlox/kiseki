@@ -1289,7 +1289,7 @@ fn parse_globals(args: &[String]) -> (String, bool, usize) {
 /// Said for `backup` and `snapshot`: who types them counts on a copy of the data.
 const NO_BACKUP: &str =
     "Kiseki has no backup of a cluster's data yet. What protects the data, and \
-                         how to copy it out, is in docs/admin/backup-recovery.md";
+                         how to copy it out, is in docs/operate/backup.md";
 
 /// Parse the subcommand and its options from remaining args.
 fn parse_subcommand(args: &[String], start: usize) -> Result<Command, String> {
@@ -4213,7 +4213,7 @@ mod tests {
         ] {
             let why = parse(words).err().expect("refused");
             assert!(why.contains("no backup"), "{words:?}: {why}");
-            assert!(why.contains("docs/admin/backup-recovery.md"), "{why}");
+            assert!(why.contains("docs/operate/backup.md"), "{why}");
         }
     }
 

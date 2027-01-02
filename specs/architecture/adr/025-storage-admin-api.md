@@ -114,7 +114,6 @@ Lower levels inherit from higher, can only narrow (not broaden).
 | `quota.capacity_bytes` | SetQuota | Tenant capacity ceiling |
 | `quota.iops` | SetQuota | IOPS limit |
 | `quota.metadata_ops_per_sec` | SetQuota | Metadata op rate limit |
-| `dedup_policy` | CreateOrganization | Cross-tenant vs isolated dedup |
 | `compliance_tags` | SetComplianceTags | Regulatory constraints |
 
 #### Per-workload tuning (via ControlService + Advisory)

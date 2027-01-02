@@ -24,7 +24,7 @@ reusing any number from the first pass.
   — independent mechanism for the same "cluster is idle" observation.
 - `specs/architecture/adr/046-write-coalescing-batched-commit.md` §4
   (line 54) / §L1 (line 108) — the depth-gate rule, in a **REJECTED** ADR.
-- `docs/operations/durability.md:253-259`, `:427` — the recommendation and
+- `docs/operate/durability.md:253-259`, `:427` — the recommendation and
   loss-window claim contradicted below.
 - **ADR-049 rev 6 §D4.6** (2026-12-14) — the amendment answering asks 3,
   4 and 6: durability cadence becomes a `TierPolicy` dimension, the raw
@@ -66,7 +66,7 @@ Three places set it on multi-node clusters:
 | `docker-compose.3node.yml` (×4) | 100 | 3 |
 | `crates/kiseki-profile/src/harness.rs:861` | 100 | `--nodes N` |
 
-And `docs/operations/durability.md:259` recommends it **specifically for
+And `docs/operate/durability.md:259` recommends it **specifically for
 multi-node**:
 
 > | Recommended for production | `100` (multi-node Raft re-replicates the
@@ -263,7 +263,7 @@ layers that should own the number:
 |---|---|
 | ADR-047 (owns the ack contract) | **no cadence value at all** — zero occurrences |
 | ADR-047 rev-2 §O4 / I-L5 | specifies the durability *point* (page cache on `min_acks`), never the window that sizes it |
-| `docs/operations/durability.md:185` | "Recommended for production: default (`100` ms)" — no loss budget computed |
+| `docs/operate/durability.md:185` | "Recommended for production: default (`100` ms)" — no loss budget computed |
 | `raft_shard_store.rs:194` | "matches the other two knobs" |
 
 So three knobs sit at 100 ms by mutual reference, none anchored to a
@@ -537,7 +537,7 @@ before attributing the gap.
    Either wire it into the `RaftShardStore`/`OpenRaftLogStore` path, or make
    it a hard error / loud warning when set with `raft_peers.len() > 1`.
    Silently discarding a durability knob is the worst of the three.
-2. **Fix `docs/operations/durability.md:253-259` and `:427`** regardless of
+2. **Fix `docs/operate/durability.md:253-259` and `:427`** regardless of
    (1) — today they recommend for multi-node production a knob that
    multi-node ignores, and describe a loss window that multi-node does not
    have.

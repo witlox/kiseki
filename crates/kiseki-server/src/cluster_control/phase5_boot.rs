@@ -72,9 +72,7 @@ pub enum Phase5BootError {
     Resolve(String),
     #[error(
         "ADR-049 I-CP-Move tripped: tier {tier:?} prior path {prior:?} differs from \
-         resolved {resolved:?} and the prior keyspace is non-empty. Run \
-         `kiseki-admin storage migrate --tier={tier_label} --node=<this-node>` \
-         BEFORE retrying this boot."
+         resolved {resolved:?} and the prior keyspace is non-empty"
     )]
     PathVersionMismatch {
         tier: FjallStoreTier,
@@ -124,7 +122,7 @@ pub struct Phase5BootInputs<'a> {
 /// to resolved paths" semantic. For now the helper writes the
 /// pointer file with the resolved paths AS IF the move had
 /// happened — this is the migration-stub posture; phase 6 will
-/// drive the actual move via `kiseki-admin storage migrate`.
+/// drive the actual move.
 pub async fn run(inputs: Phase5BootInputs<'_>) -> Result<ResolvedBoot, Phase5BootError> {
     // Step 1: discover local devices.
     let inventory =

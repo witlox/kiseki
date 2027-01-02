@@ -1484,7 +1484,7 @@ exchange to the existing IntentSync gRPC handshake as a scoped
 sub-task within CIF (sized; tractable; estimate +0.5 day), or
 (b) document that CIF is rolled out cluster-wide via the
 existing "stop-the-world" upgrade pattern documented in
-`docs/operations/durability.md`. Today neither is specified;
+`docs/operate/durability.md`. Today neither is specified;
 §8's claim is aspirational.
 
 ### Finding A-8: M-1 cost is under-estimated and there is no GCP A/B budget

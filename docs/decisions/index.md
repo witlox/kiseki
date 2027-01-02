@@ -3,11 +3,9 @@
 All architectural decisions are recorded as ADRs in
 [`specs/architecture/adr/`](https://github.com/witlox/kiseki/tree/main/specs/architecture/adr).
 
-53 ADRs: **52 Accepted, 0 Proposed, 1 Rejected** (ADR-046). The last
-six Proposed ADRs were settled against the
-[correctness theorem](../architecture/theorem.md) on 2026-12-15.
-Accepted settles a design, not its enforcement: several of those six
-are accepted and not yet built, as the Status column says.
+One of them is rejected (ADR-046), and all others are accepted. **Accepted means that the design is settled, not that all of it is
+built.** An ADR says at its top, or in a section "As built", where the program differs. What an ADR says about sizes and speeds was
+an expectation when it was written.
 
 ---
 
@@ -30,7 +28,7 @@ are accepted and not yet built, as the Status column says.
 | [ADR-013](adr/013-posix-semantics-scope.md) | POSIX Semantics Scope | Accepted |
 | [ADR-014](adr/014-s3-api-scope.md) | S3 API Compatibility Scope | Accepted |
 | [ADR-015](adr/015-observability.md) | Observability Contract | Accepted |
-| [ADR-016](adr/016-backup-and-dr.md) | Backup and Disaster Recovery | Accepted |
+| [ADR-016](adr/016-backup-and-dr.md) | Backup and Disaster Recovery | Accepted. Not built: there is no backup and no second site |
 | [ADR-017](adr/017-dedup-refcount-access-control.md) | Dedup Refcount Metadata Access Control | Accepted |
 | [ADR-018](adr/018-runtime-integrity-monitor.md) | Runtime Integrity Monitor | Accepted |
 | [ADR-019](adr/019-gateway-deployment-model.md) | Gateway Deployment Model | Accepted |
@@ -39,10 +37,10 @@ are accepted and not yet built, as the Status column says.
 | [ADR-022](adr/022-storage-backend.md) | Storage Backend -- fjall (Pure Rust) | Accepted |
 | [ADR-023](adr/023-protocol-rfc-compliance.md) | Protocol RFC Compliance Scope | Accepted |
 | [ADR-024](adr/024-device-management-and-capacity.md) | Device Management, Storage Tiers, and Capacity Thresholds | Accepted |
-| [ADR-025](adr/025-storage-admin-api.md) | Storage Administration API | Accepted |
+| [ADR-025](adr/025-storage-admin-api.md) | Storage Administration API | Accepted. Some calls answer `UNIMPLEMENTED` |
 | [ADR-026](adr/026-raft-topology.md) | Raft Topology -- Per-Shard on Fabric (Strategy A) | Accepted |
 | [ADR-027](adr/027-single-language-rust-only.md) | Single-Language Implementation -- Rust Only | Accepted |
-| [ADR-028](adr/028-external-tenant-kms-providers.md) | External Tenant KMS Providers | Accepted |
+| [ADR-028](adr/028-external-tenant-kms-providers.md) | External Tenant KMS Providers | Accepted. Built: a Vault, and the internal provider |
 | [ADR-029](adr/029-raw-block-device-allocator.md) | Raw Block Device Allocator | Accepted |
 | [ADR-030](adr/030-dynamic-small-file-placement.md) | Dynamic Small-File Placement and Metadata Capacity Management | Accepted |
 | [ADR-031](adr/031-client-side-cache.md) | Client-Side Cache | Accepted |
@@ -59,18 +57,18 @@ are accepted and not yet built, as the Status column says.
 | [ADR-042](adr/042-native-gateway-data-service.md) | Native Gateway Data Service — gRPC data-plane for native clients | Accepted |
 | [ADR-043](adr/043-system-library-ffi.md) | System Library FFI Policy (libfuse 3.x adoption) | Accepted |
 | [ADR-044](adr/044-convergent-encryption-for-dedup.md) | Convergent Encryption for Content-Addressed Dedup | Accepted |
-| [ADR-045](adr/045-tiered-namespaces-and-per-class-quotas.md) | Tiered Namespaces, Per-Class Quotas, and Placement Steering | Accepted (2026-12-15; §D1–D5 landed) |
+| [ADR-045](adr/045-tiered-namespaces-and-per-class-quotas.md) | Tiered Namespaces, Per-Class Quotas, and Placement Steering | Accepted |
 | [ADR-046](adr/046-write-coalescing-batched-commit.md) | Write Coalescing — Batched Raft Commit (W1) | Rejected |
-| [ADR-047](adr/047-decoupled-write-ack.md) | Decoupled Write Acknowledgment — Quorum-Durable Intent + Async Raft Ordering | Accepted (2026-12-15; built — gate-2 review owed) |
-| [ADR-048](adr/048-slab-ec-compactor.md) | Slab-EC Compactor — Amortise EC Fan-Out Across Writes | Accepted (2026-12-15, rev 2) |
-| [ADR-049](adr/049-cluster-device-inventory-and-metadata-placement.md) | Cluster-Side Device Inventory and Per-Tier Metadata Placement | Accepted (2026-12-15, rev 7) |
-| [ADR-050](adr/050-device-lifecycle-state-and-safe-removal.md) | Device Lifecycle State and Chunk Accounting for Safe Removal (I-D5) | Accepted (2026-12-15, rev 2; not built) |
-| [ADR-051](adr/051-chunk-namespace-attribution-for-retention-holds.md) | Chunk to Namespace Attribution so Retention Holds Veto GC (I-C2b) | Accepted (2026-12-15, rev 2; not built) |
-| [ADR-056](adr/056-sealed-link.md) | The Sealed Link: Sealed Content Without TLS | Accepted (2027-01-01, rev 3; built over TCP, never run on CXI) |
+| [ADR-047](adr/047-decoupled-write-ack.md) | Decoupled Write Acknowledgment — Quorum-Durable Intent + Async Raft Ordering | Accepted |
+| [ADR-048](adr/048-slab-ec-compactor.md) | Slab-EC Compactor — Amortise EC Fan-Out Across Writes | Accepted |
+| [ADR-049](adr/049-cluster-device-inventory-and-metadata-placement.md) | Cluster-Side Device Inventory and Per-Tier Metadata Placement | Accepted |
+| [ADR-050](adr/050-device-lifecycle-state-and-safe-removal.md) | Device Lifecycle State and Chunk Accounting for Safe Removal (I-D5) | Accepted |
+| [ADR-051](adr/051-chunk-namespace-attribution-for-retention-holds.md) | Chunk to Namespace Attribution so Retention Holds Veto GC (I-C2b) | Accepted |
+| [ADR-056](adr/056-sealed-link.md) | The Sealed Link: Sealed Content Without TLS | Accepted. Built over TCP |
 | [ADR-057](adr/057-audit-emission-and-operator-alerting.md) | Audit Emission at the Enforcement Points, and an Operator Alerting Seam | Accepted |
-| [ADR-058](adr/058-s3-access-keys.md) | S3 Access Keys: Who Issues Them, Where They Are, and What an S3 Request Must Show | Accepted (2026-12-26, rev 4) |
-| [ADR-059](adr/059-identities-and-rights-inside-a-tenant.md) | Identities and Rights Inside a Tenant | Accepted (2026-12-26) |
-| [ADR-060](adr/060-read-pins.md) | Read Pins: One State of a Namespace for a Bounded Time | Accepted (2026-12-28, rev 3) |
+| [ADR-058](adr/058-s3-access-keys.md) | S3 Access Keys: Who Issues Them, Where They Are, and What an S3 Request Must Show | Accepted |
+| [ADR-059](adr/059-identities-and-rights-inside-a-tenant.md) | Identities and Rights Inside a Tenant | Accepted |
+| [ADR-060](adr/060-read-pins.md) | Read Pins: One State of a Namespace for a Bounded Time | Accepted |
 
 ---
 
@@ -105,19 +103,22 @@ What else was evaluated and why it was rejected.
 ### Language and architecture
 - ADR-001: Pure Rust (no Mochi dependency)
 - ADR-027: Single-language Rust (Go control plane replaced)
-- ADR-022: fjall as storage backend (pure Rust, no RocksDB; redb removed at rev-7)
+- ADR-022: fjall as storage backend (pure Rust, no RocksDB)
 
 ### Encryption
 - ADR-002: Two-layer encryption model (system DEK + tenant KEK)
 - ADR-003: HKDF-based DEK derivation (not per-chunk storage)
+- ADR-010: Retention holds before a crypto-shred
 - ADR-011: Crypto-shred cache invalidation TTL
-- ADR-028: External tenant KMS providers (Vault, KMIP, AWS KMS, PKCS#11)
+- ADR-012: Stream processor tenant isolation
+- ADR-017: Access to the refcounts of dedup
+- ADR-018: Runtime integrity monitor
+- ADR-028: External tenant KMS providers (Vault is built; KMIP, AWS KMS and PKCS#11 are not)
 - ADR-044: Convergent encryption for content-addressed dedup
 
 ### Consensus and replication
 - ADR-007: System key manager HA via Raft
 - ADR-026: Per-shard Raft groups on fabric (Strategy A)
-- ADR-009: Audit log sharding and GC
 - ADR-033: Initial shard topology and ratio-floor splits
 - ADR-034: Shard merge mechanism
 - ADR-036: LogOps trait — shard management and consumer watermarks
@@ -136,7 +137,6 @@ What else was evaluated and why it was rejected.
 - ADR-049: Cluster-side device inventory and per-tier metadata placement
 - ADR-050: Device lifecycle state and chunk accounting for safe removal
 - ADR-051: Chunk to namespace attribution for retention holds
-- ADR-057: Audit emission at the enforcement points, and an operator alerting seam
 
 ### Protocols and access
 - ADR-058: S3 access keys
@@ -150,15 +150,18 @@ What else was evaluated and why it was rejected.
 - ADR-032: Async GatewayOps
 - ADR-038: pNFS layout and DS subprotocol
 - ADR-039: Flexible Files mirror-list encoding
-- ADR-042: Native gateway data service (gRPC, TCP-framed, CXI)
+- ADR-042: Native gateway data service (gRPC and TCP-framed; RDMA is not built)
 - ADR-056: The sealed link (sealed content over a link without TLS)
 
 ### Operations
+- ADR-009: Audit log sharding and GC
 - ADR-015: Observability contract
+- ADR-004: Schema versioning and upgrades
 - ADR-016: Backup and disaster recovery
 - ADR-024: Device management and capacity thresholds
 - ADR-025: Storage administration API
 - ADR-035: Node lifecycle and drain protocol
+- ADR-057: Audit emission at the enforcement points, and an operator alerting seam
 
 ### Advisory
 - ADR-020: Workflow advisory and client telemetry
@@ -169,7 +172,7 @@ What else was evaluated and why it was rejected.
 
 ### Testing and formal verification
 - ADR-037: Test infrastructure — Raft harness and subsystem trait boundaries
-- [Formal Verification (Lean 4)](../architecture/formal-verification.md): 24 in-place Anneal MIR units (153 production functions) + 14 Lean 4 protocol modules (93 replayed theorems); 202 of the 211 invariants are named by some `.lean` file, which counts attribution, not enforcement
+- [Formal Verification (Lean 4)](../architecture/formal-verification.md): what is proven, and what is not
 
 ### Build and packaging
 - ADR-043: System library FFI policy (libfuse 3.x adoption rules)

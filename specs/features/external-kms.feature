@@ -3,7 +3,7 @@ Feature: A tenant's own key at its key provider (ADR-028, "As built")
   A tenant may keep a key of its own in a HashiCorp Vault (or an OpenBao,
   which answers alike). Without it nobody reads the tenant's data from the
   disks of the cluster, its operator included. What it does not protect from
-  is in docs/admin/key-management.md. Other providers are not built: see the
+  is in docs/secure/keys.md. Other providers are not built: see the
   last scenarios.
 
   The servers, the keyserver and `kiseki-admin` are the real ones. The Vault

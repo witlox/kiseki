@@ -1,32 +1,40 @@
-# Systemd service for kiseki-server.
+# systemd unit of a storage node. Steps: docs/install/storage-nodes.md
 #
-# Install:
-#   cp examples/kiseki-server.service /etc/systemd/system/
-#   cp examples/single-node.env /etc/kiseki/server.env  (edit as needed)
-#   systemctl daemon-reload
-#   systemctl enable --now kiseki-server
+#   install -m 0644 kiseki-server.service /etc/systemd/system/
+#   install -m 0600 storage-node.env /etc/kiseki/storage-node.env     (then edit it)
 
 [Unit]
-Description=Kiseki Storage Server
-After=network-online.target
+Description=Kiseki storage node
 Wants=network-online.target
+After=network-online.target
 
 [Service]
 Type=simple
+User=kiseki
+Group=kiseki
+# Raw disks belong to this group. Check yours: ls -lL /dev/disk/by-id/
+SupplementaryGroups=disk
 ExecStart=/usr/local/bin/kiseki-server
-EnvironmentFile=/etc/kiseki/server.env
-Restart=always
+EnvironmentFile=/etc/kiseki/storage-node.env
+# It ends cleanly by SIGTERM, which is what systemd sends.
+TimeoutStopSec=60
+Restart=on-failure
 RestartSec=5
 
-# Resource limits
-LimitNOFILE=65536
+# The production profile does not start if it cannot lock the memory that holds keys.
 LimitMEMLOCK=infinity
+LimitCORE=0
+LimitNOFILE=65536
 
-# Security hardening
+NoNewPrivileges=yes
+ProtectHome=yes
+# Everything is read-only but the paths named here: the data directory, and every mount
+# that KISEKI_DEVICE_TAGS names. The leading "-" skips one that this node does not have.
 ProtectSystem=strict
 ReadWritePaths=/var/lib/kiseki
-PrivateTmp=true
-NoNewPrivileges=true
+ReadWritePaths=-/srv/kiseki-meta
+ReadWritePaths=-/srv/kiseki-small
+PrivateTmp=yes
 
 [Install]
 WantedBy=multi-user.target

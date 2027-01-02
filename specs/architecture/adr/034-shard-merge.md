@@ -398,6 +398,10 @@ completes (the resulting topology may make it unnecessary).
 
 ### 6. Code changes required
 
+*As built (2027-01-02): this is the list of 2026. Nothing sends the event
+`ShardMerged`: whoever holds an old map is refused by the shard and reads the map again. Where it is today:
+`specs/architecture/enforcement-map.md`, I-L13 and I-L14.*
+
 | File | Current state | Required change |
 |------|--------------|-----------------|
 | `kiseki-log/src/auto_split.rs` | Split only; no merge | Add merge orchestrator (copy-then-cutover) |

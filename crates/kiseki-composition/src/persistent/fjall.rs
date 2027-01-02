@@ -2367,7 +2367,7 @@ mod tests {
     ///   GONE — which is the known lever (shard the store / one Database per
     ///   shard, ADR-022 rev-6 did exactly this for the Raft log). That is good
     ///   news, and it must still fail: the number below would then be stale and
-    ///   the budget in `docs/performance/roadmap.md` would need re-deriving.
+    ///   the budget in `specs/performance/roadmap-2026-06.md` would need re-deriving.
     ///   A gate that silently passes through an improvement stops describing
     ///   the system.
     ///
@@ -2521,7 +2521,7 @@ mod tests {
              on N stores. The journal-mutex serialization this gate documents is \
              gone -- if that is deliberate (the store was sharded, as ADR-022 rev-6 \
              did for the Raft log) this is GOOD NEWS, but the composition_record \
-             budget in docs/performance/roadmap.md was derived from the serialized \
+             budget in specs/performance/roadmap-2026-06.md was derived from the serialized \
              regime and must be re-measured. Update this bound in the same commit."
         );
         assert!(

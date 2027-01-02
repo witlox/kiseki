@@ -1,13 +1,13 @@
 # Data Flow
 
 This page describes the write, read, inline and cross-node data paths
-through Kiseki, as the specification requires them.
+through Kiseki.
 
 When a write may be acknowledged, and what it must then survive, is on
 [Write Durability](write-durability.md). How the current build makes it
 durable (storage engine, filesystem journal, block layer and device) is
-on the operational page,
-[Write Durability Stack](../operations/write-durability-stack.md).
+on
+[Write Durability Stack](write-durability-stack.md).
 
 The guarantees these paths must meet are clauses (D) and (R) of
 [The Correctness Theorem](theorem.md). An acknowledged write is in the
@@ -55,14 +55,12 @@ projection of a durable prefix (clause R).
 
 ### Step by step
 
-1. **Chunking.** Write payloads are cut into variable-size chunks by
-   content-defined chunking (Rabin fingerprinting;
-   [ubiquitous language](https://github.com/witlox/kiseki/blob/main/specs/ubiquitous-language.md),
-   ADR-005).
+1. **Chunking.** Content is cut into pieces of at most 64 MiB. Chunking
+   that follows the content (ADR-005) is designed and not built, so equal
+   content is found only where whole pieces are equal.
 
 2. **Chunk ID and encryption.** Each chunk's ID is a per-tenant keyed
-   hash of its plaintext by default, or the plain hash for a tenant
-   that opts in to cross-tenant dedup (I-K10, I-X2). The hash profile
+   hash of its plaintext (I-K10, I-X2). The hash profile
    is BLAKE3 (keyed BLAKE3 for the per-tenant ID) by default, and
    SHA-256 / HMAC-SHA256 under the FIPS profile (ADR-044 rev 2,
    ADR-003 Rev 2). The chunk's object secret is a convergent keyed hash of
@@ -86,11 +84,11 @@ projection of a durable prefix (clause R).
    per the namespace shard map (I-L15, ADR-033).
 
 5. **Make durable.**
-   - (a) Encrypted chunks are written to devices in the affinity pool,
+   - (a) First the encrypted chunks are written to devices in the affinity pool,
      with erasure coding or N-copy replication per pool policy (I-C3,
      I-C4). Chunks are durable before the delta that references them
      becomes visible (I-L5).
-   - (b) The delta's intent, stamped with an ingress-assigned
+   - (b) Then the delta's intent, stamped with an ingress-assigned
      perspective sequence (an HLC triple), is written to the shard's
      intent store on a quorum (`min_acks`) of its replicas (I-L2,
      ADR-047 §1–2). `min_acks` is a majority of the shard's voters
@@ -262,10 +260,7 @@ A device failure triggers immediate repair from EC parity or replicas
 ADR-050). Moving bytes between devices or tiers never changes the
 folded state (theorem C9).
 
-### Federation
+### Between sites
 
-Federated sites replicate asynchronously and converge eventually; there
-is no cross-site Raft (I-CS3, theorem C8). Only ciphertext is
-replicated, and the replication stream carries no key material. All
-federated sites for a tenant use the same tenant KMS
-([domain model](https://github.com/witlox/kiseki/blob/main/specs/domain-model.md)).
+Nothing goes to another cluster. Federation is designed (I-CS3, theorem C8)
+and not built.

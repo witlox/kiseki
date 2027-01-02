@@ -1551,11 +1551,9 @@ pub async fn run_main(
         // catalog, (3) reads policy, (4) computes resolved tier
         // paths, (5) checks I-CP-Move against the prior pointer
         // file, (6) saves the pointer file with the resolved paths.
-        // In phase 5a the resolved paths are advisory — actual
-        // fjall stores (already opened above at `data_dir`-relative
-        // paths) get reconciled by the phase-6 `storage migrate`
-        // CLI command. The pointer file IS the I-CP-Move guard
-        // for the NEXT boot.
+        // The stores are open already, at the paths of the file as it
+        // was (`BootTierPaths::load` above). What is written here counts
+        // at the next start, and nothing moves data from one path to another.
         if let Some(ref data_dir) = cfg.data_dir {
             use crate::cluster_control::{device_discovery, phase5_boot};
             let tags_env = std::env::var("KISEKI_DEVICE_TAGS").unwrap_or_default();
@@ -1593,11 +1591,12 @@ pub async fn run_main(
                     ..
                 }) => {
                     return Err(format!(
-                        "ADR-049 I-CP-Move tripped on tier {tier_label}: prior={} resolved={}. \
-                         Run `kiseki-admin storage migrate --tier={tier_label} --node={}` before retrying.",
+                        "the store for {tier_label} has data at {}, and the settings say {}. Nothing \
+                         was changed. Give the old mount its tag in KISEKI_DEVICE_TAGS again, or move \
+                         the data: see \"Move metadata or small files to another disk\" in the docs \
+                         (I-CP-Move)",
                         prior.display(),
                         resolved.display(),
-                        cfg.node_id,
                     )
                     .into());
                 }
@@ -4469,7 +4468,7 @@ pub async fn run_main(
         tracing::error!(
             "KISEKI_BACKUP_BACKEND is set, but there is no backup of the cluster's data: it is \
              not built yet, and no KISEKI_BACKUP_* variable does anything. What protects the \
-             data, and how to copy it out, is in docs/admin/backup-recovery.md"
+             data, and how to copy it out, is in docs/operate/backup.md"
         );
     }
 

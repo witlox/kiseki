@@ -144,7 +144,7 @@ the diagnostic reference.
 
 #### Pass B/C — 4 KB IOPS (competitive — ADR-042 + ADR-047 design point)
 Same loop, `--object-size 4096`. This is the **headline competitive cell**
-(`docs/performance/competitive-targets.md`): Ceph 5–20k, Lustre 30–80k
+(`specs/performance/competitive-targets.md`): Ceph 5–20k, Lustre 30–80k
 (MDS-bound), VAST 50–150k (without Optane), kiseki target 360k. If aggregate
 PUT lands above 20k, we beat Ceph small-file IOPS for the first time. ~5 min.
 

@@ -208,7 +208,7 @@ test: test-fast ## Alias for `test-fast` — the pre-commit standard
 perf-gate: ## Perf floor: current tree vs pinned baseline on the local 3-node harness (run before merging write-path/perf PRs)
 	bash scripts/perf-gate.sh
 
-verify-lean: ## Formal verification: 24 in-place Anneal MIR units + 24 Lean 4 protocol theorems (needs cargo-anneal + pinned Lean)
+verify-lean: ## Formal verification: in-place Anneal MIR units, Lean 4 protocol theorems and the theorem (needs cargo-anneal + pinned Lean)
 	bash verification/verify.sh
 
 kernel-coverage: ## Gate: every Anneal-verified kernel fn is reachable from production (no toolchain needed)
