@@ -12,7 +12,7 @@ repeat it**: the command stands beside each one.
 
 **Phase 32 is going on: what the product lacks** (rotation of a tenant's key,
 the C and Python libraries, a FIPS build in CI, three nodes per shard, adding a
-node). The release waits for it. Its steps are in
+node, files of 4 GiB and more over NFS and a mount). The release waits for it. Its steps are in
 `specs/implementation/phase-32-order.md`. The enforcement-parity programme is
 closed: every one of the 52 safety lemmas is built and runs in the shipped
 programs:

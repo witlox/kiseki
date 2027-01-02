@@ -23,6 +23,7 @@ servers with mTLS. "Bug" is what is planted and has to be caught. Kernels have t
 | 10 | **S1** The record of members with "leaving"; `min_acks` at most 3 | **2 (a condition)**, 3, `Knows` | – | record after a drain, a crash, a change of leader. Bug: an older `MembersAre` taken | usual |
 | 11 | **S2** `ShardReads` with the own store; the floor everywhere | 3 | `replica_may_answer` (five arguments) | S1 on one node's store; "by id" without a floor. Bug: floor left out; gate against reads past it | **adversary** |
 | 12 | **S3** `ShardRows`: look, below, by id, positions, small bytes; place and clock with each answer (A2, A4, A5) | 10, 11, 6 (who may ask) | as 11, at the member | S1 to S6, S17, S20, S22, S23. Bugs: `NotAMember` as empty; one shard left out; `seen` with only some shards; a position without an answer taken as met; place not sent; clock not raised; evicted caller heard; handler asks on | **adversary** |
+| F1 | **Files in pieces** (GH #725, owner 2027-01-02): a file written front to back over NFS or a mount is stored in pieces while it is written; no limit of 4 GiB, and memory that does not grow with the file | GH #716 merged; its own spec and design first (not written yet) | to be said by its design | a file of more than 4 GiB over NFSv4, NFSv3 and the mount, read back the same; the node stopped, the disk full and the quota used up in the middle; two writers. Bugs: by its design | **adversary** (written data) |
 | 13 | **S4** Writes, outcome, leases, pins, sums, places of upload parts (A13) | 4, 12; GH #716 merged | – | S1, S2, S14, S25. Bugs: sums of three members added; place not kept with the part | usual |
 | 14 | **S5** "Is this chunk used?" asked of every shard: reclaim, devices, repair, reseal (A6) | 12 | `all_answered_and_none_names` (with `moved` and the age of the answer) | S7, S8, S24, S23. Bugs: hosted shards only; a silent shard is "no"; `Moved` not asked; `since` of the asker; tenant left out; no limit of age; list of shards from before the mark | **adversary** (frees). The most dangerous one |
 | 15 | **S6** Orphans by filter, one for each node | 14 | as 14 | S9. Bugs: a filter as permission; a missing filter ignored | with 14's reviewer |
@@ -36,6 +37,8 @@ servers with mTLS. "Bug" is what is planted and has to be caught. Kernels have t
 | 23 | **S10** (= J8) Seats move for room, and to a new node | 17, 19 | as 17 | J3; fullest to emptiest and then it stops. Bugs: a node that is still leaving as a target; moves back and forth | usual |
 | 24 | **J9** Allowed in production; `nodes.md`, `planning.md`, `upgrades.md`, `shards.md` | all | – | all of J on the production profile, J16 with figures; the perf cluster, if the owner wants it | adversary on the whole, integrator |
 | later | **J11** Raft callers bound to the list | 6 | | | adversary |
+
+**F1 is not one of the 24 and changes none of them.** It is in the gateway's buffers for NFS and the mount, so it can be built beside 5 to 12. Architect default, until its design says otherwise: it is merged before 13, so that 13 keeps the place of its pieces as it does for the parts of an upload.
 
 **What can be done at the same time:** 4 beside 5 to 9 (4 is in the log and the hydrator, they are in the control plane), but `Knows` comes with whichever is first. 9 beside 7 and 8. 11 beside 10. 15 and 16 after 14, beside 13.
 
