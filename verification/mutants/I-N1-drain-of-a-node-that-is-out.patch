@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/storage_admin/drains.rs
++++ b/crates/kiseki-server/src/storage_admin/drains.rs
+@@ -36,7 +36,7 @@
+         }
+         let current = control.store.catch_up(CATCH_UP_WAIT).await;
+         current.map_err(|e| Status::unavailable(format!("node {node}: {e}")))?;
+-        if control
++        if false && control
+             .store
+             .state()
+             .evicted_nodes()

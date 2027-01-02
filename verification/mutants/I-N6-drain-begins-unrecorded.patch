@@ -1,0 +1,13 @@
+--- a/crates/kiseki-server/src/storage_admin/drains.rs
++++ b/crates/kiseki-server/src/storage_admin/drains.rs
+@@ -66,8 +66,8 @@
+         };
+         let cmd = ControlCommand::SetNodeDraining { node_id, draining };
+         let set = control.registry.at_leader("SetNodeDraining", cmd);
+-        self.audited(admin, None, action, set, |()| AuditText::default())
+-            .await
++        let _ = (admin, action);
++        set.await
+     }
+ 
+     /// Refused unless the others can take what the node has (`I-N4`). Each shard's leader then

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/storage_admin/drains.rs
++++ b/crates/kiseki-server/src/storage_admin/drains.rs
+@@ -111,7 +111,7 @@
+         let _alone = self.one_drain.lock().await;
+         let control = self.of_node(node).await?;
+         let draining = control.store.state().draining_nodes().await;
+-        if !draining.contains(&NodeId(node)) {
++        if false && !draining.contains(&NodeId(node)) {
+             return Err(Status::failed_precondition(format!(
+                 "node {node} does not drain; nothing was changed"
+             )));

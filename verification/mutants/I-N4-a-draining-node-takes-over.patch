@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/storage_admin/drains.rs
++++ b/crates/kiseki-server/src/storage_admin/drains.rs
+@@ -16,7 +16,7 @@
+ fn who_takes_over(nodes: &[u64], draining: &BTreeSet<NodeId>, target: u64) -> (usize, usize) {
+     let others = nodes.iter().filter(|n| {
+         let draining = draining.contains(&NodeId(**n));
+-        **n != target && crate::leaders::takes_a_slot(draining)
++        **n != target && { let _ = draining; true }
+     });
+     let copies = kiseki_chunk_cluster::defaults_for(nodes.len()).copies;
+     let needed = crate::drain_driver::DRAIN_RF.max(usize::from(copies));

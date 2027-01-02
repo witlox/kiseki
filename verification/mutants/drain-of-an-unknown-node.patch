@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/storage_admin/drains.rs
++++ b/crates/kiseki-server/src/storage_admin/drains.rs
+@@ -31,7 +31,7 @@
+             Status::failed_precondition("a server without a control-plane group drains no node")
+         })?;
+         control.leads().await?;
+-        if !self.cluster_nodes.contains(&node) {
++        if false && !self.cluster_nodes.contains(&node) {
+             return Err(Status::not_found(format!("unknown node {node}")));
+         }
+         let current = control.store.catch_up(CATCH_UP_WAIT).await;

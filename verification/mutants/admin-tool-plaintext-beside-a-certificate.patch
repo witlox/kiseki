@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/bin/kiseki_admin.rs
++++ b/crates/kiseki-server/src/bin/kiseki_admin.rs
+@@ -1972,7 +1972,7 @@
+                 "{command}: a keyserver takes nobody without a certificate, so {NO_TLS} is not for it"
+             ));
+         }
+-        if self.no_tls && self.names_certificates {
++        if false && self.no_tls && self.names_certificates {
+             return Err(format!(
+                 "{command}: {NO_TLS} or --ca, --cert and --key, not both"
+             ));

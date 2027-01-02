@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/bin/kiseki_admin.rs
++++ b/crates/kiseki-server/src/bin/kiseki_admin.rs
+@@ -2423,7 +2423,7 @@
+     fn said(&self, text: &str, mut json: serde_json::Value, is_json: bool) -> String {
+         let Self { address, name } = self;
+         if is_json {
+-            json["answered_by"] = serde_json::json!({ "address": address, "name": name });
++            let _ = &mut json;
+             return format!("{json}\n");
+         }
+         if name.is_empty() {
