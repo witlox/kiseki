@@ -153,7 +153,7 @@ def main() -> int:
     inert: list[tuple[str, int, str, str]] = []
     reachable = reachable_then_lines()
     scanned = 0
-    for path in sorted(STEPS.glob("*.rs")):
+    for path in sorted(STEPS.rglob("*.rs")):
         src = path.read_text()
         for match in THEN_ATTR.finditer(src):
             scanned += 1

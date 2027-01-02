@@ -108,7 +108,7 @@ def gherkin_lines() -> set[str]:
 
 def definitions() -> list[tuple[pathlib.Path, int, str, bool, str]]:
     found = []
-    for src_path in sorted(STEPS.glob("*.rs")):
+    for src_path in sorted(STEPS.rglob("*.rs")):
         src = src_path.read_text()
         for match in STEP_ATTR.finditer(src):
             found.append(
