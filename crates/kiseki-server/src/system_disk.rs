@@ -18,7 +18,7 @@ use std::path::Path;
 // plane state machine, admin RPC, resolver, fjall consumers) can
 // import them. Re-exported here for back-compat with existing
 // in-server callers (`runtime.rs:529`, `web/admin_extra.rs:1635`,
-// the storage_admin_cli pool view, BDD test fixtures).
+// BDD test fixtures).
 pub use kiseki_common::{MediaType, PER_FILE_METADATA_FOOTPRINT_BYTES};
 
 /// Metadata capacity budget for the system disk.

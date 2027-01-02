@@ -82,7 +82,10 @@ impl There {
         let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = port.local_addr().unwrap().to_string();
         drop(port);
-        let dir = tempfile::tempdir().unwrap();
+        // In memory if it can: none of this is about the disk, and beside a build a slow one has
+        // taken longer than a read waits.
+        let dir = tempfile::tempdir_in("/dev/shm").or_else(|_| tempfile::tempdir());
+        let dir = dir.unwrap();
         let peers = BTreeMap::from([(1, addr.clone())]);
         // Of one voter nobody can ask for more.
         std::env::set_var("KISEKI_MIN_ACKS", "1");

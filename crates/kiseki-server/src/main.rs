@@ -40,28 +40,22 @@ pub(crate) mod metrics;
 pub(crate) mod migration;
 pub(crate) mod native_audit;
 pub(crate) mod operation_records;
-pub(crate) mod payload_repair;
-pub(crate) mod replicated_audit;
-mod runtime;
-pub(crate) mod split_driver;
-mod starts;
-pub(crate) mod storage_admin;
-pub(crate) mod tenant_keys;
-// `storage_admin_cli` is consumed by the `kiseki-storage` binary
-// via `#[path]` (separate compilation unit), so the kiseki-server
-// binary sees its symbols only via the in-module test fns. Mark
-// dead_code so the production-only main bin's clippy stays clean.
 mod orphan_chunks;
 mod own_keys;
+pub(crate) mod payload_repair;
 mod quota_counts;
+pub(crate) mod replicated_audit;
 mod reseal;
+mod runtime;
 mod sealed_link;
 mod shared_disk;
 mod small_reclaim;
-#[allow(dead_code)]
-pub(crate) mod storage_admin_cli;
+pub(crate) mod split_driver;
+mod starts;
+pub(crate) mod storage_admin;
 mod system_disk;
 mod telemetry;
+pub(crate) mod tenant_keys;
 pub(crate) mod tuning;
 #[allow(dead_code)] // Wired when metrics server integrates UI router.
 pub(crate) mod web;

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/bin/kiseki_admin.rs
++++ b/crates/kiseki-server/src/bin/kiseki_admin.rs
+@@ -1945,7 +1945,7 @@
+         let (flag, variable) = (self.flag, self.variable);
+         let target = self.target(command)?;
+         match target.addrs.len() {
+-            1 => Ok(target),
++            1.. => Ok(target),
+             n => Err(format!(
+                 "{command} is about one node: name that one after {flag} ({flag} or {variable} \
+                  names {n})"

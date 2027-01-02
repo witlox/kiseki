@@ -142,28 +142,18 @@ for dev in "$${DEVS[@]}"; do
   fi
 done
 
-# ADR-030 (2026-05-31 amendment) — admin-driven metadata device role.
-# `setup-raw-storage.sh` does NOT auto-promote any device to the
-# metadata role; every raw device goes to the chunk pool. The runtime
-# emits its own loud `cluster_warnings` ERROR when KISEKI_DATA_DIR
-# lives on the boot disk and no device has been assigned to the
-# metadata role via `kiseki-admin pool add-device metadata-pool ...`.
-#
-# Mirror that warning here at provision time so operators see the
-# guidance early — before the cluster boots and the runtime warning
-# starts firing.
+# ADR-030: metadata and small objects are on the disk of KISEKI_DATA_DIR. This script gives
+# every raw device to the chunk pool, so that is the boot disk. Say so here, before the
+# cluster boots.
 if [ "$${FAST_DEV_COUNT}" -gt 0 ]; then
   cat <<WARNING
 ==========================================================================
-NOTICE (ADR-030 2026-05-31 amendment): $${FAST_DEV_COUNT} fast (NVMe/SSD)
-device(s) detected, but NONE is currently assigned to the metadata-pool
-role. Metadata + small-tier writes will live on the boot disk until
-operator action.
+NOTICE (ADR-030): $${FAST_DEV_COUNT} fast (NVMe/SSD) device(s) detected, and all
+of them go to the chunk pool. Metadata + small objects are on the boot disk.
 
-Recommended for production:
-  kiseki-admin pool add-device metadata-pool <one-of-the-fast-devices>
+Recommended for production: leave one fast device out of the pool, make a file
+system on it, and mount it at KISEKI_DATA_DIR (${meta_dir}).
 
-The runtime will emit a persistent cluster_warning until this is done.
 See specs/architecture/adr/030-dynamic-small-file-placement.md and
 docs/performance/capacity-planning.md.
 ==========================================================================
@@ -176,8 +166,8 @@ Metadata + small-tier writes will live on the boot disk. This is
 "emergency fallback" mode per ADR-030 amendment and is operationally
 unsuitable for production (boot-disk write latency, capacity ceiling).
 
-Provision at least one NVMe/SSD device per node and assign it to the
-metadata pool via `kiseki-admin pool add-device metadata-pool <dev>`.
+Provision at least one NVMe/SSD device per node, and mount it at
+KISEKI_DATA_DIR (${meta_dir}).
 ==========================================================================
 WARNING
 fi

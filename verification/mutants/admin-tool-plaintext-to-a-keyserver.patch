@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/bin/kiseki_admin.rs
++++ b/crates/kiseki-server/src/bin/kiseki_admin.rs
+@@ -1967,7 +1967,7 @@
+             return Err(format!("{command}: {flag} names no address"));
+         }
+         let is_keyserver = flag == "--keyserver";
+-        if self.no_tls && is_keyserver {
++        if false && self.no_tls && is_keyserver {
+             return Err(format!(
+                 "{command}: a keyserver takes nobody without a certificate, so {NO_TLS} is not for it"
+             ));

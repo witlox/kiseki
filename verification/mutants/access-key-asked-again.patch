@@ -1,8 +1,8 @@
 --- a/crates/kiseki-server/src/bin/kiseki_admin.rs
 +++ b/crates/kiseki-server/src/bin/kiseki_admin.rs
-@@ -2158,7 +2158,7 @@
-                 Err(s) if s.message() == asked.not_leader => {
-                     passed.push(format!("{what} {addr}: {}", asked.not_leader));
+@@ -2509,7 +2509,7 @@
+                 Err(s) if Some(s.message()) == asked.not_leader => {
+                     passed.push(format!("{what} {addr}: {}", s.message()));
                  }
 -                Err(s) => return Err(format!("{what} {addr}: {:?}: {}", s.code(), s.message())),
 +                Err(s) => passed.push(format!("{what} {addr}: {:?}: {}", s.code(), s.message())),

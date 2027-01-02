@@ -82,7 +82,10 @@ pub(crate) struct There {
 
 impl There {
     pub(crate) async fn new() -> Self {
-        let dir = tempfile::tempdir().unwrap();
+        // In memory if it can: none of this is about the disk, and beside a build a slow one has
+        // taken longer than the control plane waits.
+        let dir = tempfile::tempdir_in("/dev/shm").or_else(|_| tempfile::tempdir());
+        let dir = dir.unwrap();
         let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = port.local_addr().unwrap().to_string();
         drop(port);

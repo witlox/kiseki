@@ -310,6 +310,10 @@ fn unconfirmed(op: &str, why: &str, reach: Reach) -> Status {
             "not confirmed",
             "Look at the list of requests before you try again",
         ),
+        Reach::Majority if op == "SetNodeDraining" => (
+            "not confirmed",
+            "Look at `drain status` before you try again",
+        ),
         Reach::Majority if op == "RequestAccess" => (
             "not confirmed",
             "Ask again; the tenant may then see two requests",
@@ -479,5 +483,8 @@ mod tests {
                 .message()
                 .ends_with("Look at them before you try again"));
         }
+        let said = unconfirmed("SetNodeDraining", "no answer", Reach::Majority);
+        let advice = "Look at `drain status` before you try again";
+        assert!(said.message().ends_with(advice));
     }
 }

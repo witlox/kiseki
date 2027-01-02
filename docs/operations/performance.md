@@ -294,7 +294,7 @@ No figures have been measured yet.
 The snapshot interval, the compaction rate and the poll interval of the views
 cannot be changed at run time. ADR-025 names tuning parameters for them
 (`raft_snapshot_interval`, `compaction_rate_mb_s`, `stream_proc_poll_ms`), but
-nothing reads them yet, and `kiseki-storage tuning set` refuses a change. See
+nothing reads them yet, and the server refuses a change of them. See
 [Configuration](../admin/configuration.md#tuning-parameters-runtime).
 
 ---

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/storage_admin/drains.rs
++++ b/crates/kiseki-server/src/storage_admin/drains.rs
+@@ -116,7 +116,7 @@
+                 "node {node} does not drain; nothing was changed"
+             )));
+         }
+-        self.turn_drain(control, admin, node, false).await
++        self.turn_drain(control, admin, node, true).await
+     }
+ }
+ 

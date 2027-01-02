@@ -214,8 +214,8 @@ The same data is reachable via:
 
 - `GET /admin/pools` → `{pools: [...], devices: [...]}`
 
-The state of each device (`kiseki-storage devices list`) and the list of
-repairs (`kiseki-storage repairs list`) are not on this tab. Latencies of
+The state of each device (`kiseki-admin device list`) and the list of
+repairs (`kiseki-admin repairs`) are not on this tab. Latencies of
 single devices are not measured.
 
 ---
@@ -330,7 +330,7 @@ and a rebalance did nothing and are gone (2027-01-01), and so are the routes
 
 | What | How |
 |------|-----|
-| Scrub | `kiseki-storage scrub [--pool NAME]`, in a cluster of several nodes |
+| Scrub | `kiseki-admin scrub --control <node>:9100`, in a cluster of several nodes |
 | New system key | `kiseki-admin keys rotate` ([Key Management](key-management.md#system-key-rotation)) |
 | Move data off a device | `kiseki-admin device evacuate` ([Devices and evacuation](cluster-management.md#devices-and-evacuation)) |
 | Backup | There is none: see [Backup & Recovery](backup-recovery.md) |
@@ -345,8 +345,8 @@ Click a node in the node table to open a node tab. It shows:
 - Node-specific data I/O and request charts (last 5 minutes)
 
 Per-node device health, shard assignments and per-shard Raft role are
-not shown; use `kiseki-storage devices list`, `kiseki-storage shards
-list` and `kiseki-admin shards`.
+not shown; use `kiseki-admin device list`, `kiseki-admin shard list`
+and `kiseki-admin shards`.
 
 ---
 

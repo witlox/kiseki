@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/bin/kiseki_admin.rs
++++ b/crates/kiseki-server/src/bin/kiseki_admin.rs
+@@ -1977,7 +1977,7 @@
+                 "{command}: {NO_TLS} or --ca, --cert and --key, not both"
+             ));
+         }
+-        if self.no_tls {
++        if self.no_tls || (self.cert.is_none() && !is_keyserver) {
+             return Ok(ServerTarget { addrs, tls: None });
+         }
+         let or = if is_keyserver {
