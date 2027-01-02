@@ -122,10 +122,6 @@ mod tests {
         all.collect()
     }
 
-    fn has(addr: &str) -> Option<String> {
-        Some(addr.to_owned())
-    }
-
     /// Where nothing else is said, a node serves each thing at the port where this one does.
     #[test]
     fn an_address_that_is_not_set_follows_from_the_raft_address() {
@@ -138,12 +134,12 @@ mod tests {
         assert_eq!(nodes.ids(), [1, 2]);
         let expected = NodeAddresses {
             raft: "n2:9300".into(),
-            admin: has("n2:9100"),
-            data: has("n2:9100"),
-            fabric: has("n2:9100"),
-            s3: has("n2:9000"),
-            ds: has("n2:2052"),
-            metrics: has("n2:9090"),
+            admin: Some("n2:9100".to_owned()),
+            data: Some("n2:9100".to_owned()),
+            fabric: Some("n2:9100".to_owned()),
+            s3: Some("n2:9000".to_owned()),
+            ds: Some("n2:2052".to_owned()),
+            metrics: Some("n2:9090".to_owned()),
         };
         assert_eq!(nodes.get(2), Some(&expected));
     }
@@ -160,12 +156,12 @@ mod tests {
         assert_eq!(nodes.ids(), [1, 2]);
         let two = nodes.get(2).unwrap();
         let fabric = [&two.fabric, &two.admin, &two.data, &two.ds];
-        let set = ["f2:1", "f2:1", "a2:1", "d2:1"].map(has);
+        let set = ["f2:1", "f2:1", "a2:1", "d2:1"].map(|addr| Some(addr.to_owned()));
         assert_eq!(fabric.map(Clone::clone), set);
         let one = nodes.get(1).unwrap();
         assert_eq!(
             (&one.fabric, &one.admin),
-            (&has("n1:9100"), &has("n1:9100"))
+            (&Some("n1:9100".to_owned()), &Some("n1:9100".to_owned()))
         );
         assert_eq!((&one.data, &one.ds), (&None, &None));
         assert_eq!(
@@ -178,7 +174,7 @@ mod tests {
         assert!(as_set(&cfg, &[]).is_err());
         cfg.mgmt_peers = given(&[(2, "m2:1")]);
         let nodes = as_set(&cfg, &[]).unwrap().who_can_have();
-        assert_eq!(nodes.get(2).unwrap().admin, has("m2:1"));
+        assert_eq!(nodes.get(2).unwrap().admin, Some("m2:1".to_owned()));
     }
 
     /// `I-L5`: what the index of other places leaves out is found by the rule that it was made

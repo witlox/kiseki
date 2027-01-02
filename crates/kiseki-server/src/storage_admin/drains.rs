@@ -131,6 +131,7 @@ pub(crate) mod tests {
 
     use kiseki_audit::store::{AuditLog, AuditOps, AuditQuery};
     use kiseki_audit::testing::RefusingAudit;
+    use kiseki_common::cluster_nodes::NodeAddresses;
     use kiseki_proto::v1 as pb;
     use kiseki_proto::v1::storage_admin_service_server::StorageAdminService;
     use tonic::{Code, Request};
@@ -225,7 +226,7 @@ pub(crate) mod tests {
         assert!(refused.message().contains("DrainRefused"), "{refused}");
         let unknown = drain(&grpc, 4).await.unwrap_err();
         assert_eq!(unknown.code(), Code::NotFound);
-        let four = (1..=4).map(|id| (id, Default::default())).collect();
+        let four = (1..=4).map(|id| (id, NodeAddresses::default())).collect();
         grpc.cluster_nodes.replace(four);
         drain(&grpc, 3).await.expect("three others are there");
         cancel(&grpc, 3).await.expect("stays");

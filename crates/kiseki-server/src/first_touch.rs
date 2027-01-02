@@ -358,6 +358,7 @@ pub(crate) mod tests {
     use crate::cluster_control::ControlResponse;
     use crate::control_audit::ControlAuditLog;
     use kiseki_audit::store::{AuditLog, AuditOps, AuditQuery};
+    use kiseki_common::cluster_nodes::NodeAddresses;
     use kiseki_common::ids::{SequenceNumber, ShardId};
     use kiseki_composition::naming::NameKey;
     use kiseki_control::retention::{DurableHoldScope, RetentionHoldRegistry};
@@ -495,7 +496,7 @@ pub(crate) mod tests {
     fn a_node_that_came_later_gets_shards() {
         let nodes = crate::cluster_nodes::numbered([1, 2]);
         assert_eq!(who_gets_shards(&nodes, 1), [NodeId(1), NodeId(2)]);
-        nodes.replace((1..=3).map(|id| (id, Default::default())).collect());
+        nodes.replace((1..=3).map(|id| (id, NodeAddresses::default())).collect());
         let now = [NodeId(1), NodeId(2), NodeId(3)];
         assert_eq!(who_gets_shards(&nodes, 1), now);
         assert_eq!(who_gets_shards(&ClusterNodes::default(), 7), [NodeId(7)]);

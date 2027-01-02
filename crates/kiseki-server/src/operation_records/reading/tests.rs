@@ -8,6 +8,7 @@ use kiseki_audit::operations::recorder::{Ended, Need, Request};
 use kiseki_audit::operations::ship::NotTaken;
 use kiseki_audit::operations::{Operation, Outcome, Surface, Who};
 use kiseki_audit::raft::OpenRaftAuditStore;
+use kiseki_common::cluster_nodes::ClusterNodes;
 use kiseki_common::ids::NodeId;
 use kiseki_control::operation_records::RecordsKeeper as _;
 use kiseki_gateway::tenant_key_cache::TenantKeyFetcher;
@@ -164,7 +165,7 @@ async fn a_tenants_admin_reads_who_did_what() {
     let alone = BTreeMap::new();
     let group = OpenRaftAuditStore::new(1, &alone, None);
     let group = Arc::new(group.await.unwrap());
-    let others = GrpcForwardTransport::plaintext(Default::default(), "node-1".to_owned());
+    let others = GrpcForwardTransport::plaintext(ClusterNodes::default(), "node-1".to_owned());
     let way = ToTheLeader {
         group,
         node: 1,

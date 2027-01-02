@@ -150,6 +150,7 @@ mod tests {
     use kiseki_audit::operations::ship::Objects as _;
     use kiseki_audit::operations::{Operation, Outcome, Surface, Who};
     use kiseki_audit::raft::OpenRaftAuditStore;
+    use kiseki_common::cluster_nodes::ClusterNodes;
     use kiseki_common::ids::OrgId;
 
     use super::super::segments::tests::gateway;
@@ -165,7 +166,7 @@ mod tests {
         let alone = BTreeMap::new();
         let group = OpenRaftAuditStore::new(1, &alone, None);
         let group = Arc::new(group.await.unwrap());
-        let others = GrpcForwardTransport::plaintext(Default::default(), "node-1".to_owned());
+        let others = GrpcForwardTransport::plaintext(ClusterNodes::default(), "node-1".to_owned());
         let way = ToTheLeader {
             group: Arc::clone(&group),
             node: 1,

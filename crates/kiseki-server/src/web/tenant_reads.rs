@@ -190,6 +190,7 @@ mod tests {
     use axum::body::Body;
     use kiseki_audit::store::{AuditLog, AuditOps, AuditQuery};
     use kiseki_audit::{error::AuditError, AuditEvent};
+    use kiseki_common::cluster_nodes::ClusterNodes;
     use kiseki_control::iam::{
         AccessLevel, AccessRequestRegistry, AccessScope, LocalAccessRequests,
     };
@@ -280,7 +281,7 @@ mod tests {
                 s3_addr: String::new(),
                 nfs_addr: String::new(),
                 metrics_addr: String::new(),
-                nodes: Default::default(),
+                nodes: ClusterNodes::default(),
             },
             compositions: Some(Arc::new(compositions)),
             local_chunk_store: None,

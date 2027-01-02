@@ -284,6 +284,7 @@ impl Telling {
 mod tests {
     use super::*;
     use kiseki_audit::operations::ledger::Ledger;
+    use kiseki_common::cluster_nodes::ClusterNodes;
 
     const fn room(capacity: u64) -> Room {
         Room {
@@ -358,8 +359,10 @@ mod tests {
         };
         let alone = std::collections::BTreeMap::new();
         let group = kiseki_audit::raft::OpenRaftAuditStore::new(1, &alone, None);
-        let others =
-            crate::audit_forward::GrpcForwardTransport::plaintext(Default::default(), "n".into());
+        let others = crate::audit_forward::GrpcForwardTransport::plaintext(
+            ClusterNodes::default(),
+            "n".into(),
+        );
         let telling = Telling {
             way: ToTheLeader {
                 group: Arc::new(group.await.unwrap()),

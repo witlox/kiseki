@@ -2,6 +2,7 @@
 
 use std::sync::Mutex;
 
+use kiseki_common::cluster_nodes::NodeAddresses;
 use kiseki_composition::sealing::DeltaCodecError;
 use kiseki_control::control_audit::{AuditPhase, ControlAuditRecorder};
 use tonic::Code;
@@ -414,7 +415,7 @@ async fn a_node_without_room_gets_no_shards() {
         "it is asked for all: {too_many}"
     );
     // It is started with another node, which is not there.
-    let two = (1..=2).map(|id| (id, Default::default())).collect();
+    let two = (1..=2).map(|id| (id, NodeAddresses::default())).collect();
     there.by.nodes.replace(two);
     let away = "node 2 does not answer";
     for _ in 0..2 {
@@ -602,7 +603,7 @@ async fn a_node_that_came_later_is_to_have_its_part() {
         maker.by.places(&map, &[1, 2].into(), bucket)
     };
     assert_eq!(places(), one);
-    let two = (1..=2).map(|id| (id, Default::default())).collect();
+    let two = (1..=2).map(|id| (id, NodeAddresses::default())).collect();
     maker.by.nodes.replace(two);
     let refused = maker.by.are_enough(&one).await.unwrap_err();
     assert!(refused.message().contains("and 2 are needed"), "{refused}");

@@ -6,6 +6,7 @@ use axum::extract::State;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Router;
+use kiseki_common::cluster_nodes::ClusterNodes;
 
 use super::aggregator::MetricsAggregator;
 use super::auth::{admin_required, cluster_info_required, AuthConfig};
@@ -82,7 +83,7 @@ pub struct NodeInfo {
     pub s3_addr: String,
     pub nfs_addr: String,
     pub metrics_addr: String,
-    pub nodes: kiseki_common::cluster_nodes::ClusterNodes,
+    pub nodes: ClusterNodes,
 }
 
 /// One row in the `/cluster/info` `shards` array (ADR-008 rev 2).
@@ -1236,7 +1237,7 @@ mod cluster_info_rev2_tests {
                 s3_addr: "10.0.0.1:9000".to_owned(),
                 nfs_addr: "10.0.0.1:2049".to_owned(),
                 metrics_addr: "10.0.0.1:9090".to_owned(),
-                nodes: Default::default(),
+                nodes: ClusterNodes::default(),
             },
             compositions: None,
             local_chunk_store: None,
@@ -1327,7 +1328,7 @@ mod ui_router_auth_tests {
                 s3_addr: "10.0.0.1:9000".to_owned(),
                 nfs_addr: "10.0.0.1:2049".to_owned(),
                 metrics_addr: "10.0.0.1:9090".to_owned(),
-                nodes: Default::default(),
+                nodes: ClusterNodes::default(),
             },
             compositions: None,
             local_chunk_store: None,
@@ -1657,7 +1658,7 @@ mod admin_inspect_composition_tests {
                 s3_addr: "10.0.0.1:9000".to_owned(),
                 nfs_addr: "10.0.0.1:2049".to_owned(),
                 metrics_addr: "10.0.0.1:9090".to_owned(),
-                nodes: Default::default(),
+                nodes: ClusterNodes::default(),
             },
             compositions: Some(store),
             local_chunk_store: None,

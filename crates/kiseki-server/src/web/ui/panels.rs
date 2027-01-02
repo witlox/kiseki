@@ -438,7 +438,7 @@ async fn nodes(look: &Look<'_>) -> Html {
             (Html::text("out for good"), Html::text("-"))
         } else if draining.contains(&node) {
             let how = Html::stands(Stands::Watch, "drains").and(trouble(said.get(&id)));
-            (how, drain_goes_on(&known, &draining, id))
+            (how, drain_goes_on(known, &draining, id))
         } else {
             let how = match said.get(&id) {
                 Some(Says::Well) => Html::stands(Stands::Well, "in"),

@@ -3,6 +3,7 @@ use super::*;
 use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 use std::sync::Mutex;
 
+use kiseki_common::cluster_nodes::NodeAddresses;
 use kiseki_common::ids::NodeId;
 use kiseki_log::old_keys::StillOld;
 use kiseki_log::shard::ShardConfig;
@@ -562,7 +563,7 @@ async fn a_node_that_came_later_is_asked_what_it_has() {
     let control = control_with(Arc::new(NoopApplyHook), None).await;
     let holds = async || super::super::who_can_hold(&nodes, 4, Some(&control)).await;
     assert_eq!(holds().await, [1, 2, 4]);
-    nodes.replace((2..=3).map(|id| (id, Default::default())).collect());
+    nodes.replace((2..=3).map(|id| (id, NodeAddresses::default())).collect());
     // Node 1 votes in the control plane.
     assert_eq!(holds().await, [1, 2, 3, 4]);
 }
