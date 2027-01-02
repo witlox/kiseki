@@ -22449,6 +22449,8 @@ Four tests were missing. The code was right each time:
 - *I-V2:* a read over NFS is told to ask again while another client's write to the file cannot be stored, and does not get the file as it was (`writes_wait_for_nodes_that_are_away`).
 - *I-A7:* the bootstrap namespace is the bootstrap tenant's in the record of a hold (`the_bootstrap_namespace_belongs_to_the_bootstrap_tenant`).
 
+**A test that could wait for ever.** `a_write_enters_the_log_once_and_none_below_the_floor` failed in CI run 53230824283 ("never: the floor"), and nothing in this change touches the log. Four places in `settled_floor.rs` waited until the floor was *past* the time of the last write. It can stop at the same millisecond: the write is settled then, and an idle shard asks for no higher floor (`a_floor_at_the_time_of_a_write_settles_it`). They wait until it has *reached* that time now.
+
 **Escalations.** The Status line of 30 files in `specs/escalations/` was brought up to date; 15 of them are closed.
 
 **Without a caller, found on the way:** `check_integrity` and `lock_memory_pages` (`kiseki-server/src/integrity.rs`), `delete_owners` (`kiseki-chunk-cluster/src/slab_store.rs`), `emit_chunk_and_delta_with_forwarding` (`kiseki-composition/src/log_bridge.rs`). None is proven. Each is called or removed in step 6.

@@ -457,7 +457,7 @@ fn a_write_enters_the_log_once_and_none_below_the_floor() {
         cluster
             .up
             .values()
-            .all(|s| s.settled_ms() > first.perspective_seq.0.physical_ms + 10_000)
+            .all(|s| s.settled_ms() >= first.perspective_seq.0.physical_ms + 10_000)
     });
     for node in 1..=3 {
         cluster.write(node, first.clone()).unwrap_err();
@@ -489,7 +489,7 @@ fn a_write_given_up_is_decided_on_an_idle_shard() {
     eventually("a write", || cluster.write(1, first.clone()).is_ok());
     eventually(
         "the floor has passed it, and there is nothing to settle",
-        || cluster.up[&4].settled_ms() > first.perspective_seq.0.physical_ms + 10_000,
+        || cluster.up[&4].settled_ms() >= first.perspective_seq.0.physical_ms + 10_000,
     );
     let lost = intent(now_ms(), 2);
     eventually("the lost write is decided", || {
@@ -520,7 +520,7 @@ fn an_old_write_gets_in_until_the_shard_has_decided() {
     let first = intent(now_ms(), 1);
     eventually("a write", || cluster.write(1, first.clone()).is_ok());
     eventually("nothing is left to settle", || {
-        cluster.up[&1].settled_ms() > first.perspective_seq.0.physical_ms + 10_000
+        cluster.up[&1].settled_ms() >= first.perspective_seq.0.physical_ms + 10_000
     });
     let away_with = |cluster: &mut Cluster, key: u8| {
         cluster.stop(3);
@@ -1552,7 +1552,7 @@ fn an_acknowledged_write_outlives_one_lost_disk() {
     });
     let store = &cluster.up[&keeps];
     eventually("there is nothing left to settle", || {
-        store.settled_ms() > sent_ms + 10_000
+        store.settled_ms() >= sent_ms + 10_000
     });
     eventually("the loss is seen", || {
         store.lost_members(SHARD) == [lost].into()
