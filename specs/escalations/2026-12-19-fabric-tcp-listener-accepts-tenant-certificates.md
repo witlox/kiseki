@@ -1,6 +1,9 @@
 # The fabric TCP-framed listener accepted tenant certificates
 
-**Status:** fixed in code (branch `fix/fabric-tcp-role`, 2026-12-19);
+**Status** (2027-01-02): **partly open.** The code is fixed (#427). Left: no invariant
+says that the fabric takes only fabric certificates.
+
+**Earlier status:** fixed in code (branch `fix/fabric-tcp-role`, 2026-12-19);
 spec gap open (analyst).
 
 **Found by:** an adversary review of the D29a-iii forwarding design,

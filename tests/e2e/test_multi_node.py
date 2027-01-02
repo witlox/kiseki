@@ -1,11 +1,11 @@
-"""E2E: 3-node Raft cluster — direct gRPC log API + Docker container restart.
+"""E2E: 3-node Raft cluster — the log of each node + Docker container restart.
 
 The BDD `ClusterHarness` (crates/kiseki-acceptance) covers the
 S3-client view of cluster behavior using process-kill failover. This
 file's remaining tests cover what BDD genuinely can't:
 
-  * Direct gRPC `LogService` API (AppendDelta / ReadDeltas) — BDD
-    only exercises the S3 / NFS gateways, not the raw log surface.
+  * What is in the log of each node (gRPC `LogService.ReadDeltas`) — BDD
+    asks the S3 / NFS gateways, not the log.
   * Docker-container failover — `docker compose stop` re-associates
     the virtual NIC and re-resolves DNS hostnames; a process kill
     inside one host does not.
@@ -33,7 +33,9 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).parent / "proto"))
 
-from conftest import BOOTSTRAP_SHARD_UUID, BOOTSTRAP_TENANT_UUID
+from conftest import BOOTSTRAP_SHARD_UUID
+from helpers import log
+from helpers.budgets import scaled
 from helpers.cluster import (
     ClusterInfo,
     _wait_for_ready,
@@ -55,6 +57,13 @@ NODE_ADDRS = {
     3: "127.0.0.1:9120",
 }
 
+# The S3 listener of each node.
+NODE_S3 = {
+    1: "http://127.0.0.1:9000",
+    2: "http://127.0.0.1:9010",
+    3: "http://127.0.0.1:9020",
+}
+
 # NodeId → docker compose service name.
 NODE_SERVICES = {
     1: "kiseki-node1",
@@ -71,77 +80,6 @@ def cluster() -> Generator[ClusterInfo, None, None]:
     time.sleep(5)
     yield info
     stop_cluster(info)
-
-
-def _make_timestamp(ms: int = 5000) -> common_pb2.DeltaTimestamp:
-    return common_pb2.DeltaTimestamp(
-        hlc=common_pb2.HybridLogicalClock(physical_ms=ms, logical=0, node_id=1),
-        wall=common_pb2.WallTime(millis_since_epoch=ms, timezone="UTC"),
-        quality=1,
-    )
-
-
-def _append_delta(addr: str, payload: bytes) -> int:
-    """Append a delta and return the sequence number."""
-    channel = grpc.insecure_channel(addr)
-    stub = log_pb2_grpc.LogServiceStub(channel)
-    resp = stub.AppendDelta(
-        log_pb2.AppendDeltaRequest(
-            shard_id=common_pb2.ShardId(value=BOOTSTRAP_SHARD_UUID),
-            tenant_id=common_pb2.OrgId(value=BOOTSTRAP_TENANT_UUID),
-            operation=1,
-            timestamp=_make_timestamp(),
-            hashed_key=bytes([0xAA] * 32),
-            payload=payload,
-            has_inline_data=True,
-        )
-    )
-    channel.close()
-    return resp.sequence
-
-
-def _try_append_delta(addr: str, payload: bytes) -> int | None:
-    """Try to append a delta. Returns sequence number or None if unavailable."""
-    try:
-        return _append_delta(addr, payload)
-    except grpc.RpcError as e:
-        if e.code() == grpc.StatusCode.UNAVAILABLE:
-            return None
-        raise
-
-
-def _read_delta(addr: str, seq: int) -> bytes:
-    """Read a delta by sequence number and return its payload."""
-    channel = grpc.insecure_channel(addr)
-    stub = log_pb2_grpc.LogServiceStub(channel)
-    resp = stub.ReadDeltas(
-        log_pb2.ReadDeltasRequest(
-            shard_id=common_pb2.ShardId(value=BOOTSTRAP_SHARD_UUID),
-            **{"from": seq, "to": seq},
-        )
-    )
-    channel.close()
-    assert len(resp.deltas) >= 1, f"no delta at seq {seq}"
-    return resp.deltas[0].payload.ciphertext
-
-
-def _read_delta_safe(addr: str, seq: int) -> bytes | None:
-    """Read a delta, returning None if not found or unavailable."""
-    try:
-        channel = grpc.insecure_channel(addr)
-        stub = log_pb2_grpc.LogServiceStub(channel)
-        resp = stub.ReadDeltas(
-            log_pb2.ReadDeltasRequest(
-                shard_id=common_pb2.ShardId(value=BOOTSTRAP_SHARD_UUID),
-                **{"from": seq, "to": seq},
-            )
-        )
-        channel.close()
-        if len(resp.deltas) == 0:
-            return None
-        return resp.deltas[0].payload.ciphertext
-    except grpc.RpcError:
-        return None
 
 
 def _find_leader(nodes: list) -> tuple[int, str]:
@@ -204,80 +142,52 @@ def _find_leader_with_retry(nodes: list, exclude_id: int | None = None) -> tuple
 #   * test_leader_elected
 
 
-@pytest.mark.e2e
-def test_write_to_leader(cluster: ClusterInfo) -> None:
-    """The Raft leader accepts writes to the bootstrap shard."""
-    leader_id, leader_addr = _find_leader(cluster.nodes)
-    payload = b"leader-write-test"
-    seq = _append_delta(leader_addr, payload)
-    assert seq >= 1, f"leader (node {leader_id}) returned invalid sequence {seq}"
-
-    # Read back from leader.
-    data = _read_delta(leader_addr, seq)
-    assert data == payload, "leader read-back payload mismatch"
+def _wait_for_delta(node_id: int, seq: int, sealed: bytes) -> None:
+    """Until the log of a node has the delta, with the same bytes."""
+    deadline = time.monotonic() + scaled(10)
+    found: list[bytes] = []
+    while time.monotonic() < deadline:
+        try:
+            deltas = log.read(NODE_ADDRS[node_id], seq, seq)
+            found = [d.payload.ciphertext for d in deltas]
+        except grpc.RpcError:
+            pass
+        if found:
+            break
+        time.sleep(0.2)
+    assert found == [sealed], f"delta {seq} at node {node_id}"
 
 
 @pytest.mark.e2e
 def test_cross_node_replication(cluster: ClusterInfo) -> None:
-    """Write to leader, read from followers — validates Raft replication.
-
-    This is the core Phase I2 test: a delta committed on the leader
-    must be readable from all follower nodes via their state machines.
-    """
+    """Each node has in its log what was written at the leader, byte for byte."""
     leader_id, leader_addr = _find_leader(cluster.nodes)
-
-    # Write through the leader.
-    payload = b"replicated-delta-i2"
-    seq = _append_delta(leader_addr, payload)
-    assert seq >= 1
-
-    # Give replication a moment to propagate.
-    time.sleep(1)
-
-    # Read from ALL nodes (leader + followers).
-    for node_id, addr in NODE_ADDRS.items():
-        data = _read_delta_safe(addr, seq)
-        assert data is not None, (
-            f"node {node_id} ({addr}) does not have delta at seq {seq} — "
-            f"replication from leader {leader_id} failed"
-        )
-        assert data == payload, (
-            f"node {node_id} payload mismatch: expected {payload!r}, got {data!r}"
-        )
+    delta = log.put_and_find(leader_addr, NODE_S3[leader_id], "replicated", b"to all")
+    for node_id in NODE_ADDRS:
+        _wait_for_delta(node_id, delta.header.sequence, delta.payload.ciphertext)
 
 
 @pytest.mark.e2e
 def test_follower_rejects_writes(cluster: ClusterInfo) -> None:
-    """Non-leader nodes reject writes with UNAVAILABLE."""
-    leader_id, _ = _find_leader(cluster.nodes)
-
-    # Find a follower.
-    for node_id, addr in NODE_ADDRS.items():
-        if node_id != leader_id:
-            result = _try_append_delta(addr, b"follower-write")
-            assert result is None, (
-                f"follower node {node_id} accepted a write (expected UNAVAILABLE)"
-            )
-            break
+    """A node that does not lead the shard appends nothing that another node sends it."""
+    leader_id, leader_addr = _find_leader(cluster.nodes)
+    # It is sealed, so that what refuses it is not the check of that.
+    stored = log.put_and_find(leader_addr, NODE_S3[leader_id], "to-append-again", b"once")
+    payload = stored.payload.ciphertext
+    for node_id in NODE_ADDRS.keys() - {leader_id}:
+        with pytest.raises(grpc.RpcError) as refused:
+            log.append(NODE_ADDRS[node_id], payload)
+        assert refused.value.code() == grpc.StatusCode.UNAVAILABLE, refused.value
+    deltas = log.read(leader_addr, stored.header.sequence, log.health(leader_addr).tip)
+    assert [d.payload.ciphertext for d in deltas].count(payload) == 1
 
 
 @pytest.mark.e2e
 def test_leader_failover(cluster: ClusterInfo) -> None:
-    """Stopping the leader triggers election; new leader accepts writes.
-
-    Stop the current leader, wait for a new leader to be elected
-    among the remaining 2 nodes, verify writes succeed on the new
-    leader.
-    """
+    """The leader's container stops: another node leads, has what was written
+    before, and takes writes. The old leader comes back and catches up."""
     leader_id, leader_addr = _find_leader(cluster.nodes)
-
-    # Write a delta before failover.
-    payload_before = b"before-failover"
-    seq_before = _append_delta(leader_addr, payload_before)
-    assert seq_before >= 1
-
-    # Give replication time.
-    time.sleep(1)
+    before = log.put_and_find(leader_addr, NODE_S3[leader_id], "before", b"before")
 
     # Stop the leader.
     leader_service = NODE_SERVICES[leader_id]
@@ -291,31 +201,14 @@ def test_leader_failover(cluster: ClusterInfo) -> None:
     new_leader_id, new_leader_addr = _find_leader_with_retry(surviving_nodes, exclude_id=leader_id)
     assert new_leader_id != leader_id, "old leader should not be the new leader"
 
-    # New leader should accept writes.
-    payload_after = b"after-failover"
-    seq_after = _append_delta(new_leader_addr, payload_after)
-    assert seq_after >= 1, "new leader failed to accept write after failover"
-
-    # Data written before failover should still be readable on surviving nodes.
-    data = _read_delta_safe(new_leader_addr, seq_before)
-    assert data == payload_before, (
-        f"pre-failover data lost on new leader: expected {payload_before!r}, got {data!r}"
+    after = log.put_and_find(
+        new_leader_addr, NODE_S3[new_leader_id], "after", b"after"
     )
+    _wait_for_delta(new_leader_id, before.header.sequence, before.payload.ciphertext)
 
     # Restart the old leader.
     start_node(COMPOSE_FILE, leader_service)
     _wait_for_ready(leader_addr)
 
-    # Give the restarted node time to rejoin and catch up.
-    time.sleep(5)
-
-    # The restarted node should be healthy.
-    channel = grpc.insecure_channel(leader_addr)
-    stub = log_pb2_grpc.LogServiceStub(channel)
-    resp = stub.ShardHealth(
-        log_pb2.ShardHealthRequest(
-            shard_id=common_pb2.ShardId(value=BOOTSTRAP_SHARD_UUID),
-        )
-    )
-    assert resp.info is not None, "restarted node shard health returned None"
-    channel.close()
+    for delta in (before, after):
+        _wait_for_delta(leader_id, delta.header.sequence, delta.payload.ciphertext)

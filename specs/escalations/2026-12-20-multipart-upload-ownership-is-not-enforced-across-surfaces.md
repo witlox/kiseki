@@ -1,6 +1,9 @@
 # Multipart upload ownership is enforced only on the native handlers
 
-**Status:** ownership fixed; D35b open (analyst).
+**Status** (2027-01-02): **partly open.** Ownership is fixed (GH #546). Left: D35b, an
+upload that spans a key rotation.
+
+**Earlier status:** ownership fixed; D35b open (analyst).
 - The native half is fixed (#453, 2026-12-20).
 - Key-epoch grace (item 3) is fixed on branch `parity/signing-grace`.
 - The S3 half and namespace ownership at init are fixed (2026-12-26, D35

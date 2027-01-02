@@ -60,12 +60,9 @@ Feature: Persistence and crash recovery (ADR-022)
 
   # === Raft snapshots ===
 
-  @library @slow
-  Scenario: Snapshot taken after 10,000 entries
-    Given 10,000 deltas have been written since last snapshot
-    Then a snapshot is automatically created
-    And the snapshot contains the full state machine state
-    And log entries before the snapshot can be truncated
+  # "Snapshot taken after 10,000 entries" is multi-node-raft.feature, "A node that catches
+  # up by a Raft snapshot has the bytes of small objects (I-SF5)": the servers take the
+  # snapshot by themselves, the log before it goes, and another node is made from it.
 
   @library @slow
   Scenario: Restore from snapshot + replay
@@ -92,12 +89,9 @@ Feature: Persistence and crash recovery (ADR-022)
     Then the chunk is readable via the gateway (decrypt + return)
     And the plaintext matches the original
 
-  @library @slow
-  Scenario: Pool file integrity
-    Given 1000 chunks stored in pool file "fast-nvme-dev0.pool"
-    When the server is restarted
-    Then all 1000 chunks are accessible
-    And their offsets in the pool file are correct
+  # "Pool file integrity" and "Inline small files survive restart" are "An acknowledged S3
+  # object survives a clean server restart" above: one object in the pool file, one in the
+  # log.
 
   # === View watermarks ===
 
@@ -118,14 +112,6 @@ Feature: Persistence and crash recovery (ADR-022)
     And the current epoch is still 3
 
   # === Small-file inline content persistence (ADR-030) ===
-
-  @library @slow
-  Scenario: Inline small files survive restart
-    Given 100 files below the inline threshold were written
-    And their content is in small/objects (fjall, ADR-022 rev-5)
-    When the server is restarted
-    Then all 100 files are readable from small/objects (fjall, ADR-022 rev-5)
-    And their encrypted content matches the original writes
 
   @library @slow
   Scenario: Inline files included in Raft snapshot

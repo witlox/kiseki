@@ -1,12 +1,11 @@
-diff --git a/crates/kiseki-server/src/cluster_control/state_machine.rs b/crates/kiseki-server/src/cluster_control/state_machine.rs
 --- a/crates/kiseki-server/src/cluster_control/state_machine.rs
 +++ b/crates/kiseki-server/src/cluster_control/state_machine.rs
-@@ -952,7 +952,7 @@
-             draining_nodes: inner.draining_nodes.clone(),
-             evicted_nodes: inner.evicted_nodes.clone(),
-             retention_holds: inner.retention_holds.clone(),
--            access_requests: inner.access_requests.clone(),
-+            access_requests: kiseki_control::iam::AccessRequests::default(), // MUTANT
-             cluster_profile: inner.cluster_profile.clone(),
-             unmapped_shards: inner.unmapped_shards.clone(),
-         };
+@@ -497,7 +497,7 @@
+             draining_nodes: self.draining_nodes.clone(),
+             evicted_nodes: self.evicted_nodes.clone(),
+             retention_holds: self.retention_holds.clone(),
+-            access_requests: self.access_requests.clone(),
++            access_requests: kiseki_control::iam::AccessRequests::default(),
+             cluster_profile: self.cluster_profile.clone(),
+             staleness: self.staleness.clone(),
+             prepared_splits: self.prepared_splits.clone(),

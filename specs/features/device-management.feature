@@ -18,19 +18,14 @@ Feature: Device management and pool capacity (ADR-024)
   # its chunks are stored again" (chunk-storage.feature), on running servers, and the tests in
   # kiseki-server/src/devices/tests.rs, a cancelled evacuation included.
 
-  @library
-  Scenario: Device failure triggers automatic EC repair
-    Given chunk "c1" has EC 4+2 fragments on devices [d1, d2, d3, d4, d5, d6]
-    When device "d3" fails (unresponsive)
-    Then the device state transitions to "Failed"
-    And EC repair is triggered automatically for all chunks on "d3"
-    And chunk "c1" is reconstructed from fragments on [d1, d2, d4, d5, d6]
-    And the repaired fragment is placed on a healthy device
-    And the repair event is recorded in the audit log
+  # Device failure: "A dead disk is given up when its chunks are stored again"
+  # (chunk-storage.feature) as well.
 
   # === Capacity thresholds (per device class) ===
 
-  @library
+  # Not built: nothing acts on these states (I-C5), and PoolStatus uses 70%
+  # and 85% for every class of device.
+  @library @deferred-feature
   Scenario: NVMe pool enters Warning state at 75%
     Given pool "fast-nvme" is at 74% capacity
     When a write brings it to 76%
@@ -38,7 +33,8 @@ Feature: Device management and pool capacity (ADR-024)
     And a telemetry event is emitted
     And writes continue to succeed
 
-  @library
+  # Not built, as above.
+  @library @deferred-feature
   Scenario: NVMe pool enters Critical state at 85% — new placements rejected
     Given pool "fast-nvme" is at 84% capacity
     When a write brings it to 86%
@@ -46,18 +42,16 @@ Feature: Device management and pool capacity (ADR-024)
     And new chunk placements to "fast-nvme" are rejected
     And the placement engine redirects to a sibling NVMe pool if available
 
-  @library
+  # Not built, as above.
+  @library @deferred-feature
   Scenario: HDD pool tolerates higher fill — Warning at 85%
     Given pool "bulk-hdd" is at 84% capacity
     Then the pool health is still "Healthy"
     When a write brings it to 86%
     Then the pool health transitions to "Warning"
 
-  @library
-  Scenario: Pool at Full returns ENOSPC
-    Given pool "fast-nvme" is at 97% (Full for NVMe)
-    When a client attempts to write a chunk
-    Then the write is rejected with ENOSPC
+  # A full pool: "Chunk pool full returns a clean 507, not a 500"
+  # (multi-node-raft.feature), on a running server.
 
   # @unit scenarios moved to crate-level unit tests:
   #   - pool.rs: pool_redirection_stays_within_device_class, no_sibling_pool_returns_enospc
@@ -65,14 +59,16 @@ Feature: Device management and pool capacity (ADR-024)
 
   # === Automatic evacuation on health warnings ===
 
-  @library
+  # Not built: no node reads what a drive says of its own health (I-D3).
+  @library @deferred-feature
   Scenario: SSD SMART wear triggers auto-evacuation
     Given device "dev-1" in pool "fast-nvme" reports SMART wear 92%
     Then the device is automatically marked "Evacuating"
     And background migration begins without admin intervention
     And an alert is emitted for the cluster admin
 
-  @library
+  # Not built, as above.
+  @library @deferred-feature
   Scenario: HDD bad sectors trigger auto-evacuation
     Given device "dev-5" in pool "bulk-hdd" reports 150 reallocated sectors
     Then the device is automatically marked "Evacuating"
@@ -84,7 +80,8 @@ Feature: Device management and pool capacity (ADR-024)
 
   # === System partition monitoring ===
 
-  @library
+  # Not built: no node looks at the RAID of its system partition.
+  @library @deferred-feature
   Scenario: System partition RAID-1 degraded — warning
     Given the system partition is RAID-1 on 2 SSDs
     When one SSD fails
@@ -92,7 +89,8 @@ Feature: Device management and pool capacity (ADR-024)
     And Kiseki continues operating normally
     And the cluster admin is alerted to replace the drive
 
-  @library
+  # Not built, as above.
+  @library @deferred-feature
   Scenario: System partition both drives failed — refuse to start
     Given both system RAID-1 drives have failed
     When Kiseki attempts to start

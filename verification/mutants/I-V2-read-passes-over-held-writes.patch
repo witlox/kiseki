@@ -1,0 +1,10 @@
+--- a/crates/kiseki-gateway/src/nfs_ops.rs
++++ b/crates/kiseki-gateway/src/nfs_ops.rs
+@@ -825,7 +825,6 @@
+     async fn store_all(&self, fh: &FileHandle) -> Result<bool, GatewayError> {
+         match self.flush_for(fh, &For::Others).await {
+             Ok(stored) => Ok(stored.is_some()),
+-            Err(e @ GatewayError::ServiceUnavailable(_)) => Err(e),
+             Err(e) => {
+                 // Dropped. Whoever wrote it sees that on COMMIT, and this
+                 // reader gets what is stored. That there is no such file may be

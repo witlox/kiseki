@@ -1,6 +1,9 @@
 # ADR-040's `exhausted_retries` promotion advances past an acknowledged write
 
-**Status** (2026-12-15): **open**. The spec is amended (I-CP6, `theorem.md`
+**Status** (2027-01-02): **partly open.** The code follows I-CP6. Left is text only (GH
+#368).
+
+**Earlier status** (2026-12-15): **open**. The spec is amended (I-CP6, `theorem.md`
 §7 G35c). ADR-040 and the build are not.
 
 **Date:** 2026-12-15

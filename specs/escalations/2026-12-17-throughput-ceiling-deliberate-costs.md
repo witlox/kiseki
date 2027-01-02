@@ -1,6 +1,9 @@
 # Throughput ceiling: implementation costs the theorem does not require, and two hardware doc errors
 
-**Status** (2026-12-17): **open (architect)** for §1 — no code changed,
+**Status** (2027-01-02): **partly open.** Item 1 is fixed (#599). Items 2 to 7 are
+decisions that are still owed.
+
+**Earlier status** (2026-12-17): **open (architect)** for §1 — no code changed,
 each item is a decision, not a defect. §2's two doc errors are **fixed in
 place** by the change that adds this file.
 

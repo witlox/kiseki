@@ -16,9 +16,6 @@ pub struct ClusterState {
     pub replaced_body: Option<Vec<u8>>,
     pub last_etag: Option<String>,
     pub last_error: Option<String>,
-    /// Quorum-error sightings during a scenario — the scenario "the
-    /// server did not report quorum errors" asserts this stays empty.
-    pub quorum_errors: Vec<String>,
     /// Node id of the leader that was killed mid-scenario, if any.
     pub killed_leader: Option<u64>,
     /// Node ids killed by `Nfollower nodes are killed` — used by the EC

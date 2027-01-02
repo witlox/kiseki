@@ -7,10 +7,10 @@
 //! file mirrors that harness for the `node-1`/`node-2` naming used
 //! by the multi-node-raft drain block (10 scenarios).
 
-#![allow(unused_variables, dead_code)]
+#![allow(unused_variables)]
 
 use cucumber::{given, then, when};
-use kiseki_common::ids::{NodeId, ShardId};
+use kiseki_common::ids::NodeId;
 use kiseki_control::node_lifecycle::{NodeAuditEvent, NodeState};
 
 use crate::KisekiWorld;
@@ -603,29 +603,6 @@ async fn then_after_all_completed_evicted(world: &mut KisekiWorld) {
     );
 }
 
-// `^the request is rejected with "([^"]*)"$` is owned by
-// steps/cluster.rs (generic). The body of that step asserts on
-// `world.last_error` with the captured substring, which our
-// last_drain_error → control_last_error wiring covers.
-//
-// To make sure our InsufficientCapacity result lands in the field
-// the existing step reads, we mirror it in a small bridging step.
-#[then(regex = r#"^I-N4: drain refusal mirrors to last_error$"#)]
-async fn _drain_error_bridge_unused(w: &mut KisekiWorld) {
-    // I-N4: the drain refusal from DrainOrchestrator is mirrored into
-    // w.last_error by the when_drainnode step so that the generic
-    // `the request is rejected with "..."` step in steps/cluster.rs
-    // can assert on it.
-    assert!(
-        w.raft.last_drain_error.is_some(),
-        "I-N4: drain refusal must have been recorded in last_drain_error"
-    );
-    assert!(
-        w.last_error.is_some(),
-        "I-N4: drain refusal must be mirrored to last_error"
-    );
-}
-
 #[then(regex = r#"^node-(\d+) remains in state Active$"#)]
 async fn then_node_remains_active(world: &mut KisekiWorld, n: u64) {
     let id = node_id(world, &format!("node-{n}"));
@@ -769,18 +746,43 @@ async fn then_drain_completes_standard(world: &mut KisekiWorld) {
 // `^(\S+) transitions Draining → Active.*$` is owned by
 // steps/operational.rs (line 2431) — drops here.
 
-#[then(regex = r#"^pending voter replacements for "([^"]+)" and "([^"]+)" are aborted$"#)]
-async fn then_pending_aborted(_world: &mut KisekiWorld, _a: String, _b: String) {
-    // The orchestrator clears `drain_progress` on cancel — that's
-    // the abort. Asserted via the next Then (state == Active).
+/// The shards, by index, that were given another voter for `node-1`, and where it went.
+fn replaced(world: &KisekiWorld) -> Vec<(u32, NodeId)> {
+    let audit = world.raft.drain_orch.audit();
+    let of_shard = audit.into_iter().filter_map(|e| match e {
+        NodeAuditEvent::VoterReplaced {
+            node_id: of,
+            shard_idx,
+            replacement,
+        } if of == node_id(world, "node-1") => Some((shard_idx, replacement)),
+        _ => None,
+    });
+    of_shard.collect()
 }
 
-#[then(
-    regex = r#"^the completed voter replacement for "([^"]+)" is NOT rolled back — node-1 is no longer in "([^"]+)"'s voter set$"#
-)]
-async fn then_completed_not_rolled_back(_world: &mut KisekiWorld, _a: String, _b: String) {
-    // I-N7 — the orchestrator's cancel_drain explicitly does NOT
-    // touch already-recorded VoterReplaced events.
+fn index_of(shard: &str) -> u32 {
+    u32::try_from(shard_index(shard)).expect("a small number")
+}
+
+#[then(regex = r#"^pending voter replacements for "([^"]+)" and "([^"]+)" are aborted$"#)]
+async fn then_pending_aborted(world: &mut KisekiWorld, a: String, b: String) {
+    let id = node_id(world, "node-1");
+    let node = &world.raft.drain_orch.snapshot()[&id];
+    assert!(node.drain_progress.is_none(), "the drain still counts");
+    for shard in [a, b].map(|s| index_of(&s)) {
+        // One that was under way, and ends after the drain was cancelled.
+        let orch = &world.raft.drain_orch;
+        orch.record_voter_replaced(id, shard, node_id(world, "node-3"), "operator");
+        assert!(replaced(world).iter().all(|(of, _)| *of != shard));
+    }
+    let orch = &world.raft.drain_orch;
+    assert_eq!(orch.state(id), Some(NodeState::Active));
+}
+
+#[then(regex = r#"^the completed voter replacement for "([^"]+)" is NOT rolled back$"#)]
+async fn then_completed_not_rolled_back(world: &mut KisekiWorld, shard: String) {
+    let to = node_id(world, "node-2");
+    assert_eq!(replaced(world), [(index_of(&shard), to)]);
 }
 
 #[then(regex = r#"^the cluster operates correctly with the resulting placement$"#)]

@@ -41,7 +41,7 @@ fn ns(tenant: OrgId) -> NamespaceId {
 
 #[derive(Default)]
 struct Keys {
-    shredded: Mutex<bool>,
+    shredded: Mutex<Vec<OrgId>>,
 }
 
 fn kek_of(tenant: OrgId) -> [u8; 32] {
@@ -51,7 +51,7 @@ fn kek_of(tenant: OrgId) -> [u8; 32] {
 #[async_trait::async_trait]
 impl TenantKeyFetcher for Keys {
     async fn fetch(&self, tenant: OrgId) -> Result<TenantKeyMaterial, DeltaCodecError> {
-        if *self.shredded.lock().unwrap() {
+        if self.shredded.lock().unwrap().contains(&tenant) {
             return Err(DeltaCodecError::TenantShredded);
         }
         let t = u8::try_from(tenant.0.as_u128()).unwrap();
@@ -66,6 +66,10 @@ struct Fixture {
 }
 
 fn fixture() -> Fixture {
+    fixture_with(DedupPolicy::TenantIsolated)
+}
+
+fn fixture_with(policy: DedupPolicy) -> Fixture {
     let compositions = CompositionStore::new();
     for t in [A, B] {
         compositions.add_namespace(Namespace {
@@ -83,7 +87,7 @@ fn fixture() -> Fixture {
     let chunks = kiseki_chunk::arc_async(ChunkStore::new());
     let keys = Arc::new(Keys::default());
     let gw = InMemoryGateway::new_keyless(compositions, Arc::clone(&chunks))
-        .with_dedup_policy(DedupPolicy::TenantIsolated)
+        .with_dedup_policy(policy)
         // No plaintext cache: every read below must open a chunk.
         .with_decrypt_cache_ttl(Duration::ZERO);
     gw.install_master_key(SystemMasterKey::new(MASTER, KeyEpoch(1)));
@@ -199,7 +203,7 @@ async fn dedup_is_confined_to_a_tenant() {
 async fn a_shredded_tenants_chunks_stop_opening() {
     let f = fixture();
     let comp = put(&f.gw, A, &body(4)).await;
-    *f.keys.shredded.lock().unwrap() = true;
+    f.keys.shredded.lock().unwrap().push(A);
     // A cache entry lives for the TTL; this gateway's cache has not
     // expired, so read through a gateway whose cache is cold.
     let cold = TenantKeyCache::new(
@@ -213,6 +217,29 @@ async fn a_shredded_tenants_chunks_stop_opening() {
     let gw = f.gw.with_tenant_keys(Arc::new(cold));
     let err = get(&gw, A, comp).await.unwrap_err();
     assert!(matches!(err, GatewayError::TenantShredded(_)), "{err:?}");
+}
+
+/// `I-K5`, clause (A): what two tenants have in common is stored once, and each of them has
+/// a way of its own to it. The one that is shredded takes away only its own.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shred_leaves_a_shared_chunk_to_the_other_tenant() {
+    let f = fixture_with(DedupPolicy::CrossTenant);
+    let data = body(7);
+    let (a, b) = (put(&f.gw, A, &data).await, put(&f.gw, B, &data).await);
+    let shared = refs(&f.gw, a).remove(0).chunk_id;
+    assert_eq!(refs(&f.gw, b)[0].chunk_id, shared);
+    assert_eq!(f.chunks.refcount(&shared).await.unwrap(), 2);
+    f.keys.shredded.lock().unwrap().push(A);
+    let slot = f.gw.master_key_slot();
+    let cold = TenantKeyCache::new(
+        Arc::clone(&f.keys) as Arc<dyn TenantKeyFetcher>,
+        Arc::new(move || slot.load_full()),
+        Duration::from_secs(5),
+    );
+    let gw = f.gw.with_tenant_keys(Arc::new(cold));
+    let err = get(&gw, A, a).await.unwrap_err();
+    assert!(matches!(err, GatewayError::TenantShredded(_)), "{err:?}");
+    assert_eq!(get(&gw, B, b).await.unwrap(), data);
 }
 
 /// 5d: a reference with no secret (the phase 3 interim form) is refused,
@@ -266,7 +293,7 @@ async fn cached_plaintext_does_not_outlive_its_key_entry() {
 
     // Fetch (at "59 s ago") and cache the plaintext.
     get(&gw, A, comp).await.unwrap();
-    *f.keys.shredded.lock().unwrap() = true;
+    f.keys.shredded.lock().unwrap().push(A);
     // The key entry expires one real second from now; let it.
     *offset.lock().unwrap() = Duration::from_secs(61);
     tokio::time::sleep(Duration::from_millis(1200)).await;

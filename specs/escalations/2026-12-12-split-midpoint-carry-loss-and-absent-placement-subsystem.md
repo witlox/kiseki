@@ -1,6 +1,10 @@
 # Split midpoint carry loss, and the absent automatic placement subsystem
 
-**Status** (triaged 2026-12-15 against `specs/theorem.md`, from this file's own text; not re-verified against code): **open (scope)** — the midpoint defect was fixed in this file; the absent automatic placement subsystem is a scope finding. Clauses: (O) for split; Π for placement. 2026-12-29 (Phase 30): the control plane's caller chooses who leads (`kiseki-server`'s `leaders`), for a drain and for the shard that a split makes, and ADV-033-8 is part of the drain scenario on running servers. Still open: placement that starts by itself.
+**Status** (2027-01-02): **closed.** Splits, merges and moves of votes begin by
+themselves (`crates/kiseki-server/src/by_itself/`), each with a scenario over real
+servers.
+
+**Earlier status** (triaged 2026-12-15 against `specs/theorem.md`, from this file's own text; not re-verified against code): **open (scope)** — the midpoint defect was fixed in this file; the absent automatic placement subsystem is a scope finding. Clauses: (O) for split; Π for placement. 2026-12-29 (Phase 30): the control plane's caller chooses who leads (`kiseki-server`'s `leaders`), for a drain and for the shard that a split makes, and ADV-033-8 is part of the drain scenario on running servers. Still open: placement that starts by itself.
 
 **Date**: 2026-12-12
 **From**: implementer (enforcement-parity phase 18e remainder)

@@ -1468,6 +1468,30 @@ async fn nfs_passes_on_a_refusal_it_meets_after_its_own_floor() {
     assert!(ctx.lookup_by_name("nosuchfile").await.unwrap().is_none());
 }
 
+/// I-CS2: a mount that asks whether what it keeps is still the newest may be told something
+/// old, and no older than an object read.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_is_not_told_of_a_version_by_a_store_behind_the_log() {
+    let log = Arc::new(DecoupledSpyLog::with_intent_ok(true));
+    let gw = Arc::new(setup(Arc::clone(&log) as Arc<dyn LogOps + Send + Sync>));
+    let put = gw.write(write_req(WriteSurface::S3, vec![1; 64])).await;
+    incorporated(
+        &log,
+        &gw,
+        put.expect("S3 write must fast-ack").composition_id,
+    )
+    .await;
+    let who = Requester::unidentified(test_tenant());
+    log.index.store(FAR, Ordering::SeqCst);
+    match gw.object_namespace(&who, test_namespace()).await {
+        Err(GatewayError::ServiceUnavailable(_)) => {}
+        got => panic!("answered on a store behind the log: {got:?}"),
+    }
+    log.index.store(0, Ordering::SeqCst);
+    let up_to_date = gw.object_namespace(&who, test_namespace()).await;
+    up_to_date.expect("it has what the log has");
+}
+
 /// I-V3: REMOVE says whether a file exists. On a store behind the log it
 /// must ask the client to retry, never answer "no such file" or "removed".
 #[tokio::test(flavor = "multi_thread")]
