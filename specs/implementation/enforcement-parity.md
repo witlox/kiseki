@@ -22439,6 +22439,20 @@ What the work showed is not built, or does nothing. None is a safety lemma:
 - `DiscoveryClient` of `kiseki-client` made its answer up and had no caller. Removed.
 - A client without a certificate that a server refuses waits for ever about once in 10,000 times (tonic or hyper, TLS 1.3), so every call needs a limit. The connection pool of `kiseki-client` for gRPC bindings sets none.
 
+**Planted bugs that no longer fitted (2027-01-02).** 48 of the 4,727 patches in `verification/mutants/` did not apply any more, because the code around them had moved. So nobody could tell whether their tests still bite. 42 are written anew, and each was seen to fail its test again. Six went: for five the code is gone, and `I-T1-namespace-owner-write` took out a check that two later ones repeat (the rights, and the last look before the object is stored, with the mutant `I-T1-namespace-arrives-during-a-write`).
+
+The gate `mutant-patches` in `make` and CI now refuses a patch that does not apply. What it does not see: a patch that lands on the same line elsewhere. Two did, `I-V1-nfs-floor-skips-object-floor` and `I-V1-nfs-swallows-refusal`, and they were noticed because their tests passed. **A patch that was written anew counts only after its test failed.**
+
+Four tests were missing. The code was right each time:
+- *I-O6:* a shard that is being given up refuses an intent before it is acknowledged. Only maintenance was tested (`put_intent_and_fan_refuses_what_the_shard_does_not_take`).
+- *I-CS2:* a mount that asks for the version of a file is not answered by a node that is too far behind (`a_client_is_not_told_of_a_version_by_a_store_behind_the_log`).
+- *I-V2:* a read over NFS is told to ask again while another client's write to the file cannot be stored, and does not get the file as it was (`writes_wait_for_nodes_that_are_away`).
+- *I-A7:* the bootstrap namespace is the bootstrap tenant's in the record of a hold (`the_bootstrap_namespace_belongs_to_the_bootstrap_tenant`).
+
+**Escalations.** The Status line of 30 files in `specs/escalations/` was brought up to date; 15 of them are closed.
+
+**Without a caller, found on the way:** `check_integrity` and `lock_memory_pages` (`kiseki-server/src/integrity.rs`), `delete_owners` (`kiseki-chunk-cluster/src/slab_store.rs`), `emit_chunk_and_delta_with_forwarding` (`kiseki-composition/src/log_bridge.rs`). None is proven. Each is called or removed in step 6.
+
 **Found on the way, and added to the work:**
 - *A directory's NFSv4 `change` attribute never changes* (`nfs_ops.rs::directory_attrs`; #556). A kernel client goes by it, and so can show an old listing for as long as it likes. Step 1b, a bug.
 - *The release leaves the keyserver out.* `release.yml` builds `kiseki-keyserver` and does not package it. Without it there is no production cluster. Part of the release step.
