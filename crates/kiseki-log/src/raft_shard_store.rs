@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use kiseki_common::cluster_nodes::ClusterNodes;
 use kiseki_common::ids::{ChunkId, NodeId, OrgId, SequenceNumber, ShardId};
 use kiseki_common::inline_store::InlineKey;
 
@@ -160,7 +161,9 @@ pub struct RaftShardStore {
     /// per ack. `0` disables the gate.
     intent_backlog_limit: u64,
     node_id: u64,
-    peers: BTreeMap<u64, String>,
+    /// Asked each time: a shard store that kept the list of its start would drop the voters
+    /// that came later.
+    nodes: ClusterNodes,
     /// Dedicated runtime for Raft async operations. Kept separate from
     /// the server's main runtime so NFS/FUSE threads can call `block_on`
     /// without nesting, and for Raft RPC server + bootstrap.
@@ -319,7 +322,7 @@ impl RaftShardStore {
     /// performs the quorum intent-write. `min_acks` is read from
     /// `KISEKI_MIN_ACKS` (else [`DEFAULT_MIN_ACKS`]).
     #[must_use]
-    pub fn new(node_id: u64, peers: BTreeMap<u64, String>, data_dir: Option<PathBuf>) -> Self {
+    pub fn new(node_id: u64, nodes: impl Into<ClusterNodes>, data_dir: Option<PathBuf>) -> Self {
         let min_acks = std::env::var("KISEKI_MIN_ACKS")
             .ok()
             .and_then(|v| v.parse().ok())
@@ -362,7 +365,7 @@ impl RaftShardStore {
             min_acks,
             committers: Mutex::new(HashMap::new()),
             node_id,
-            peers,
+            nodes: nodes.into(),
             rt,
             data_dir,
             intent_store_base: None,
@@ -522,8 +525,7 @@ impl RaftShardStore {
     fn watch_peer_disks(&self) {
         let shards = Arc::downgrade(&self.shards);
         let disks = self.peer_disks.clone();
-        let mut others = self.peers.clone();
-        others.remove(&self.node_id);
+        let (nodes, me) = (self.nodes.clone(), self.node_id);
         self.rt.handle().spawn(async move {
             for round in 0_usize.. {
                 let Some(shards) = shards.upgrade() else {
@@ -537,6 +539,8 @@ impl RaftShardStore {
                 // Not every node has every shard open.
                 groups.sort_unstable_by_key(|group| group.0);
                 if let Some(group) = round.checked_rem(groups.len()).map(|i| groups[i]) {
+                    let mut others = nodes.who_can_have().raft().clone();
+                    others.remove(&me);
                     disks.ask(&others, group, None).await;
                 }
                 tokio::time::sleep(PEER_DISKS_EVERY).await;
@@ -584,7 +588,16 @@ impl RaftShardStore {
     /// How many voters `shard_id` was made with.
     #[must_use]
     pub fn placed_voters(&self, shard_id: ShardId) -> usize {
-        self.voter_peers(shard_id).len()
+        let placed = self.voters_placed(shard_id).len();
+        if placed == 0 {
+            return self.nodes.who_can_have().len();
+        }
+        placed
+    }
+
+    /// The Raft address of `node`, if there is such a node.
+    fn addr_of(&self, node: u64) -> Option<String> {
+        self.nodes.who_can_have().raft().get(&node).cloned()
     }
 
     /// Borrow the dedicated Raft tokio runtime handle. The
@@ -659,7 +672,7 @@ impl RaftShardStore {
         Ok(round_members(&store.membership_view())
             .into_iter()
             .filter(|v| *v != self.node_id)
-            .filter_map(|v| self.peers.get(&v).cloned())
+            .filter_map(|v| self.addr_of(v))
             .collect())
     }
 
@@ -689,10 +702,9 @@ impl RaftShardStore {
             .current_leader_id()
             .ok_or(LogError::LeaderUnavailable(shard_id))?;
         let addr = self
-            .peers
-            .get(&leader)
+            .addr_of(leader)
             .ok_or(LogError::LeaderUnavailable(shard_id))?;
-        crate::intent_sync::fetch_read_barrier(addr, shard_id, None)
+        crate::intent_sync::fetch_read_barrier(&addr, shard_id, None)
             .await
             .map(SequenceNumber)
             .map_err(|_| LogError::LeaderUnavailable(shard_id))
@@ -730,10 +742,9 @@ impl RaftShardStore {
             .current_leader_id()
             .ok_or(LogError::LeaderUnavailable(shard_id))?;
         let addr = self
-            .peers
-            .get(&leader)
+            .addr_of(leader)
             .ok_or(LogError::LeaderUnavailable(shard_id))?;
-        crate::intent_sync::fetch_rights_barrier(addr, shard_id, keys)
+        crate::intent_sync::fetch_rights_barrier(&addr, shard_id, keys)
             .await
             .map(SequenceNumber)
     }
@@ -755,10 +766,9 @@ impl RaftShardStore {
             .current_leader_id()
             .ok_or(LogError::LeaderUnavailable(shard_id))?;
         let addr = self
-            .peers
-            .get(&leader)
+            .addr_of(leader)
             .ok_or(LogError::LeaderUnavailable(shard_id))?;
-        crate::intent_sync::fetch_read_index(addr, shard_id, None)
+        crate::intent_sync::fetch_read_index(&addr, shard_id, None)
             .await
             .map(SequenceNumber)
             .map_err(|_| LogError::LeaderUnavailable(shard_id))
@@ -959,11 +969,12 @@ impl RaftShardStore {
         shard_id: ShardId,
         store: &Arc<OpenRaftLogStore>,
     ) -> TransportIntentGatherer {
-        let (store, peers, local) = (Arc::clone(store), self.peers.clone(), self.node_id);
+        let (store, nodes, local) = (Arc::clone(store), self.nodes.clone(), self.node_id);
         let voters = move || {
+            let nodes = nodes.who_can_have();
             let others = store.voter_ids().into_iter().filter(|id| *id != local);
             others
-                .filter_map(|id| peers.get(&id).map(|addr| (NodeId(id), addr.clone())))
+                .filter_map(|id| Some((NodeId(id), nodes.raft().get(&id)?.clone())))
                 .collect()
         };
         TransportIntentGatherer::with_resolver(shard_id, Arc::new(voters), None)
@@ -984,7 +995,7 @@ impl RaftShardStore {
                 .voter_ids()
                 .into_iter()
                 .filter(|id| *id != local)
-                .filter_map(|id| self.peers.get(&id).map(|addr| (NodeId(id), addr.clone())))
+                .filter_map(|id| Some((NodeId(id), self.addr_of(id)?)))
                 .collect(),
         )
     }
@@ -1348,7 +1359,7 @@ impl RaftShardStore {
         raft_addr: Option<&str>,
         tries: u32,
     ) -> Result<(), String> {
-        let peers = self.peers.clone();
+        let nodes = self.nodes.who_can_have();
         let node_id = self.node_id;
         let data_dir = self.data_dir.clone();
         let inline_store = self.inline_store.clone();
@@ -1392,7 +1403,7 @@ impl RaftShardStore {
                         (node_id, disk),
                         shard_id,
                         tenant_id,
-                        &peers,
+                        nodes.raft(),
                         data_dir.as_deref(),
                         inline_store.clone(),
                     )
@@ -1700,11 +1711,11 @@ impl RaftShardStore {
         floor: Arc<FloorSignals>,
     ) {
         let resolver_store = Arc::clone(store);
-        let resolver_peers = self.peers.clone();
+        let resolver_nodes = self.nodes.clone();
         let local = self.node_id;
         let disk = self.disk();
         let resolver: crate::intent_fan_coalescer::QuorumResolver = Arc::new(move || {
-            let (store, peers) = (Arc::clone(&resolver_store), resolver_peers.clone());
+            let (store, nodes) = (Arc::clone(&resolver_store), resolver_nodes.who_can_have());
             Box::pin(async move {
                 let terms = store.terms().await;
                 let others = terms.voters.ids.iter().filter(|id| **id != local);
@@ -1716,7 +1727,7 @@ impl RaftShardStore {
                     local: (terms.voters.ids.contains(&local) && terms.own_disk == disk)
                         .then_some(NodeId(local)),
                     peers: others
-                        .filter_map(|id| Some((NodeId(*id), peers.get(id)?.clone())))
+                        .filter_map(|id| Some((NodeId(*id), nodes.raft().get(id)?.clone())))
                         .collect(),
                     leader: store.current_leader_id(),
                     min_acks: terms.min_acks,
@@ -1781,7 +1792,7 @@ impl RaftShardStore {
     ///   — pruning is safe everywhere and bounds follower-store growth under
     ///   sustained load.
     ///
-    /// `cluster_size` is the configured voter count (`self.peers.len()`, incl.
+    /// `cluster_size` is the configured voter count (the nodes, or those placed, incl.
     /// self): the authoritative membership size, stable even before the shard's
     /// Raft membership is initialized. `min_acks` sets the recovery threshold.
     #[allow(
@@ -1797,7 +1808,7 @@ impl RaftShardStore {
     ) -> (Arc<AtomicU64>, Arc<FloorSignals>) {
         // D28g: the shard's voters, not every node (a learner holds no
         // intents the recovery gather counts).
-        let cluster_size = self.voter_peers(shard_id).len().max(1);
+        let cluster_size = self.placed_voters(shard_id).max(1);
         let min_acks = shard_min_acks(self.min_acks, cluster_size);
         let gatherer = self.live_gatherer(shard_id, store);
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
@@ -1810,7 +1821,7 @@ impl RaftShardStore {
         let signals = Arc::new(FloorSignals::default());
         let rounds = FloorRounds {
             local: NodeId(self.node_id),
-            peers: self.peers.clone(),
+            nodes: self.nodes.clone(),
             new_min_acks: min_acks,
             signals: Arc::clone(&signals),
             settled_ms: Arc::clone(&self.settled_ms),
@@ -1843,7 +1854,7 @@ impl RaftShardStore {
         // replica, state_machine.rs P3a).
         let watermark = WatermarkAdvanceCtx {
             positions: Arc::clone(&self.consumer_positions),
-            peers: self.peers.clone(),
+            nodes: self.nodes.clone(),
             local_node: self.node_id,
             every_ticks: watermark_advance_every_ticks(COMMITTER_INTERVAL),
             draining: Arc::clone(&self.draining),
@@ -1992,7 +2003,8 @@ impl RaftShardStore {
                     Ok(())
                 })
             };
-        let mut silent = not_to_be_asked(&shard.membership_view(), &self.peers);
+        let mut silent =
+            not_to_be_asked(&shard.membership_view(), self.nodes.who_can_have().raft());
         let mut left = missing;
         let mut one_has_all = false;
         for addr in self.shard_peer_addrs(shard_id)? {
@@ -2041,7 +2053,7 @@ impl RaftShardStore {
             shard_id,
             nodes,
             positions,
-            &self.peers,
+            self.nodes.who_can_have().raft(),
             self.node_id,
             base_floor,
         )
@@ -2176,7 +2188,7 @@ impl RaftShardStore {
             // The leader is never removed; the drain hands leadership off first.
             return Err(LogError::Unavailable);
         }
-        let addr = self.peers.get(&node).ok_or(LogError::Unavailable)?;
+        let addr = self.addr_of(node).ok_or(LogError::Unavailable)?;
         let _removal = recovery.remove(node).ok_or(LogError::Unavailable)?;
         let intents = self
             .intent_store(shard_id)
@@ -2198,7 +2210,7 @@ impl RaftShardStore {
         let term = store.leading_term().ok_or(LogError::Unavailable)?;
         let stamp = recovery.fence_stamp(term);
         let mut fenced_by = None;
-        match crate::intent_sync::seal_and_gather(addr, shard_id, stamp).await {
+        match crate::intent_sync::seal_and_gather(&addr, shard_id, stamp).await {
             Ok(view) => recovery.keep_view(node, stamp, view),
             Err(e) if goes == Goes::OnAsLearner => {
                 tracing::warn!(shard_id = %shard_id.0, node, error = %e, "a voter keeps its vote: it was not sealed");
@@ -2266,8 +2278,8 @@ impl RaftShardStore {
         if node == self.node_id {
             return intents.view(None).await;
         }
-        let addr = self.peers.get(&node).ok_or(IntentError::NotSealable)?;
-        crate::intent_sync::fetch_view(addr, shard_id, None).await
+        let addr = self.addr_of(node).ok_or(IntentError::NotSealable)?;
+        crate::intent_sync::fetch_view(&addr, shard_id, None).await
     }
 
     /// What every voter but `gone` holds.
@@ -2336,8 +2348,8 @@ impl RaftShardStore {
             if *node == self.node_id {
                 return intents.set_fence(order);
             }
-            let addr = self.peers.get(node).ok_or(IntentError::NotSealable)?;
-            crate::intent_sync::set_fence(addr, shard_id, order).await
+            let addr = self.addr_of(*node).ok_or(IntentError::NotSealable)?;
+            crate::intent_sync::set_fence(&addr, shard_id, order).await
         });
         futures::future::try_join_all(noted).await?;
         Ok(())
@@ -2381,20 +2393,15 @@ impl RaftShardStore {
             .clone()
     }
 
-    /// Every configured peer id, ascending (D28g placement input).
-    #[must_use]
-    pub fn peer_ids(&self) -> Vec<u64> {
-        self.peers.keys().copied().collect()
-    }
-
     /// D28g: record `shard_id`'s placed voters. Call before
     /// [`Self::create_shard`] (the committer's recovery threshold is sized from
-    /// it) and before [`Self::initialize_shard`]. Ids not in the peer map are
-    /// dropped; an empty result means every peer votes.
+    /// it) and before [`Self::initialize_shard`]. Numbers of which there is no node
+    /// now are dropped; an empty result means every node votes.
     pub fn set_shard_voters(&self, shard_id: ShardId, voters: Vec<u64>) {
+        let nodes = self.nodes.who_can_have();
         let voters: Vec<u64> = voters
             .into_iter()
-            .filter(|id| self.peers.contains_key(id))
+            .filter(|id| nodes.contains(*id))
             .collect();
         self.shard_voters
             .lock()
@@ -2402,20 +2409,23 @@ impl RaftShardStore {
             .insert(shard_id, voters);
     }
 
+    /// The voters that `shard_id` was made with (D28g). None: every node votes.
+    fn voters_placed(&self, shard_id: ShardId) -> Vec<u64> {
+        let voters = self.shard_voters.lock();
+        let voters = voters.lock_or_die("raft_shard_store.shard_voters");
+        voters.get(&shard_id).cloned().unwrap_or_default()
+    }
+
     /// The `id → addr` map of `shard_id`'s voters (D28g): its placed voters,
-    /// or every peer when none are placed.
+    /// or every node when none are placed.
     fn voter_peers(&self, shard_id: ShardId) -> BTreeMap<u64, String> {
-        let placed = self
-            .shard_voters
-            .lock()
-            .lock_or_die("raft_shard_store.shard_voters")
-            .get(&shard_id)
-            .cloned()
-            .unwrap_or_default();
+        let placed = self.voters_placed(shard_id);
+        let nodes = self.nodes.who_can_have();
         if placed.is_empty() {
-            return self.peers.clone();
+            return nodes.raft().clone();
         }
-        self.peers
+        nodes
+            .raft()
             .iter()
             .filter(|(id, _)| placed.contains(id))
             .map(|(id, a)| (*id, a.clone()))
@@ -2935,9 +2945,8 @@ struct WatermarkAdvanceCtx {
     /// This node's local report map (shared with
     /// `report_consumer_position` and the aux dispatcher).
     positions: SharedConsumerPositions,
-    /// Configured `node_id → transport addr` map — resolves voter ids
-    /// from the live membership to dialable addrs.
-    peers: BTreeMap<u64, String>,
+    /// Where the members are, and who becomes a learner.
+    nodes: ClusterNodes,
     /// This node's Raft id (its own leg of the gather reads the local
     /// map instead of dialing itself).
     local_node: u64,
@@ -2975,10 +2984,11 @@ fn spawn_watermark_round(
 ) -> tokio::task::JoinHandle<MemberWatch> {
     let store = Arc::clone(store);
     let positions = Arc::clone(&ctx.positions);
-    let peers = ctx.peers.clone();
+    let nodes = ctx.nodes.who_can_have();
     let local = ctx.local_node;
     tokio::spawn(async move {
-        advance_hydrator_watermark_round(shard_id, &store, &positions, &peers, local, &mut watch)
+        let peers = nodes.raft();
+        advance_hydrator_watermark_round(shard_id, &store, &positions, peers, local, &mut watch)
             .await;
         watch
     })
@@ -3888,7 +3898,7 @@ fn lost_counter() -> &'static prometheus::IntCounter {
 #[derive(Default)]
 struct FloorRounds {
     local: NodeId,
-    peers: BTreeMap<u64, String>,
+    nodes: ClusterNodes,
     /// The `min_acks` to propose if the shard has none.
     new_min_acks: usize,
     signals: Arc<FloorSignals>,
@@ -3911,6 +3921,10 @@ struct FloorRounds {
 }
 
 impl FloorRounds {
+    fn addr_of(&self, node: u64) -> Option<String> {
+        self.nodes.who_can_have().raft().get(&node).cloned()
+    }
+
     /// Every node, every tick: drop the intents that this replica's log has
     /// settled (R3-5), and pass on how far the floor is.
     async fn prune(
@@ -4042,7 +4056,7 @@ impl FloorRounds {
                 if let Err(e) = intents.restored(loss) {
                     tracing::warn!(shard_id = %shard_id.0, error = %e, "intent voter record not stored");
                 }
-            } else if let Some(addr) = self.peers.get(&node.0).cloned() {
+            } else if let Some(addr) = self.addr_of(node.0) {
                 tokio::spawn(async move {
                     if let Err(e) = crate::intent_sync::tell_restored(&addr, shard_id, loss).await {
                         tracing::debug!(shard_id = %shard_id.0, error = %e, "the next round tells it again");
@@ -4098,7 +4112,7 @@ impl FloorRounds {
             if node == self.local.0 {
                 let lifted = tokio::time::timeout(SEAL_LIFT_MAX, intents.lift_seal(stamp));
                 said(matches!(lifted.await, Ok(Ok(()))));
-            } else if let Some(addr) = self.peers.get(&node).cloned() {
+            } else if let Some(addr) = self.addr_of(node) {
                 tokio::spawn(async move {
                     let lifted = crate::intent_sync::lift_seal(&addr, shard_id, stamp).await;
                     said(lifted.is_ok());
@@ -4119,7 +4133,7 @@ impl FloorRounds {
                 if let Err(e) = intents.set_fence(order) {
                     tracing::warn!(shard_id = %shard_id.0, error = %e, "fence not lifted");
                 }
-            } else if let Some(addr) = self.peers.get(&by.0).cloned() {
+            } else if let Some(addr) = self.addr_of(by.0) {
                 tokio::spawn(async move {
                     let lifted = crate::intent_sync::set_fence(&addr, shard_id, order).await;
                     if let Err(e) = lifted {
@@ -4716,7 +4730,8 @@ async fn run_supervisor_loop<S, G, A>(
             // non-members must learn the leader quickly.
             if pace.every(10) {
                 let draining = watermark.draining_now();
-                let staying = watermark.peers.iter();
+                let nodes = watermark.nodes.who_can_have();
+                let staying = nodes.raft().iter();
                 let staying = staying.filter(|(id, _)| !draining.contains(id));
                 let learners: BTreeMap<u64, KisekiNode> = staying
                     .filter_map(|(id, addr)| Some((*id, watermark.disks.member(*id, addr)?)))
@@ -4849,10 +4864,10 @@ impl LogOps for RaftShardStore {
             return;
         }
         let leader = store.current_leader_id();
-        let Some(addr) = leader.and_then(|id| self.peers.get(&id)) else {
+        let Some(addr) = leader.and_then(|id| self.addr_of(id)) else {
             return;
         };
-        if let Err(e) = crate::intent_sync::give_up(addr, shard_id, seq).await {
+        if let Err(e) = crate::intent_sync::give_up(&addr, shard_id, seq).await {
             tracing::debug!(shard_id = %shard_id.0, error = %e, "intent not given up yet");
         }
     }
@@ -5219,7 +5234,7 @@ impl LogOps for RaftShardStore {
         // production paths invoke `initialize_shard` explicitly
         // from the `kiseki-server` runtime once every replica is
         // registered.
-        if self.peers.len() <= 1 {
+        if self.nodes.who_can_have().len() <= 1 {
             let _ = self.initialize_shard(shard_id);
         }
     }
@@ -6066,7 +6081,7 @@ mod tests {
         record_local_position(&positions, s, HYDRATOR_CONSUMER, SequenceNumber(5));
         let ctx = WatermarkAdvanceCtx {
             positions,
-            peers: [(1, "127.0.0.1:1".to_owned()), (2, hang_addr)].into(),
+            nodes: BTreeMap::from([(1, "127.0.0.1:1".to_owned()), (2, hang_addr)]).into(),
             local_node: 1,
             every_ticks: 1,
             draining: SharedDraining::default(),
@@ -6087,6 +6102,44 @@ mod tests {
             "the gather never waited on the unreachable member, so this proves nothing"
         );
         drop(hang);
+    }
+
+    /// D28g: a shard store that went by the nodes of its start would drop the voter that
+    /// came later, and say nothing.
+    #[test]
+    fn a_node_that_came_later_can_be_a_voter() {
+        use kiseki_common::cluster_nodes::NodeAddresses;
+        let at = |id: u64| format!("n{id}:9300");
+        let of = |ids: &[u64]| {
+            ids.iter()
+                .map(|id| (*id, at(*id)))
+                .collect::<BTreeMap<_, _>>()
+        };
+        let all = |ids: &[u64]| {
+            let one = |(id, raft)| {
+                let node = NodeAddresses {
+                    raft,
+                    ..NodeAddresses::default()
+                };
+                (id, node)
+            };
+            of(ids).into_iter().map(one).collect()
+        };
+        let nodes = ClusterNodes::from(of(&[1, 2, 3]));
+        let store = RaftShardStore::new(1, nodes.clone(), None);
+        store.set_shard_voters(shard(1), vec![2, 3, 4]);
+        assert_eq!(store.voter_peers(shard(1)), of(&[2, 3]), "nobody knows 4");
+
+        nodes.replace(all(&[1, 2, 3, 4]));
+        store.set_shard_voters(shard(1), vec![2, 3, 4]);
+        assert_eq!(store.voter_peers(shard(1)), of(&[2, 3, 4]));
+        assert_eq!(store.voter_peers(shard(2)), of(&[1, 2, 3, 4]));
+        assert_eq!(store.addr_of(4), Some(at(4)), "barriers and the fan ask it");
+
+        // How many voters it was made with does not change when one of them leaves.
+        nodes.replace(all(&[1, 2, 4]));
+        assert_eq!(store.placed_voters(shard(1)), 3);
+        assert_eq!(store.voter_peers(shard(1)), of(&[2, 4]));
     }
 
     /// I-L4 (D4): the round must not pass any replica's hydrator, so it

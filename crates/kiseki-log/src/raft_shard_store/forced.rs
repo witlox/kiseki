@@ -236,9 +236,9 @@ impl RaftShardStore {
         let floor = tokio::time::timeout(FORCED_MAX, forced.floor(&here, shown));
         let floor = floor.await.map_err(|_| LogError::Unavailable)??;
 
-        if let Some(addr) = self.peers.get(&gone) {
+        if let Some(addr) = self.addr_of(gone) {
             let stamp = recovery.fence_stamp(forced.term);
-            if let Ok(view) = crate::intent_sync::seal_and_gather(addr, shard_id, stamp).await {
+            if let Ok(view) = crate::intent_sync::seal_and_gather(&addr, shard_id, stamp).await {
                 recovery.keep_view(gone, stamp, view);
                 return Err(NotForced::Answers);
             }
@@ -350,8 +350,8 @@ impl<'a> Forced<'a> {
             let view = if node == self.of.node_id {
                 self.intents.view(promise).await
             } else {
-                let addr = self.of.peers.get(&node)?;
-                let call = crate::intent_sync::fetch_view(addr, self.shard_id, promise);
+                let addr = self.of.addr_of(node)?;
+                let call = crate::intent_sync::fetch_view(&addr, self.shard_id, promise);
                 match self.away {
                     Some(away) => away.view(node, call).await,
                     None => call.await,

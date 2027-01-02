@@ -20,6 +20,7 @@
 #![forbid(unsafe_op_in_unsafe_fn)]
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
+pub mod cluster_nodes;
 pub mod durable_file;
 pub mod error;
 pub mod ids;

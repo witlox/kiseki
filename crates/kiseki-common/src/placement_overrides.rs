@@ -93,6 +93,10 @@ impl std::fmt::Debug for PlacementOverrides {
 
 impl PlacementOverrides {
     /// An index of the chunks that are elsewhere than `computed` says.
+    ///
+    /// `computed` must say the same for as long as the index lives, also when the cluster gets
+    /// another node. What the index leaves out is where `computed` said at that time. If it said
+    /// something else later, those chunks would be looked for where they are not.
     #[must_use]
     pub fn beside(computed: impl Fn(&ChunkId) -> Vec<u64> + Send + Sync + 'static) -> Self {
         Self {
@@ -171,6 +175,12 @@ impl PlacementOverrides {
         let chunks = self.inner.read().lock_or_die("placement_overrides.get");
         let (_, placement) = chunks.get(chunk_id)?.first()?;
         Some(placement.clone())
+    }
+
+    /// Where a chunk is whose living row is not in the index.
+    #[must_use]
+    pub fn computed(&self, chunk_id: &ChunkId) -> Vec<u64> {
+        (self.computed)(chunk_id)
     }
 
     /// Where a read looks for the chunk, one place after the other. An empty

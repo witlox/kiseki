@@ -155,10 +155,9 @@ impl RaftShardStore {
             .current_leader_id()
             .ok_or(LogError::LeaderUnavailable(shard_id))?;
         let addr = self
-            .peers
-            .get(&leader)
+            .addr_of(leader)
             .ok_or(LogError::LeaderUnavailable(shard_id))?;
-        crate::intent_sync::ask_for_lease(addr, shard_id, &call)
+        crate::intent_sync::ask_for_lease(&addr, shard_id, &call)
             .await
             .map_err(|_| LogError::LeaderUnavailable(shard_id))
     }
