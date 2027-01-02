@@ -754,6 +754,11 @@ modelling choice stated here.
     describe that moment; that such a write is found again rests on the recovery,
     which asks so many voters that it meets them (`round.rs::overlap`), and not on
     this line. `DecoupledAckRaft` has one fixed set of replicas.
+    **That holds for one change, and not for two in a row** (review of 2027-01-02):
+    a write acknowledged on two of three voters is on two of five after two
+    promotions, before any round has run, and F2 lets five lose two. The code
+    is wrong there and `I-L18` is right: at most one voter more. See
+    `specs/escalations/2027-01-02-two-drains-at-once-lose-an-acknowledged-write.md`.
 
   Voters have no names in the model. `quorum_meets_each_set` says what the
   numbers mean for voters that have: each majority of either set holds a copy.
