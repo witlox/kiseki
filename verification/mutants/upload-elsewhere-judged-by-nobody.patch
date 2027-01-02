@@ -1,0 +1,24 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/uploads.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/uploads.rs
+@@ -226,7 +226,7 @@
+         listed: Option<Vec<(u32, ChunkId)>>,
+         judged: Result<RightsNote, GatewayError>,
+     ) -> Result<CompositionId, GatewayError> {
+-        let (rights, refused) = match judged {
++        let (rights, refused): (_, Option<GatewayError>) = match judged {
+             Ok(rights) => {
+                 let key = self.tenant_name_key(there.asked.tenant).await?;
+                 let sealed = SealedRecord::of_note(uuid_of(id)?, &rights, key.as_ref());
+@@ -234,7 +234,11 @@
+             }
+             // A completion that is in the log is answered by what it made. Whether there is one,
+             // the other node knows.
+-            Err(refused) => (None, Some(refused)),
++            Err(_) => {
++                let key = self.tenant_name_key(there.asked.tenant).await?;
++                let sealed = SealedRecord::of_note(uuid_of(id)?, &RightsNote::default(), key.as_ref());
++                (Some(sealed.map_err(record_error)?), None)
++            }
+         };
+         let how = Completes {
+             listed,

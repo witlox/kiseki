@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/uploads.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/uploads.rs
+@@ -184,7 +184,7 @@
+             let ns = self.compositions.namespace(namespace);
+             ns.is_some_and(|ns| same_tenant(ns.tenant_id, tenant))
+         };
+-        if !theirs() && (!self.await_floor_of_now(namespace).await? || !theirs()) {
++        if !theirs() && false {
+             return Err(none());
+         }
+         let asked = OpenUpload {

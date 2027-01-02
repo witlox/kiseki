@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/native/uploads_grpc.rs
++++ b/crates/kiseki-gateway/src/native/uploads_grpc.rs
+@@ -139,7 +139,7 @@
+     }
+ 
+     async fn client(&self, node: NodeId) -> Result<UploadServiceClient<Channel>, GatewayError> {
+-        if !self.nodes.has(node).await {
++        if !self.nodes.has(node).await && false {
+             let why = format!(
+                 "the cluster has no node {} that could have this upload",
+                 node.0

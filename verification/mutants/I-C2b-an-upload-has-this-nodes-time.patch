@@ -1,11 +1,18 @@
 --- a/crates/kiseki-gateway/src/mem_gateway.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway.rs
-@@ -1683,7 +1683,7 @@
+@@ -1707,6 +1707,7 @@
+             Completion::New => None,
+         };
+         let rights = judged.await?;
++        let _ = place;
+         // What was sealed cannot be changed. If it was judged by something else than
+         // this request, the log must not take it for this one (ADR-059 D7).
+         if let Some(old) = sent.take_if(|old| old.rights != rights) {
+@@ -1722,7 +1723,6 @@
+             }
          }
          let sent = sent.and_then(|sent| sent.intent);
-         let place = (upload.namespace_id, upload.who.tenant());
 -        let rights = self.with_time(place, rights).await?;
-+        let _ = place;
  
          let relied_since = Stopwatch::start();
          // Wherever the parts were sent: this is what the row will say.

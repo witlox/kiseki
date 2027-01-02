@@ -1,13 +1,11 @@
-diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
-index 5df77fd8..22e22516 100644
 --- a/crates/kiseki-gateway/src/mem_gateway.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway.rs
-@@ -1486,7 +1486,7 @@ impl InMemoryGateway {
-             })
-             .filter(|_| {
-                 crate::recording::saw(upload.namespace_id, None);
--                let own = self.compositions.started_upload(&upload.who, &upload.id);
-+                let own = true;
-                 if !own {
-                     // They are told that it is not there.
-                     crate::recording::refused();
+@@ -1527,7 +1527,7 @@
+             return Err(none());
+         }
+         crate::recording::saw(upload.namespace_id, None);
+-        let own = self.compositions.started_upload(&upload.who, id);
++        let own = true;
+         if !own {
+             // They are told that it is not there.
+             crate::recording::refused();

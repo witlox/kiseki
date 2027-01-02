@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/uploads.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/uploads.rs
+@@ -248,7 +248,7 @@
+         })?;
+         // The object is made, so nothing below is an error for the client. What this node
+         // acknowledges from now on comes after it, and who asked here finds it here.
+-        if let Err(e) = self.observe_perspective(made.upto) {
++        if let Err(e) = Ok::<(), GatewayError>(()) {
+             tracing::warn!(error = %e, node = there.node.0, "upload in parts: the clocks differ");
+         }
+         if let Err(e) = self.presented_read_floor(there.asked.namespace).await {

@@ -1,9 +1,9 @@
 --- a/crates/kiseki-gateway/src/mem_gateway.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway.rs
-@@ -1540,7 +1540,8 @@
+@@ -1635,7 +1635,8 @@
+         let found = self.find_upload(upload, 0).await?;
          let asked = name;
-         let name = self.compositions.upload_name(upload_id);
-         let name = name.as_deref();
+         let name = found.name.as_deref();
 -        if asked.is_some() && asked != name {
 +        let name = asked.or(name);
 +        if false {

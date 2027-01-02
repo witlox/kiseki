@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/native/uploads_grpc.rs
++++ b/crates/kiseki-gateway/src/native/uploads_grpc.rs
+@@ -64,7 +64,7 @@
+ 
+ /// It may come back, and have the upload then.
+ fn no_answer(node: NodeId) -> GatewayError {
+-    GatewayError::ServiceUnavailable(format!(
++    GatewayError::NotFound(format!(
+         "node {}, which has this upload, does not answer now: try again, or begin another upload",
+         node.0
+     ))

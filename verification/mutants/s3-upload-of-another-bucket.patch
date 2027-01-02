@@ -1,11 +1,10 @@
-diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
 --- a/crates/kiseki-gateway/src/mem_gateway.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway.rs
-@@ -1442,7 +1442,6 @@
-     fn own_upload<'a>(&self, upload: &'a Upload) -> Result<&'a str, GatewayError> {
-         let open_in = self.compositions.multipart_namespace(&upload.id);
+@@ -1508,7 +1508,6 @@
+     fn is_open(&self, id: &str, namespace: NamespaceId, tenant: OrgId) -> bool {
+         let open_in = self.compositions.multipart_namespace(id);
          open_in
--            .filter(|ns| *ns == upload.namespace_id)
+-            .filter(|ns| *ns == namespace)
              .and_then(|ns| self.compositions.namespace(ns))
-             .filter(|ns| same_tenant(ns.tenant_id, upload.who.tenant()))
-             .filter(|_| {
+             .filter(|ns| same_tenant(ns.tenant_id, tenant))
+             .is_some()

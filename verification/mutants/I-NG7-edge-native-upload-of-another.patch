@@ -1,10 +1,10 @@
 --- a/crates/kiseki-gateway/src/mem_gateway.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway.rs
-@@ -1489,7 +1489,6 @@
-                 let own = self.compositions.started_upload(&upload.who, &upload.id);
-                 if !own {
-                     // They are told that it is not there.
--                    crate::recording::refused();
-                 }
-                 own
-             })
+@@ -1530,7 +1530,6 @@
+         let own = self.compositions.started_upload(&upload.who, id);
+         if !own {
+             // They are told that it is not there.
+-            crate::recording::refused();
+             return Err(none());
+         }
+         Ok(name)

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -1558,7 +1558,7 @@
+             .for_parts(upload.who.tenant(), upload.namespace_id);
+         let was = match &found.there {
+             None => self.compositions.part_len(&found.id, part_number),
+-            Some(there) => there.part_length,
++            Some(there) => there.part_length.min(0),
+         };
+         let len = data.len() as u64;
+         self.have_room(upload.who.tenant(), upload.namespace_id, &room, was, len)

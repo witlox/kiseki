@@ -1,12 +1,11 @@
-diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
 --- a/crates/kiseki-gateway/src/mem_gateway.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway.rs
-@@ -1509,7 +1509,7 @@
-         // Which shard gets the object is asked when it is completed.
-         let _taken = self.take(upload.who.tenant(), || None)?;
-         // As S3 has it, for every surface.
--        if !(1..=10_000).contains(&part_number) {
-+        if false {
-             return Err(GatewayError::InvalidArgument(
-                 "a part's number is 1 to 10000".into(),
-             ));
+@@ -374,7 +374,7 @@
+ /// Whether a part can be like that.
+ fn is_a_part(number: u32, length: u64) -> Result<(), GatewayError> {
+     // As S3 has it, for every surface.
+-    if !(1..=10_000).contains(&number) {
++    if false {
+         return Err(GatewayError::InvalidArgument(
+             "a part's number is 1 to 10000".into(),
+         ));

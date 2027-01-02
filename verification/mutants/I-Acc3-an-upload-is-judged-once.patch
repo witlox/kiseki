@@ -1,13 +1,14 @@
 --- a/crates/kiseki-gateway/src/mem_gateway.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway.rs
-@@ -1597,8 +1597,8 @@
-         let rights = match name {
-             Some(name) => {
-                 let (who, ns) = (&upload.who, upload.namespace_id);
--                self.rights_to_store(who, ns, name, NameCondition::Any)
--                    .await?
-+                let _ = (who, ns, name);
-+                RightsNote::default()
+@@ -1645,10 +1645,7 @@
+         let (who, ns) = (&upload.who, upload.namespace_id);
+         let judged = async {
+             match name {
+-                Some(name) => {
+-                    self.rights_to_store(who, ns, name, NameCondition::Any)
+-                        .await
+-                }
++                Some(_) => Ok(RightsNote::default()),
+                 None => Ok(RightsNote::default()),
              }
-             None => RightsNote::default(),
          };

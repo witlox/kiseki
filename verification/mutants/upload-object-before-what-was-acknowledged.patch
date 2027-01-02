@@ -1,0 +1,10 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/uploads.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/uploads.rs
+@@ -320,7 +320,6 @@
+     ) -> Result<Option<Made>, GatewayError> {
+         let id = self.asked_upload(asked)?;
+         // I-V5. Nothing is made if one of the two could not go by the other's sequence.
+-        self.observe_perspective(how.after)?;
+         let theirs = how.after.0.physical_ms;
+         if is_too_far_ahead(self.ingress_ms(), theirs, MAX_PRESENTED_AHEAD_MS) {
+             return Err(GatewayError::ServiceUnavailable(

@@ -1,12 +1,11 @@
-diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
 --- a/crates/kiseki-gateway/src/mem_gateway.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway.rs
-@@ -1482,7 +1482,7 @@
-             .filter(|ns| same_tenant(ns.tenant_id, upload.who.tenant()))
-             .filter(|_| {
-                 let name = self.compositions.upload_name(&upload.id);
--                upload.name.is_none() || upload.name == name
-+                name.is_some() || upload.name.is_none() // MUTANT
-             })
-             .filter(|_| {
-                 crate::recording::saw(upload.namespace_id, None);
+@@ -1523,7 +1523,7 @@
+             return Err(none());
+         }
+         let name = self.compositions.upload_name(id);
+-        if upload.name.is_some() && upload.name != name {
++        if upload.name.is_some() && name.is_none() {
+             return Err(none());
+         }
+         crate::recording::saw(upload.namespace_id, None);

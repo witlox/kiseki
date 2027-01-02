@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/uploads.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/uploads.rs
+@@ -176,7 +176,7 @@
+                 there: None,
+             });
+         }
+-        let elsewhere = self.uploads_elsewhere.get().ok_or_else(none)?;
++        let elsewhere = self.uploads_elsewhere.get().filter(|_| false).ok_or_else(none)?;
+         let (tenant, namespace) = (upload.who.tenant(), upload.namespace_id);
+         // I-T1: nobody is asked about a bucket that is not that tenant's. It may have been made at
+         // another node just now.

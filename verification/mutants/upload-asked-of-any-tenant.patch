@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/uploads.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/uploads.rs
+@@ -263,7 +263,7 @@
+     fn asked_upload<'a>(&self, asked: &'a OpenUpload) -> Result<&'a str, GatewayError> {
+         let here = upload_id::read(&asked.id).filter(|(_, node)| *node == self.node_id);
+         let (id, _) = here.ok_or_else(|| no_such_upload(&asked.id))?;
+-        if !self.is_open(id, asked.namespace, asked.tenant) {
++        if self.compositions.multipart_namespace(id).is_none() {
+             return Err(no_such_upload(&asked.id));
+         }
+         Ok(id)

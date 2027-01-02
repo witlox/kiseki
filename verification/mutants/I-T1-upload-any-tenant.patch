@@ -1,12 +1,10 @@
-diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
-index 946e22b9..cade8125 100644
 --- a/crates/kiseki-gateway/src/mem_gateway.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway.rs
-@@ -1444,7 +1444,6 @@ impl InMemoryGateway {
+@@ -1510,7 +1510,6 @@
          open_in
-             .filter(|ns| *ns == upload.namespace_id)
+             .filter(|ns| *ns == namespace)
              .and_then(|ns| self.compositions.namespace(ns))
--            .filter(|ns| same_tenant(ns.tenant_id, upload.who.tenant()))
-             .filter(|_| {
-                 let name = self.compositions.upload_name(&upload.id);
-                 upload.name.is_none() || upload.name == name
+-            .filter(|ns| same_tenant(ns.tenant_id, tenant))
+             .is_some()
+     }
+ 
