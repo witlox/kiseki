@@ -60,26 +60,52 @@ static SELECTED_HASH: OnceLock<ChunkHash> = OnceLock::new();
 /// result. Subsequent calls are a single atomic load.
 ///
 /// Recognised values (case-insensitive):
-/// - `blake3` (default — used when the env var is unset, empty, or
-///   any unrecognised string)
+/// - `blake3`
 /// - `sha256` / `sha-256` / `sha_256`
+///
+/// Unset, empty or anything else is the default: `blake3`, and `sha256` in a
+/// build with the feature `fips`, which does not start with `blake3`
+/// ([`crate::approved::module`]).
 #[must_use]
 pub fn chunk_hash_algorithm() -> ChunkHash {
     *SELECTED_HASH.get_or_init(|| {
         let raw = std::env::var("KISEKI_CHUNK_HASH").unwrap_or_default();
-        let normalised = raw.trim().to_ascii_lowercase();
-        match normalised.as_str() {
-            "sha256" | "sha-256" | "sha_256" => ChunkHash::Sha256,
-            "" | "blake3" => ChunkHash::Blake3,
-            other => {
-                tracing::warn!(
-                    value = other,
-                    "KISEKI_CHUNK_HASH: unrecognised value, defaulting to blake3",
-                );
-                ChunkHash::Blake3
-            }
-        }
+        hash_named(&raw, crate::approved::FIPS)
     })
+}
+
+impl ChunkHash {
+    /// As `KISEKI_CHUNK_HASH` has it.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Blake3 => "blake3",
+            Self::Sha256 => "sha256",
+        }
+    }
+}
+
+/// What `KISEKI_CHUNK_HASH=<raw>` means, in a build with `fips` or without.
+fn hash_named(raw: &str, fips: bool) -> ChunkHash {
+    let default = if fips {
+        ChunkHash::Sha256
+    } else {
+        ChunkHash::Blake3
+    };
+    let normalised = raw.trim().to_ascii_lowercase();
+    match normalised.as_str() {
+        "sha256" | "sha-256" | "sha_256" => ChunkHash::Sha256,
+        "blake3" => ChunkHash::Blake3,
+        "" => default,
+        other => {
+            tracing::warn!(
+                value = other,
+                ?default,
+                "KISEKI_CHUNK_HASH: unrecognised value, taking the default",
+            );
+            default
+        }
+    }
 }
 
 /// Derive a 32-byte tenant key for BLAKE3 keyed-hash from any-length
@@ -270,14 +296,19 @@ mod tests {
     }
 
     #[test]
-    fn blake3_default_when_env_var_unset() {
-        // The OnceLock is process-global so this test only proves the
-        // default branch is correct, not that the env var swap works
-        // (a second test process would be needed to assert env-driven
-        // switching). The OnceLock initialiser runs once per process.
-        let raw = std::env::var("KISEKI_CHUNK_HASH").unwrap_or_default();
-        if raw.is_empty() {
-            assert_eq!(chunk_hash_algorithm(), ChunkHash::Blake3);
+    fn a_fips_build_names_chunks_with_sha256_unless_told_otherwise() {
+        for (raw, normal, fips) in [
+            ("", ChunkHash::Blake3, ChunkHash::Sha256),
+            ("a typo", ChunkHash::Blake3, ChunkHash::Sha256),
+            (" SHA-256 ", ChunkHash::Sha256, ChunkHash::Sha256),
+            ("blake3", ChunkHash::Blake3, ChunkHash::Blake3),
+        ] {
+            assert_eq!(hash_named(raw, false), normal, "{raw:?}");
+            assert_eq!(hash_named(raw, true), fips, "{raw:?}");
+        }
+        if std::env::var("KISEKI_CHUNK_HASH").is_err() {
+            let this = hash_named("", crate::approved::FIPS);
+            assert_eq!(chunk_hash_algorithm(), this);
         }
     }
 }

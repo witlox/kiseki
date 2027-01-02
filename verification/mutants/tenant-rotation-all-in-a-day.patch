@@ -1,0 +1,11 @@
+--- a/crates/kiseki-keymanager/src/tenant_grpc/rotation.rs
++++ b/crates/kiseki-keymanager/src/tenant_grpc/rotation.rs
+@@ -16,7 +16,7 @@
+ 
+ /// So often a tenant's key can be rotated in a day. Each key is kept for good, and there can be only
+ /// so many: whoever has stolen the admin's certificate must not use them up at once.
+-const A_DAY: usize = 24;
++const A_DAY: usize = 100_000;
+ const DAY: Duration = Duration::from_secs(86_400);
+ 
+ /// The rotations of the last day that this member began. Another leader has its own count, and one

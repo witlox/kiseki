@@ -94,7 +94,7 @@ that carries them is `LogCommandSet` in `data-models/log.rs`.
 | Local | `DeriveSystemDek(chunk_id, epoch) → dek` | kiseki-server (local HKDF, no RPC) | ADR-003, ADV-ARCH-01 |
 | Command | `RotateSystemKey() → new_epoch` | Admin | key-management.feature#SystemKEKRotation |
 | Command | `RetireSystemKeys(up_to, reason) → id`, `CancelRetirement(id, reason)` | Admin | key-management.feature, the scenarios on a retired system key (#365) |
-| Command | `RotateTenantKey(tenant) → new_epoch`: no RPC, not built | Tenant Admin | key-management.feature#EpochRotation |
+| Command | `RotateTenantKey(tenant, reason) → new_epoch`: for what is stored from then on; nothing is re-wrapped | Tenant Admin | key-management.feature#EpochRotation |
 | Command | `CryptoShred(tenant) → result` | Tenant Admin | key-management.feature#CryptoShred |
 | Command | `FullReEncrypt(tenant, reason)`: no RPC, not built | Tenant Admin | key-management.feature#FullReEncrypt |
 | Query | `FetchTenantKek(tenant, epoch) → kek` | Gateway, Client, View | key-management.feature#TenantKEKWrap |

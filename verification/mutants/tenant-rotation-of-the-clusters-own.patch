@@ -1,0 +1,11 @@
+--- a/crates/kiseki-keymanager/src/tenant_keys.rs
++++ b/crates/kiseki-keymanager/src/tenant_keys.rs
+@@ -357,7 +357,7 @@
+     /// `RotationRefused` for the cluster's own tenant, and for one that has all the KEKs that it
+     /// can have; otherwise as [`Self::committed`].
+     pub async fn may_rotate(&self, tenant: OrgId) -> Result<TenantKeys, KeyManagerError> {
+-        if tenant == OrgId::CLUSTER {
++        if tenant.0.is_nil() && tenant != OrgId::CLUSTER {
+             let why = "the key of the audit log is the cluster's own, and no tenant's";
+             return Err(KeyManagerError::RotationRefused(why.to_owned()));
+         }

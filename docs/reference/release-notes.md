@@ -13,7 +13,7 @@ From here on [Upgrades](../operate/upgrades.md) says how. Releases will say here
 ### What is new
 
 - **Identities and rights inside a tenant.** Tokens of your identity provider, one access list for each file and directory that counts for S3, NFS and FUSE alike, S3 access keys, and bucket policies that can only narrow. Who has no right can do nothing. [Identities and Rights](../secure/identities-and-rights.md)
-- **Keys.** Keyservers of their own that hold the system key, a [key of the tenant's own](../secure/tenants-own-key.md) at an external provider, rotation and destruction of the system key, and deleting a tenant by destroying its key. [Keys](../secure/keys.md)
+- **Keys.** Keyservers of their own that hold the system key, a [key of the tenant's own](../secure/tenants-own-key.md) at an external provider, rotation and destruction of the system key, rotation of a tenant's key for what is stored from then on, and deleting a tenant by destroying its key. [Keys](../secure/keys.md)
 - **Audit.** A replicated log of who did what, records of each read if a tenant wants them or has to have them, retention holds, and a receiver of the tenant's own. [Audit Records](../secure/audit.md)
 - **Nodes, disks and shards.** Take out a node that is alive, or one that is dead with two administrators. Evacuate and remove disks. Shards split and merge by themselves. [Operate](../operate/nodes.md)
 - **Limits and maintenance.** Quotas for capacity and rates, compression for each tenant, and a maintenance mode. [Maintenance and Limits](../operate/maintenance-and-limits.md)

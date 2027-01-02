@@ -1,9 +1,9 @@
 --- a/crates/kiseki-client/src/tls_files.rs
 +++ b/crates/kiseki-client/src/tls_files.rs
-@@ -100,7 +100,7 @@
-         // rustls does not choose if a build has two, as with `remote-http`.
-         // One that the program has chosen stays.
-         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+@@ -133,7 +133,7 @@ impl TlsFiles {
+             return Err(self.useless("it is of another tenant than the mount"));
+         }
+         crate::choose_tls();
 -        let config = TlsConfig::client_config_requiring_server_role(&ca, &cert, &key, ROLE_FABRIC)
 +        let config = TlsConfig::client_config(&ca, &cert, &key).map(|(config, _)| config)
              .map_err(std::io::Error::other)?;

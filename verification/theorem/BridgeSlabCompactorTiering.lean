@@ -133,7 +133,7 @@ def sysOf (refs : List Nat) (st : Nat → ChunkState) : Sys :=
     audit := [] }
 
 def cfg0 : Cfg :=
-  { rf := fun _ => 1, rf_pos := fun _ => Nat.le_refl 1, backpressure := fun _ => false,
+  { rf := fun _ _ => 1, rf_pos := fun _ _ => Nat.le_refl 1, backpressure := fun _ => false,
     tenantExport := exportFor }
 
 /-- The mapped execution of a compactor trace. -/

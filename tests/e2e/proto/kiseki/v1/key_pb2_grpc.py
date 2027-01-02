@@ -471,6 +471,16 @@ class TenantKeyStoreServiceStub(object):
                 request_serializer=kiseki_dot_v1_dot_key__pb2.ShredTenantKeysRequest.SerializeToString,
                 response_deserializer=kiseki_dot_v1_dot_key__pb2.ShredTenantKeysResponse.FromString,
                 _registered_method=True)
+        self.RotateTenantKey = channel.unary_unary(
+                '/kiseki.v1.TenantKeyStoreService/RotateTenantKey',
+                request_serializer=kiseki_dot_v1_dot_key__pb2.RotateTenantKeyRequest.SerializeToString,
+                response_deserializer=kiseki_dot_v1_dot_key__pb2.RotateTenantKeyResponse.FromString,
+                _registered_method=True)
+        self.GetTenantKeyEpochs = channel.unary_unary(
+                '/kiseki.v1.TenantKeyStoreService/GetTenantKeyEpochs',
+                request_serializer=kiseki_dot_v1_dot_key__pb2.TenantKeysRequest.SerializeToString,
+                response_deserializer=kiseki_dot_v1_dot_key__pb2.GetTenantKeyEpochsResponse.FromString,
+                _registered_method=True)
         self.ProposeTenantShred = channel.unary_unary(
                 '/kiseki.v1.TenantKeyStoreService/ProposeTenantShred',
                 request_serializer=kiseki_dot_v1_dot_key__pb2.ProposeTenantShredRequest.SerializeToString,
@@ -557,6 +567,24 @@ class TenantKeyStoreServiceServicer(object):
         spiffe://kiseki/tenant/<uuid> SAN names the request's tenant (D26a).
         FAILED_PRECONDITION if a namespace has to be retained and no retention
         hold covers it, or if the control plane does not say (ADR-010 §3).
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def RotateTenantKey(self, request, context):
+        """A new key for what the tenant stores from now on. Everything before stays
+        under the earlier keys, which are kept: no key is destroyed and nothing is
+        sealed again (I-K6). For the tenant's own admin, or a cluster admin, with a
+        reason. NOT_FOUND if the tenant has no keys yet, FAILED_PRECONDITION if it
+        is shredded, ALREADY_EXISTS while another rotation of it runs.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def GetTenantKeyEpochs(self, request, context):
+        """Which epochs the tenant's key has, without any key. For the same two.
         """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')
@@ -659,6 +687,16 @@ def add_TenantKeyStoreServiceServicer_to_server(servicer, server):
                     servicer.ShredTenantKeys,
                     request_deserializer=kiseki_dot_v1_dot_key__pb2.ShredTenantKeysRequest.FromString,
                     response_serializer=kiseki_dot_v1_dot_key__pb2.ShredTenantKeysResponse.SerializeToString,
+            ),
+            'RotateTenantKey': grpc.unary_unary_rpc_method_handler(
+                    servicer.RotateTenantKey,
+                    request_deserializer=kiseki_dot_v1_dot_key__pb2.RotateTenantKeyRequest.FromString,
+                    response_serializer=kiseki_dot_v1_dot_key__pb2.RotateTenantKeyResponse.SerializeToString,
+            ),
+            'GetTenantKeyEpochs': grpc.unary_unary_rpc_method_handler(
+                    servicer.GetTenantKeyEpochs,
+                    request_deserializer=kiseki_dot_v1_dot_key__pb2.TenantKeysRequest.FromString,
+                    response_serializer=kiseki_dot_v1_dot_key__pb2.GetTenantKeyEpochsResponse.SerializeToString,
             ),
             'ProposeTenantShred': grpc.unary_unary_rpc_method_handler(
                     servicer.ProposeTenantShred,
@@ -802,6 +840,60 @@ class TenantKeyStoreService(object):
             '/kiseki.v1.TenantKeyStoreService/ShredTenantKeys',
             kiseki_dot_v1_dot_key__pb2.ShredTenantKeysRequest.SerializeToString,
             kiseki_dot_v1_dot_key__pb2.ShredTenantKeysResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def RotateTenantKey(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/kiseki.v1.TenantKeyStoreService/RotateTenantKey',
+            kiseki_dot_v1_dot_key__pb2.RotateTenantKeyRequest.SerializeToString,
+            kiseki_dot_v1_dot_key__pb2.RotateTenantKeyResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def GetTenantKeyEpochs(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/kiseki.v1.TenantKeyStoreService/GetTenantKeyEpochs',
+            kiseki_dot_v1_dot_key__pb2.TenantKeysRequest.SerializeToString,
+            kiseki_dot_v1_dot_key__pb2.GetTenantKeyEpochsResponse.FromString,
             options,
             channel_credentials,
             insecure,
@@ -1072,217 +1164,6 @@ class TenantKeyStoreService(object):
             '/kiseki.v1.TenantKeyStoreService/GetOwnKey',
             kiseki_dot_v1_dot_key__pb2.TenantKeysRequest.SerializeToString,
             kiseki_dot_v1_dot_key__pb2.GetOwnKeyResponse.FromString,
-            options,
-            channel_credentials,
-            insecure,
-            call_credentials,
-            compression,
-            wait_for_ready,
-            timeout,
-            metadata,
-            _registered_method=True)
-
-
-class TenantKeyServiceStub(object):
-    """--- Tenant KMS integration (called by server processes, not keyserver) ---
-
-    """
-
-    def __init__(self, channel):
-        """Constructor.
-
-        Args:
-            channel: A grpc.Channel.
-        """
-        self.RotateTenantKey = channel.unary_unary(
-                '/kiseki.v1.TenantKeyService/RotateTenantKey',
-                request_serializer=kiseki_dot_v1_dot_key__pb2.RotateTenantKeyRequest.SerializeToString,
-                response_deserializer=kiseki_dot_v1_dot_key__pb2.RotateTenantKeyResponse.FromString,
-                _registered_method=True)
-        self.CryptoShred = channel.unary_unary(
-                '/kiseki.v1.TenantKeyService/CryptoShred',
-                request_serializer=kiseki_dot_v1_dot_key__pb2.CryptoShredRequest.SerializeToString,
-                response_deserializer=kiseki_dot_v1_dot_key__pb2.CryptoShredResponse.FromString,
-                _registered_method=True)
-        self.FullReEncrypt = channel.unary_unary(
-                '/kiseki.v1.TenantKeyService/FullReEncrypt',
-                request_serializer=kiseki_dot_v1_dot_key__pb2.FullReEncryptRequest.SerializeToString,
-                response_deserializer=kiseki_dot_v1_dot_key__pb2.FullReEncryptResponse.FromString,
-                _registered_method=True)
-        self.CheckKmsHealth = channel.unary_unary(
-                '/kiseki.v1.TenantKeyService/CheckKmsHealth',
-                request_serializer=kiseki_dot_v1_dot_key__pb2.CheckKmsHealthRequest.SerializeToString,
-                response_deserializer=kiseki_dot_v1_dot_key__pb2.CheckKmsHealthResponse.FromString,
-                _registered_method=True)
-
-
-class TenantKeyServiceServicer(object):
-    """--- Tenant KMS integration (called by server processes, not keyserver) ---
-
-    """
-
-    def RotateTenantKey(self, request, context):
-        """Rotate tenant key via tenant KMS.
-        """
-        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
-        context.set_details('Method not implemented!')
-        raise NotImplementedError('Method not implemented!')
-
-    def CryptoShred(self, request, context):
-        """Execute crypto-shred — destroy tenant KEK.
-        """
-        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
-        context.set_details('Method not implemented!')
-        raise NotImplementedError('Method not implemented!')
-
-    def FullReEncrypt(self, request, context):
-        """Trigger full re-encryption (key compromise).
-        """
-        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
-        context.set_details('Method not implemented!')
-        raise NotImplementedError('Method not implemented!')
-
-    def CheckKmsHealth(self, request, context):
-        """Check tenant KMS reachability.
-        """
-        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
-        context.set_details('Method not implemented!')
-        raise NotImplementedError('Method not implemented!')
-
-
-def add_TenantKeyServiceServicer_to_server(servicer, server):
-    rpc_method_handlers = {
-            'RotateTenantKey': grpc.unary_unary_rpc_method_handler(
-                    servicer.RotateTenantKey,
-                    request_deserializer=kiseki_dot_v1_dot_key__pb2.RotateTenantKeyRequest.FromString,
-                    response_serializer=kiseki_dot_v1_dot_key__pb2.RotateTenantKeyResponse.SerializeToString,
-            ),
-            'CryptoShred': grpc.unary_unary_rpc_method_handler(
-                    servicer.CryptoShred,
-                    request_deserializer=kiseki_dot_v1_dot_key__pb2.CryptoShredRequest.FromString,
-                    response_serializer=kiseki_dot_v1_dot_key__pb2.CryptoShredResponse.SerializeToString,
-            ),
-            'FullReEncrypt': grpc.unary_unary_rpc_method_handler(
-                    servicer.FullReEncrypt,
-                    request_deserializer=kiseki_dot_v1_dot_key__pb2.FullReEncryptRequest.FromString,
-                    response_serializer=kiseki_dot_v1_dot_key__pb2.FullReEncryptResponse.SerializeToString,
-            ),
-            'CheckKmsHealth': grpc.unary_unary_rpc_method_handler(
-                    servicer.CheckKmsHealth,
-                    request_deserializer=kiseki_dot_v1_dot_key__pb2.CheckKmsHealthRequest.FromString,
-                    response_serializer=kiseki_dot_v1_dot_key__pb2.CheckKmsHealthResponse.SerializeToString,
-            ),
-    }
-    generic_handler = grpc.method_handlers_generic_handler(
-            'kiseki.v1.TenantKeyService', rpc_method_handlers)
-    server.add_generic_rpc_handlers((generic_handler,))
-    server.add_registered_method_handlers('kiseki.v1.TenantKeyService', rpc_method_handlers)
-
-
- # This class is part of an EXPERIMENTAL API.
-class TenantKeyService(object):
-    """--- Tenant KMS integration (called by server processes, not keyserver) ---
-
-    """
-
-    @staticmethod
-    def RotateTenantKey(request,
-            target,
-            options=(),
-            channel_credentials=None,
-            call_credentials=None,
-            insecure=False,
-            compression=None,
-            wait_for_ready=None,
-            timeout=None,
-            metadata=None):
-        return grpc.experimental.unary_unary(
-            request,
-            target,
-            '/kiseki.v1.TenantKeyService/RotateTenantKey',
-            kiseki_dot_v1_dot_key__pb2.RotateTenantKeyRequest.SerializeToString,
-            kiseki_dot_v1_dot_key__pb2.RotateTenantKeyResponse.FromString,
-            options,
-            channel_credentials,
-            insecure,
-            call_credentials,
-            compression,
-            wait_for_ready,
-            timeout,
-            metadata,
-            _registered_method=True)
-
-    @staticmethod
-    def CryptoShred(request,
-            target,
-            options=(),
-            channel_credentials=None,
-            call_credentials=None,
-            insecure=False,
-            compression=None,
-            wait_for_ready=None,
-            timeout=None,
-            metadata=None):
-        return grpc.experimental.unary_unary(
-            request,
-            target,
-            '/kiseki.v1.TenantKeyService/CryptoShred',
-            kiseki_dot_v1_dot_key__pb2.CryptoShredRequest.SerializeToString,
-            kiseki_dot_v1_dot_key__pb2.CryptoShredResponse.FromString,
-            options,
-            channel_credentials,
-            insecure,
-            call_credentials,
-            compression,
-            wait_for_ready,
-            timeout,
-            metadata,
-            _registered_method=True)
-
-    @staticmethod
-    def FullReEncrypt(request,
-            target,
-            options=(),
-            channel_credentials=None,
-            call_credentials=None,
-            insecure=False,
-            compression=None,
-            wait_for_ready=None,
-            timeout=None,
-            metadata=None):
-        return grpc.experimental.unary_unary(
-            request,
-            target,
-            '/kiseki.v1.TenantKeyService/FullReEncrypt',
-            kiseki_dot_v1_dot_key__pb2.FullReEncryptRequest.SerializeToString,
-            kiseki_dot_v1_dot_key__pb2.FullReEncryptResponse.FromString,
-            options,
-            channel_credentials,
-            insecure,
-            call_credentials,
-            compression,
-            wait_for_ready,
-            timeout,
-            metadata,
-            _registered_method=True)
-
-    @staticmethod
-    def CheckKmsHealth(request,
-            target,
-            options=(),
-            channel_credentials=None,
-            call_credentials=None,
-            insecure=False,
-            compression=None,
-            wait_for_ready=None,
-            timeout=None,
-            metadata=None):
-        return grpc.experimental.unary_unary(
-            request,
-            target,
-            '/kiseki.v1.TenantKeyService/CheckKmsHealth',
-            kiseki_dot_v1_dot_key__pb2.CheckKmsHealthRequest.SerializeToString,
-            kiseki_dot_v1_dot_key__pb2.CheckKmsHealthResponse.FromString,
             options,
             channel_credentials,
             insecure,

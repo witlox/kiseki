@@ -8,7 +8,10 @@
   Level of abstraction, stated once so nobody reads more into it:
 
   * Replication is abstracted to a per-group **count of durable copies**
-    (`Sys.copies`) plus per-replica committed logs (`Shard.replicas`).
+    (`Sys.copies`), held against how many voters the group has at that step
+    (`Cfg.rf`). While its voters change there are two sets, each with a size and a
+    count (`Cfg.rfOut`, `Sys.copiesOut`, G78). Plus
+    per-replica committed logs (`Shard.replicas`).
     Consensus itself is not modelled here; it is what the lemmas of
     `specs/invariants.md` (Phase 23b) must supply.
   * A shard's logical log `L_s` (D2) is ghost state: it keeps every
@@ -222,7 +225,12 @@ structure Sys where
   /-- System key epochs still held. -/
   sysKeys : List Nat
   tenantKey : TenantId → KeyState
+  /-- How many voters of the group hold all that it has committed. While its voters
+      change, how many of the new ones. -/
   copies : Group → Nat
+  /-- While the voters of the group change, how many of the old ones hold it. It
+      says nothing otherwise. Who is in both sets counts in both. -/
+  copiesOut : Group → Nat := fun _ => 0
   /-- D5b. `L_cp`. -/
   cpLog : List CpEntry
   /-- D13. `𝒜`. -/
@@ -312,8 +320,24 @@ def Read.maxAge (r : Read) : Nat :=
   | none => r.pref
   | some f => Nat.min r.pref f
 
-/-- What happened between `t` and `t + 1`. The last four are the environment:
-    failures and losses. `F` (`TheoremFailure.lean`) restricts them. -/
+/-- In which set a voter is while the voters of its group change. -/
+inductive Seat where
+  | both
+  | joining
+  | leaving
+  deriving DecidableEq
+
+def Seat.inNew : Seat → Bool
+  | .leaving => false
+  | _ => true
+
+def Seat.inOld : Seat → Bool
+  | .joining => false
+  | _ => true
+
+/-- What happened between `t` and `t + 1`. `crash`, `repair`, `kmsLoss` and
+    `loseChunk` are the environment: failures and losses. `F`
+    (`TheoremFailure.lean`) restricts them. -/
 inductive Label where
   | noop
   | tick
@@ -363,10 +387,25 @@ inductive Label where
   /-- Node `x` has no room for a record of `t` now. It says nothing of any other
       tenant (G48). -/
   | noRoom (t : TenantId) (x : Nat)
-  | crash (g : Group)
+  | crash (g : Group) (w : Seat)
   | repair (g : Group)
   | kmsLoss (t : TenantId)
   | loseChunk (c : ChunkId)
+  /-- The voters of `g` begin to change: from now on the old set and the new one
+      both count (`Cfg.rfOut`, `Cfg.rf`), as in Raft's joint consensus (G78). This is
+      the step at which the entry with both sets is COMMITTED, not the one at which
+      it is appended: now a majority of each set holds it and all before it. Until
+      then whatever is committed is on a majority of the old set, and nobody is
+      elected without one.
+      `come` of the voters that are new hold everything, and `go` of those that are
+      to leave do. The sizes are in `Cfg`, so this can be any change: one voter
+      more, one less, one for another, or several. -/
+  | changeVoters (g : Group) (come go : Nat)
+  /-- The change of `g`'s voters ends: the old set no longer counts. This is the
+      step at which the entry with the new set alone is APPENDED by the leader that
+      gets it committed: from then on the new set alone commits. An entry that a
+      later leader takes back has ended nothing. -/
+  | settleVoters (g : Group)
 
 def Label.isRetopo : Label → Bool
   | .retopo .. => true
@@ -386,12 +425,21 @@ def Label.events (now : Nat) : Label → List Event
   | .emit id t c => [⟨id, t, c, now, none⟩]
   | _ => []
 
-/-- Static configuration: replication factor per group, each tenant's
-    audit mode (`I-A5`: `true` is backpressure), and the tenant export
+/-- Configuration: how many voters a group has at each step, and, static, each
+    tenant's audit mode (`I-A5`: `true` is backpressure) and the tenant export
     projection `π_t` of the audit log (D13). -/
 structure Cfg where
-  rf : Group → Nat
-  rf_pos : ∀ g, 1 ≤ rf g
+  /-- How many voters group `g` has at step `t`. A group can grow and shrink
+      (G78). While a change is under way these are the new voters. -/
+  rf : Nat → Group → Nat
+  rf_pos : ∀ t g, 1 ≤ rf t g
+  /-- A change of voters is under way: the new set and the old one both count. -/
+  joint : Nat → Group → Bool := fun _ _ => false
+  /-- How many voters the old set has while a change is under way. It says nothing
+      while none is. -/
+  rfOut : Nat → Group → Nat := rf
+  rfOut_pos : ∀ t g, joint t g = true → 1 ≤ rfOut t g := by
+    exact fun _ _ h => nomatch h
   backpressure : TenantId → Bool
   tenantExport : TenantId → List Record → List Record
   /-- `δ_A`, the aggregation window of §4 (A) route (b) (G40b). -/
@@ -408,8 +456,50 @@ structure Cfg where
     backpressure mode, or one with a tag that asks for it. -/
 def Cfg.strict (c : Cfg) (t : TenantId) : Bool := c.backpressure t || c.readTag t
 
-/-- A majority of a group's voters. -/
-def Cfg.maj (cfg : Cfg) (g : Group) : Nat := cfg.rf g / 2 + 1
+/-- **What a group has to hold at step `t`:** a majority of its voters at that
+    step, and while they change a majority of the old ones too, each counted in
+    its own set. That is what Raft's joint configuration holds once its entry is
+    committed, and no more than that: of four voters that become five, three copies
+    are enough if three of them are new voters and three are old ones (G78).
+    Between the append of that entry and its commit Raft counts by both sets
+    already, and the new one may lack a majority. Here that time still belongs to
+    the old set (`Label.changeVoters`). -/
+def Cfg.quorum (cfg : Cfg) (t : Nat) (g : Group) (S : Sys) : Prop :=
+  cfg.rf t g / 2 + 1 ≤ S.copies g ∧
+  (cfg.joint t g = true → cfg.rfOut t g / 2 + 1 ≤ S.copiesOut g)
+
+/-- While the voters do not change, this is the majority of the group and says
+    nothing else. So for a group whose voters never change, each statement that
+    asks for a quorum is what it was before G78. -/
+theorem Cfg.quorum_const {cfg : Cfg} {t : Nat} {g : Group} {S : Sys}
+    (h : cfg.joint t g = false) : cfg.quorum t g S ↔ cfg.rf t g / 2 + 1 ≤ S.copies g :=
+  ⟨fun q => q.1, fun q => ⟨q, fun hj => by rw [h] at hj; cases hj⟩⟩
+
+/-- All the voters that there are, are a quorum. -/
+theorem Cfg.quorum_all {cfg : Cfg} {t : Nat} {g : Group} {S : Sys} (h : S.copies g = cfg.rf t g)
+    (h' : S.copiesOut g = cfg.rfOut t g) : cfg.quorum t g S := by
+  have p := cfg.rf_pos t g
+  exact ⟨by rw [h]; omega, fun hj => by have p' := cfg.rfOut_pos t g hj; rw [h']; omega⟩
+
+theorem Cfg.quorum_frame {cfg : Cfg} {t : Nat} {g : Group} {S S' : Sys}
+    (h : S'.copies = S.copies) (h' : S'.copiesOut = S.copiesOut) (q : cfg.quorum t g S) :
+    cfg.quorum t g S' := by
+  unfold Cfg.quorum; rw [h, h']; exact q
+
+/-- The copies of a group, and while two sets count those of the set that has
+    fewer. -/
+def Cfg.least (cfg : Cfg) (t : Nat) (g : Group) (S : Sys) : Nat :=
+  if cfg.joint t g = true then Nat.min (S.copies g) (S.copiesOut g) else S.copies g
+
+/-- As many copies in each set as `n`, which is a majority of each, is a quorum. -/
+theorem Cfg.quorum_of_least {cfg : Cfg} {t : Nat} {g : Group} {S : Sys} {n : Nat}
+    (hn : cfg.rf t g / 2 + 1 ≤ n) (ho : cfg.joint t g = true → cfg.rfOut t g / 2 + 1 ≤ n)
+    (h : n ≤ cfg.least t g S) : cfg.quorum t g S := by
+  unfold Cfg.least at h
+  split at h
+  · exact ⟨Nat.le_trans hn (Nat.le_trans h (Nat.min_le_left _ _)),
+      fun hj => Nat.le_trans (ho hj) (Nat.le_trans h (Nat.min_le_right _ _))⟩
+  · rename_i hj; exact ⟨Nat.le_trans hn h, fun hj' => absurd hj' hj⟩
 
 /-- An execution. -/
 structure Exec where

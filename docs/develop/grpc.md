@@ -291,6 +291,7 @@ Any keyserver can be asked. One that does not lead answers `UNAVAILABLE`: ask th
 |---|---|
 | `EnsureTenantKeys`, `FetchTenantKeys`, `FillOwnKey` | storage nodes |
 | `ShredTenantKeys`, `RespondTenantShred` | the tenant's admin |
+| `RotateTenantKey`, `GetTenantKeyEpochs` | the tenant's admin. See [rotation of a tenant's key](../secure/keys.md#rotation-of-a-tenants-key) |
 | `ProposeTenantShred`, `ApproveTenantShred`, `ExecuteTenantShred` | cluster admins. See [destroying a tenant's data](../secure/retention-and-shred.md#crypto-shred) |
 | `MarkOwnKey`, `ProposeOwnKey`, `AdoptOwnKey`, `DropOwnKey`, `GetOwnKey` | the tenant's admin. See [a tenant's own key](../secure/tenants-own-key.md) |
 

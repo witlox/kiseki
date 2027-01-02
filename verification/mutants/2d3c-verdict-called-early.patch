@@ -1,6 +1,6 @@
 --- a/crates/kiseki-server/src/runtime.rs
 +++ b/crates/kiseki-server/src/runtime.rs
-@@ -922,7 +922,7 @@
+@@ -1001,7 +1001,7 @@
      // as before.
      // D29a 2d-3c review F4: refused before this node joins any group.
      production_tls_verdict(
@@ -8,4 +8,4 @@
 +        true,
          kiseki_common::profile::Profile::from_env()?.is_production(),
      )?;
-     let admin_peers = crate::config::admin_forward_peers(
+     if let Some(dir) = &cfg.data_dir {

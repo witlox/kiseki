@@ -74,6 +74,16 @@ service TenantKeyStoreService {
   // hold covers it, or if the control plane does not say (ADR-010 §3).
   rpc ShredTenantKeys(ShredTenantKeysRequest) returns (ShredTenantKeysResponse);
 
+  // A new key for what the tenant stores from now on. Everything before stays
+  // under the earlier keys, which are kept: no key is destroyed and nothing is
+  // sealed again (I-K6). For the tenant's own admin, or a cluster admin, with a
+  // reason. NOT_FOUND if the tenant has no keys yet, FAILED_PRECONDITION if it
+  // is shredded, ALREADY_EXISTS while another rotation of it runs.
+  rpc RotateTenantKey(RotateTenantKeyRequest) returns (RotateTenantKeyResponse);
+
+  // Which epochs the tenant's key has, without any key. For the same two.
+  rpc GetTenantKeyEpochs(TenantKeysRequest) returns (GetTenantKeyEpochsResponse);
+
   // D26a break-glass: a cluster admin (OU=admin) proposes shredding a
   // tenant, with a mandatory reason.
   rpc ProposeTenantShred(ProposeTenantShredRequest) returns (ProposeTenantShredResponse);
@@ -322,6 +332,19 @@ message ShredTenantKeysRequest {
 }
 
 message ShredTenantKeysResponse {}
+
+message RotateTenantKeyRequest {
+  OrgId tenant_id = 1;
+  string reason = 2; // required, non-blank
+}
+
+message RotateTenantKeyResponse {
+  uint64 new_epoch = 1;
+}
+
+message GetTenantKeyEpochsResponse {
+  repeated uint64 epochs = 1; // ascending; the last one is the current one
+}
 
 message ProposeTenantShredRequest {
   OrgId tenant_id = 1;

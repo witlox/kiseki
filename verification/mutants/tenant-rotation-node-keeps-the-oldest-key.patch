@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/tenant_key_cache.rs b/crates/kiseki-gateway/src/tenant_key_cache.rs
+index 6296c83e4..a8bf7e4f7 100644
+--- a/crates/kiseki-gateway/src/tenant_key_cache.rs
++++ b/crates/kiseki-gateway/src/tenant_key_cache.rs
+@@ -168,7 +168,7 @@ impl TenantKeyMaterial {
+     pub fn current_kek(&self) -> TenantKek {
+         let (e, k) = self
+             .keks
+-            .last_key_value()
++            .first_key_value()
+             .expect("TenantKeyMaterial::keks is never empty");
+         TenantKek::new(*k.as_bytes(), KeyEpoch(*e))
+     }

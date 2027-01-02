@@ -134,7 +134,7 @@ own: writes that are not sent yet.
 
 | Operation | What it does |
 |-----------|------------|
-| `read`, `write`, `open`, `close`, `create`, `unlink` | Yes. Writes are kept in memory per file and sent on `close` and `fsync` |
+| `read`, `write`, `open`, `close`, `create`, `unlink` | Yes. Writes are kept in memory per file and sent on `close` and `fsync`. A file has to stay below 4 GiB: see [Large files](#large-files) |
 | `mkdir`, `rmdir`, `readdir`, `rename` | Yes, also into another directory. A rename to a name of another shard, and of a directory that is not empty, answers `EXDEV`; `mv` then copies |
 | `symlink`, `readlink` | Yes, targets of up to 4096 bytes |
 | `truncate`, `ftruncate`, `O_TRUNC` | Yes |
@@ -145,6 +145,16 @@ own: writes that are not sent yet.
 | Hard links, extended attributes, POSIX locks across machines | **Not there** |
 | `fsync` | Sends the file's writes and returns when the server has them on disk |
 | `O_DIRECT` | Honoured: the file is opened with FUSE `direct_io` and bypasses the kernel page cache |
+
+### Large files
+
+- **A file of 4 GiB or more cannot be written through a mount**: `EFBIG`, "File too large". A node with less than 48 GiB
+  of memory takes less than that, by default a twelfth of its memory
+  ([the setting](../reference/settings.md#memory-for-unstored-writes)). Write larger files over [S3](s3.md), in parts.
+- **Each `fsync` and `close` after a write stores the whole file again** at the server, also if one byte changed. Write a large file in
+  one go, and do not sync after every small piece.
+
+### Several machines
 
 What to know when several machines use the same files:
 

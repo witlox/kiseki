@@ -13,18 +13,18 @@ namespace Kiseki.Theorem
 
 set_option linter.unusedSimpArgs false
 
-variable {cfg : Cfg} {S : Sys} {l : Label}
+variable {cfg : Cfg} {τ : Nat} {S : Sys} {l : Label}
 
 /-! ## The invariant holds along every reference execution in F -/
 
-theorem inv_all {E : Exec} (hR : Reference E) (hF : InF E) : ∀ t, Inv E.cfg (E.sys t) := by
+theorem inv_all {E : Exec} (hR : Reference E) (hF : InF E) : ∀ t, Inv E.cfg t (E.sys t) := by
   intro t
   induction t with
   | zero => rw [hR.1]; exact inv_init E.cfg
   | succ t ih =>
     obtain ⟨he, hs⟩ := hR.2.1 t
     rw [hs]
-    exact inv_step ih he (fun g hg => hF.1 t g hg) (fun c hc => hF.2 t c hc)
+    exact inv_step ih he (fun g w hg => hF.1 t g w hg) (fun c hc => hF.2 t c hc) (hR.2.2.2 t)
 
 /-! ## What one step does to logs, the audit log and chunks -/
 
@@ -34,8 +34,8 @@ theorem setShard_log_prefix {f : Shard → Shard} (hf : ∀ sh, sh.log <+: (f sh
   · rw [hx, setShard_self]; exact hf _
   · rw [setShard_other _ _ hx]; exact List.prefix_refl _
 
-theorem step_log_prefix (h : Inv cfg S) (he : enabled cfg S l) (x : ShardId) :
-    (S.shards x).log <+: ((rstep cfg S l).shards x).log := by
+theorem step_log_prefix (h : Inv cfg τ S) (he : enabled cfg τ S l) (x : ShardId) :
+    (S.shards x).log <+: ((rstep cfg τ S l).shards x).log := by
   cases l with
   | ackIntent s d =>
     dsimp only [rstep]; split
@@ -52,7 +52,7 @@ theorem step_log_prefix (h : Inv cfg S) (he : enabled cfg S l) (x : ShardId) :
   | advanceDerived j w =>
     dsimp only [rstep]; split <;> exact List.prefix_refl _
   | retopo retire fresh map' i =>
-    show (S.shards x).log <+: ((S.retopo cfg retire fresh map' i).shards x).log
+    show (S.shards x).log <+: ((S.retopo cfg τ retire fresh map' i).shards x).log
     rw [retopo_shards]
     split
     · rename_i hxf
@@ -61,7 +61,7 @@ theorem step_log_prefix (h : Inv cfg S) (he : enabled cfg S l) (x : ShardId) :
     · split <;> exact List.prefix_refl _
   | _ => exact List.prefix_refl _
 
-theorem step_cpLog_prefix : S.cpLog <+: (rstep cfg S l).cpLog := by
+theorem step_cpLog_prefix : S.cpLog <+: (rstep cfg τ S l).cpLog := by
   cases l with
   | ackIntent s d => dsimp only [rstep]; split <;> exact List.prefix_refl _
   | ackSync s d => dsimp only [rstep]; split <;> exact List.prefix_refl _
@@ -70,7 +70,7 @@ theorem step_cpLog_prefix : S.cpLog <+: (rstep cfg S l).cpLog := by
   | _ => exact List.prefix_refl _
 
 theorem step_audit_prefix (hx : ∀ t c x h, l ≠ .expire t c x h) :
-    S.audit <+: (rstep cfg S l).audit := by
+    S.audit <+: (rstep cfg τ S l).audit := by
   cases l with
   | expire t c x h => exact absurd rfl (hx t c x h)
   | ackIntent s d => dsimp only [rstep]; split <;> exact List.prefix_append _ _
@@ -90,7 +90,7 @@ theorem step_audit_prefix (hx : ∀ t c x h, l ≠ .expire t c x h) :
   | _ => exact List.prefix_refl _
 
 theorem step_horizon (hx : ∀ t c x h, l ≠ .expire t c x h) :
-    (rstep cfg S l).horizon = S.horizon := by
+    (rstep cfg τ S l).horizon = S.horizon := by
   cases l with
   | expire t c x h => exact absurd rfl (hx t c x h)
   | ackIntent s d => dsimp only [rstep]; split <;> rfl
@@ -98,7 +98,7 @@ theorem step_horizon (hx : ∀ t c x h, l ≠ .expire t c x h) :
   | advanceDerived j w => dsimp only [rstep]; split <;> rfl
   | _ => rfl
 
-theorem step_piped (hx : ∀ t c x h, l ≠ .expire t c x h) : (rstep cfg S l).piped = S.piped := by
+theorem step_piped (hx : ∀ t c x h, l ≠ .expire t c x h) : (rstep cfg τ S l).piped = S.piped := by
   cases l with
   | expire t c x h => exact absurd rfl (hx t c x h)
   | ackIntent s d => dsimp only [rstep]; split <;> rfl
@@ -106,7 +106,7 @@ theorem step_piped (hx : ∀ t c x h, l ≠ .expire t c x h) : (rstep cfg S l).p
   | advanceDerived j w => dsimp only [rstep]; split <;> rfl
   | _ => rfl
 
-theorem step_now : S.now ≤ (rstep cfg S l).now := by
+theorem step_now : S.now ≤ (rstep cfg τ S l).now := by
   cases l with
   | tick => exact Nat.le_succ _
   | ackIntent s d => dsimp only [rstep]; split <;> exact Nat.le_refl _
@@ -115,8 +115,8 @@ theorem step_now : S.now ≤ (rstep cfg S l).now := by
   | _ => exact Nat.le_refl _
 
 /-- `I-A8`: only its own step says that a node is away, and when. -/
-theorem step_away (h : (rstep cfg S l).lastAway x ≠ S.lastAway x) :
-    l = .auditAway x ∧ (rstep cfg S l).lastAway x = S.now := by
+theorem step_away (h : (rstep cfg τ S l).lastAway x ≠ S.lastAway x) :
+    l = .auditAway x ∧ (rstep cfg τ S l).lastAway x = S.now := by
   cases l with
   | auditAway y => 
     by_cases hy : x = y
@@ -129,8 +129,8 @@ theorem step_away (h : (rstep cfg S l).lastAway x ≠ S.lastAway x) :
   | _ => exact absurd rfl h
 
 /-- `I-A8`: a hold is set and lifted by a recorded step only. -/
-theorem step_hold (h : (rstep cfg S l).auditHold t ≠ S.auditHold t) :
-    ∃ i, l = .setHold i t ((rstep cfg S l).auditHold t) := by
+theorem step_hold (h : (rstep cfg τ S l).auditHold t ≠ S.auditHold t) :
+    ∃ i, l = .setHold i t ((rstep cfg τ S l).auditHold t) := by
   cases l with
   | setHold i t' on => 
     by_cases hy : t = t'
@@ -143,8 +143,8 @@ theorem step_hold (h : (rstep cfg S l).auditHold t ≠ S.auditHold t) :
   | _ => exact absurd rfl h
 
 /-- `I-A8`: and so is a pipeline. -/
-theorem step_pipeline (h : (rstep cfg S l).pipeline t ≠ S.pipeline t) :
-    ∃ i, l = .setPipeline i t ((rstep cfg S l).pipeline t) := by
+theorem step_pipeline (h : (rstep cfg τ S l).pipeline t ≠ S.pipeline t) :
+    ∃ i, l = .setPipeline i t ((rstep cfg τ S l).pipeline t) := by
   cases l with
   | setPipeline i t' on => 
     by_cases hy : t = t'
@@ -157,7 +157,7 @@ theorem step_pipeline (h : (rstep cfg S l).pipeline t ≠ S.pipeline t) :
   | _ => exact absurd rfl h
 
 /-- `I-A8`: and only a recorded step has a pipeline go without a record. -/
-theorem step_given {r : Record} (h : r ∈ (rstep cfg S l).givenUp) (hn : r ∉ S.givenUp) :
+theorem step_given {r : Record} (h : r ∈ (rstep cfg τ S l).givenUp) (hn : r ∉ S.givenUp) :
     ∃ i, l = .giveUp i r := by
   cases l with
   | giveUp i r' =>
@@ -170,8 +170,8 @@ theorem step_given {r : Record} (h : r ∈ (rstep cfg S l).givenUp) (hn : r ∉ 
   | _ => exact absurd h hn
 
 /-- `I-NG7`: and the switch for reads. -/
-theorem step_reads (h : (rstep cfg S l).readsOn k ≠ S.readsOn k) :
-    ∃ i, l = .setReads i k ((rstep cfg S l).readsOn k) := by
+theorem step_reads (h : (rstep cfg τ S l).readsOn k ≠ S.readsOn k) :
+    ∃ i, l = .setReads i k ((rstep cfg τ S l).readsOn k) := by
   cases l with
   | setReads i k' on => 
     by_cases hy : k = k'
@@ -185,7 +185,7 @@ theorem step_reads (h : (rstep cfg S l).readsOn k ≠ S.readsOn k) :
 
 /-- `I-A8`: only an expiry says that records were removed. -/
 theorem step_marker (hx : ∀ t c x h, l ≠ .expire t c x h) {c : Cls} {t : TenantId} {x to : Nat}
-    (h : Record.expired c t x to ∈ (rstep cfg S l).audit) : Record.expired c t x to ∈ S.audit := by
+    (h : Record.expired c t x to ∈ (rstep cfg τ S l).audit) : Record.expired c t x to ∈ S.audit := by
   cases l with
   | expire t c x b => exact absurd rfl (hx t c x b)
   | ackIntent s d =>
@@ -219,21 +219,21 @@ theorem expire_or (l : Label) :
 
 /-- D13c: the reference's audit log loses nothing but what the horizon passed. -/
 theorem step_kept :
-    Kept cfg.nodeOf (rstep cfg S l).horizon S.audit (rstep cfg S l).audit := by
+    Kept cfg.nodeOf (rstep cfg τ S l).horizon S.audit (rstep cfg τ S l).audit := by
   rcases expire_or l with ⟨t, c, x, h, rfl⟩ | hx
   · refine ⟨_, _, rfl, List.filter_sublist, fun r hr hp => ?_⟩
     rw [List.mem_filter]
     refine ⟨hr, ?_⟩
     show (!(r.tenant == t && r.past cfg.nodeOf
-      (rstep cfg S (.expire t c x h)).horizon)) = true
+      (rstep cfg τ S (.expire t c x h)).horizon)) = true
     rw [hp, Bool.and_false]; rfl
   · exact kept_of_prefix (step_audit_prefix hx)
 
 /-- `I-A8`: a record leaves the reference's log by an expiry only, without a
     hold, and the pipeline has it. -/
-theorem step_leaves (he : enabled cfg S l) {r : Record} (hr : r ∈ S.audit)
-    (hn : r ∉ (rstep cfg S l).audit) :
-    S.auditHold r.tenant = false ∧ r ∈ (rstep cfg S l).piped := by
+theorem step_leaves (he : enabled cfg τ S l) {r : Record} (hr : r ∈ S.audit)
+    (hn : r ∉ (rstep cfg τ S l).audit) :
+    S.auditHold r.tenant = false ∧ r ∈ (rstep cfg τ S l).piped := by
   rcases expire_or l with ⟨t, c, x, h, rfl⟩ | hx
   · refine ⟨?_, List.mem_append_right _ hr⟩
     cases ht : r.tenant == t with
@@ -244,21 +244,21 @@ theorem step_leaves (he : enabled cfg S l) {r : Record} (hr : r ∈ S.audit)
       rw [ht]; rfl
   · exact absurd ((step_audit_prefix hx).subset hr) hn
 
-theorem step_piped_sub {r : Record} (hr : r ∈ S.piped) : r ∈ (rstep cfg S l).piped := by
+theorem step_piped_sub {r : Record} (hr : r ∈ S.piped) : r ∈ (rstep cfg τ S l).piped := by
   rcases expire_or l with ⟨t, c, x, h, rfl⟩ | hx
   · exact List.mem_append_left _ hr
   · rw [step_piped hx]; exact hr
 
 /-- After an expiry the horizon is where it was set, and otherwise where it was. -/
 theorem expire_horizon {t ten : TenantId} {c c' : Cls} {x x' b : Nat} :
-    (ten = t ∧ c' = c ∧ x' = x ∧ (rstep cfg S (.expire t c x b)).horizon ten c' x' = b) ∨
-    (rstep cfg S (.expire t c x b)).horizon ten c' x' = S.horizon ten c' x' := by
+    (ten = t ∧ c' = c ∧ x' = x ∧ (rstep cfg τ S (.expire t c x b)).horizon ten c' x' = b) ∨
+    (rstep cfg τ S (.expire t c x b)).horizon ten c' x' = S.horizon ten c' x' := by
   by_cases h : ten = t ∧ c' = c ∧ x' = x
   · exact Or.inl ⟨h.1, h.2.1, h.2.2, ite_eq_left h⟩
   · exact Or.inr (ite_eq_right h)
 
-theorem step_horizon_le (he : enabled cfg S l) (ten : TenantId) (c : Cls) (x : Nat) :
-    S.horizon ten c x ≤ (rstep cfg S l).horizon ten c x := by
+theorem step_horizon_le (he : enabled cfg τ S l) (ten : TenantId) (c : Cls) (x : Nat) :
+    S.horizon ten c x ≤ (rstep cfg τ S l).horizon ten c x := by
   rcases expire_or l with ⟨t, c', x', h, rfl⟩ | hx
   · rcases expire_horizon (cfg := cfg) (S := S) (t := t) (c := c') (x := x') (b := h)
         (ten := ten) (c' := c) (x' := x) with ⟨rfl, rfl, rfl, hb⟩ | hb
@@ -269,7 +269,7 @@ theorem step_horizon_le (he : enabled cfg S l) (ten : TenantId) (c : Cls) (x : N
 /-- Every security-relevant event is recorded, route (a), by the step that
     produces it. -/
 theorem step_records (e : Event) (he : e ∈ l.events S.now) :
-    Record.single e.id e.tenant e.cls e.time ∈ (rstep cfg S l).audit := by
+    Record.single e.id e.tenant e.cls e.time ∈ (rstep cfg τ S l).audit := by
   cases l with
   | ackIntent s d =>
     simp only [Label.events, List.mem_singleton] at he; subst he
@@ -306,7 +306,7 @@ theorem step_records (e : Event) (he : e ∈ l.events S.now) :
   | _ => simp [Label.events] at he
 
 theorem step_durable (c : ChunkId) (h1 : S.durable c = true)
-    (h2 : (rstep cfg S l).durable c = false) : l = .gc c ∨ l = .loseChunk c := by
+    (h2 : (rstep cfg τ S l).durable c = false) : l = .gc c ∨ l = .loseChunk c := by
   cases l with
   | ackIntent s d => dsimp only [rstep] at h2; split at h2 <;> simp [Sys.setShard, h1] at h2
   | ackSync s d => dsimp only [rstep] at h2; split at h2 <;> simp [Sys.setShard, h1] at h2
@@ -324,7 +324,7 @@ theorem step_durable (c : ChunkId) (h1 : S.durable c = true)
 
 /-- The boundary only advances by a prune. -/
 theorem step_b (x : ShardId)
-    (hb : (S.shards x).b < ((rstep cfg S l).shards x).b) :
+    (hb : (S.shards x).b < ((rstep cfg τ S l).shards x).b) :
     (∃ b', l = .prune x b') ∨ (∃ b', l = .pruneWithGap x b') := by
   cases l with
   | prune s b' =>
@@ -361,7 +361,7 @@ theorem step_b (x : ShardId)
     exfalso; dsimp only [rstep] at hb; split at hb <;> exact Nat.lt_irrefl _ hb
   | retopo retire fresh map' i =>
     exfalso
-    change (S.shards x).b < ((S.retopo cfg retire fresh map' i).shards x).b at hb
+    change (S.shards x).b < ((S.retopo cfg τ retire fresh map' i).shards x).b at hb
     rw [retopo_shards] at hb
     split at hb
     · exact Nat.not_lt_zero _ hb
@@ -372,9 +372,9 @@ theorem step_b (x : ShardId)
 
 /-- A write identity held by a shard's log or intents is still held by that
     shard's log or intents after any step. -/
-theorem step_memLI_at (h : Inv cfg S) (he : enabled cfg S l) {i : Nat} (x : ShardId)
+theorem step_memLI_at (h : Inv cfg τ S) (he : enabled cfg τ S l) {i : Nat} (x : ShardId)
     (hx : i ∈ ((S.shards x).log ++ (S.shards x).intents).map Delta.idem) :
-    i ∈ (((rstep cfg S l).shards x).log ++ ((rstep cfg S l).shards x).intents).map
+    i ∈ (((rstep cfg τ S l).shards x).log ++ ((rstep cfg τ S l).shards x).intents).map
       Delta.idem := by
   rw [List.map_append, List.mem_append] at hx
   rcases hx with hx | hx
@@ -439,24 +439,24 @@ theorem step_memLI_at (h : Inv cfg S) (he : enabled cfg S l) {i : Nat} (x : Shar
       have hxf : x ∉ fresh := fun hf => by have := he.2.2.1 x hf; rw [hu] at this; cases this
       have hxr : x ∉ retire := fun hr => by
         rw [(he.2.1 x hr).2.2] at hd; cases hd
-      show _ ∈ (((S.retopo cfg retire fresh map' i).shards x).log ++
-        ((S.retopo cfg retire fresh map' i).shards x).intents).map Delta.idem
+      show _ ∈ (((S.retopo cfg τ retire fresh map' i).shards x).log ++
+        ((S.retopo cfg τ retire fresh map' i).shards x).intents).map Delta.idem
       rw [retopo_shards, ite_eq_right hxf, ite_eq_right hxr, List.map_append]
       exact List.mem_append_right _ (List.mem_map_of_mem hd)
     | _ => exact (by rw [List.map_append]; exact List.mem_append_right _ hx)
 
-theorem step_memLI (h : Inv cfg S) (he : enabled cfg S l) {i : Nat}
+theorem step_memLI (h : Inv cfg τ S) (he : enabled cfg τ S l) {i : Nat}
     (hm : ∃ x, i ∈ ((S.shards x).log ++ (S.shards x).intents).map Delta.idem) :
-    ∃ x, i ∈ (((rstep cfg S l).shards x).log ++ ((rstep cfg S l).shards x).intents).map
+    ∃ x, i ∈ (((rstep cfg τ S l).shards x).log ++ ((rstep cfg τ S l).shards x).intents).map
       Delta.idem :=
   let ⟨x, hx⟩ := hm; ⟨x, step_memLI_at h he x hx⟩
 
 /-! ## A key's write identities follow it through splits and merges -/
 
-theorem retopo_follow (h : Inv cfg S) {retire fresh : List ShardId} {map' : Key → ShardId}
+theorem retopo_follow (h : Inv cfg τ S) {retire fresh : List ShardId} {map' : Key → ShardId}
     {j : Nat} (G : RetopoOK S retire fresh map') (k : Key) {i : Nat}
     (hm : i ∈ (S.shards (S.map k)).truthIdems) :
-    i ∈ ((S.retopo cfg retire fresh map' j).shards (map' k)).truthIdems := by
+    i ∈ ((S.retopo cfg τ retire fresh map' j).shards (map' k)).truthIdems := by
   obtain ⟨hu, _, _⟩ := h.mapLive k
   rcases G.hMoves k with hk | ⟨hr, hf⟩
   · have hnr : S.map k ∉ retire := fun hm' => notFresh G hu (hk ▸ G.hCovers k hm')
@@ -490,9 +490,9 @@ theorem truth_mono_of {sh sh' : Shard} (hinh : sh'.inherited = sh.inherited)
   · obtain ⟨d, hd, rfl⟩ := List.mem_map.1 hi
     exact List.mem_append_right _ (List.mem_map_of_mem (hli d hd))
 
-theorem step_follow (h : Inv cfg S) (he : enabled cfg S l) (k : Key) {i : Nat}
+theorem step_follow (h : Inv cfg τ S) (he : enabled cfg τ S l) (k : Key) {i : Nat}
     (hm : i ∈ (S.shards (S.map k)).truthIdems) :
-    i ∈ ((rstep cfg S l).shards ((rstep cfg S l).map k)).truthIdems := by
+    i ∈ ((rstep cfg τ S l).shards ((rstep cfg τ S l).map k)).truthIdems := by
   cases l with
   | ackIntent s d =>
     dsimp only [rstep]; split
@@ -539,8 +539,8 @@ theorem step_follow (h : Inv cfg S) (he : enabled cfg S l) (k : Key) {i : Nat}
 
 /-- An acknowledged write is in the truth of its key's shard right after. -/
 theorem ack_follow {s : ShardId} {d : Delta}
-    (hl : l = .ackIntent s d ∨ l = .ackSync s d) (he : enabled cfg S l) :
-    d.idem ∈ ((rstep cfg S l).shards ((rstep cfg S l).map d.key)).truthIdems := by
+    (hl : l = .ackIntent s d ∨ l = .ackSync s d) (he : enabled cfg τ S l) :
+    d.idem ∈ ((rstep cfg τ S l).shards ((rstep cfg τ S l).map d.key)).truthIdems := by
   rcases hl with rfl | rfl
   · have hmap : S.map d.key = s := he.2.2.1
     dsimp only [rstep]; split
@@ -576,12 +576,12 @@ section Trace
 variable {E : Exec} (hR : Reference E) (hF : InF E)
 include hR hF
 
-theorem trace_inv (t : Nat) : Inv E.cfg (E.sys t) := inv_all hR hF t
+theorem trace_inv (t : Nat) : Inv E.cfg t (E.sys t) := inv_all hR hF t
 
 omit hF in
 theorem trace_step (t : Nat) :
-    enabled E.cfg (E.sys t) (E.label t) ∧
-      E.sys (t + 1) = rstep E.cfg (E.sys t) (E.label t) := hR.2.1 t
+    enabled E.cfg t (E.sys t) (E.label t) ∧
+      E.sys (t + 1) = rstep E.cfg t (E.sys t) (E.label t) := hR.2.1 t
 
 theorem trace_log_prefix (x : ShardId) :
     ∀ t t', t ≤ t' → ((E.sys t).shards x).log <+: ((E.sys t').shards x).log :=
@@ -660,7 +660,7 @@ theorem trace_away : ∀ t x, (E.sys t).lastAway x ≤ (E.sys t).now := by
     intro x
     rw [(trace_step hR t).2]
     refine Nat.le_trans ?_ step_now
-    cases Nat.decEq ((rstep E.cfg (E.sys t) (E.label t)).lastAway x) ((E.sys t).lastAway x) with
+    cases Nat.decEq ((rstep E.cfg t (E.sys t) (E.label t)).lastAway x) ((E.sys t).lastAway x) with
     | isFalse h => rw [(step_away h).2]; exact Nat.le_refl _
     | isTrue h => rw [h]; exact ih x
 
@@ -699,13 +699,13 @@ end Trace
 
 /-! ## The clauses -/
 
-theorem retopo_sigma (h : Inv cfg S) {retire fresh : List ShardId} {map' : Key → ShardId}
+theorem retopo_sigma (h : Inv cfg τ S) {retire fresh : List ShardId} {map' : Key → ShardId}
     {j : Nat} (G : RetopoOK S retire fresh map') :
-    S.sigma = (S.retopo cfg retire fresh map' j).sigma := by
+    S.sigma = (S.retopo cfg τ retire fresh map' j).sigma := by
   funext k
   obtain ⟨hu, _, _⟩ := h.mapLive k
   show (S.shards (S.map k)).visible k =
-    ((S.retopo cfg retire fresh map' j).shards (map' k)).visible k
+    ((S.retopo cfg τ retire fresh map' j).shards (map' k)).visible k
   rcases G.hMoves k with hk | ⟨_, hf⟩
   · have hnr : S.map k ∉ retire := fun hm' => notFresh G hu (hk ▸ G.hCovers k hm')
     rw [hk, retopo_shards, ite_eq_right (notFresh G hu), ite_eq_right hnr]
@@ -835,17 +835,21 @@ theorem ref_I {E : Exec} (hR : Reference E) (hF : InF E) : I E := by
     obtain ⟨he, hs⟩ := trace_step hR t
     rw [hs] at hb ⊢
     rcases step_b s hb with ⟨b', hl⟩ | ⟨b', hl⟩
-    · rw [hl] at he ⊢
+    · have hm := fun q => quorum_same (S := E.sys t) (hR.2.2.2 t (.shard s) (by rw [hl]; exact fun _ _ e => nomatch e)
+        (by rw [hl]; exact fun e => nomatch e)) q
+      rw [hl] at he ⊢
       obtain ⟨_, _, hba, ⟨hcd, hcp⟩, hmaj, htr⟩ := he
       dsimp only [rstep]
       simp only [setShard_self, setShard_derived, setShard_pins, setShard_now,
         setShard_copies, Shard.pruneTo]
-      exact ⟨hcd, hcp, hba, hmaj, htr⟩
-    · rw [hl] at he ⊢
+      exact ⟨hcd, hcp, hba, Cfg.quorum_frame rfl rfl (hm hmaj), htr⟩
+    · have hm := fun q => quorum_same (S := E.sys t) (hR.2.2.2 t (.shard s) (by rw [hl]; exact fun _ _ e => nomatch e)
+        (by rw [hl]; exact fun e => nomatch e)) q
+      rw [hl] at he ⊢
       obtain ⟨_, _, _, _, ⟨hcd, hcp⟩, hmaj, htr, _⟩ := he
       dsimp only [rstep]
       simp only [Sys.setShard, ite_true, Shard.pruneTo]
-      exact ⟨hcd, hcp, Nat.le_refl _, hmaj, htr⟩
+      exact ⟨hcd, hcp, Nat.le_refl _, Cfg.quorum_frame rfl rfl (hm hmaj), htr⟩
 
 theorem ref_A {E : Exec} (hR : Reference E) (hF : InF E)
     (hX : E.cfg.tenantExport = exportFor) : A E := by
@@ -860,7 +864,7 @@ theorem ref_A {E : Exec} (hR : Reference E) (hF : InF E)
       fun t r h hn => by rw [(trace_step hR t).2] at h; exact step_given h hn,
       by rw [hR.1]; rfl⟩,
     ⟨fun t r hl hs => ?_, fun t k h => by rw [(trace_step hR t).2] at h ⊢; exact step_reads h⟩,
-    hR.2.2,
+    hR.2.2.1,
     fun t₀ t h e he _ hin => Or.inl (Or.inl ?_)⟩
   · obtain ⟨he, hs⟩ := trace_step hR t
     rw [hs] at hh ⊢

@@ -735,7 +735,7 @@ async fn the_keys_of_a_service_are_kept_sealed_and_go_with_the_realm() {
     admin.change_providers(TENANT, enter, None).await.unwrap();
     let service = |name: &str| testing::principal(name, "EXAMPLE.ORG");
     let keys = [
-        testing::service_key(&service("nfs/a"), 2, Etype::Aes256Sha1),
+        testing::service_key(&service("nfs/a"), 2, Etype::Aes128Sha256),
         testing::service_key(&service("nfs/b"), 1, Etype::Aes256Sha384),
         testing::service_key(&service("mallory"), 1, Etype::Aes256Sha384),
     ];
@@ -755,7 +755,7 @@ async fn the_keys_of_a_service_are_kept_sealed_and_go_with_the_realm() {
     let kept = admin.services(TENANT).await.unwrap();
     let find = |name: &str| kept.values().find(|of| of.name == name).unwrap();
     let a = &find("nfs/a").keys[0];
-    assert_eq!((a.version, a.kind), (2, 18));
+    assert_eq!((a.version, a.kind), (2, 19));
     assert_eq!(&a.secret.0[..], keys[0].key.bytes());
     assert_eq!(find("nfs/b").keys.len(), 1);
     assert_eq!(kept.len(), 2);

@@ -2,7 +2,7 @@
 
 Distributed storage system for HPC/AI workloads. 22 production Rust crates
 (and 2 for tests: `kiseki-acceptance`, `kiseki-profile`), 56 ADRs (55
-Accepted, 1 Rejected: ADR-046), 232 invariants in 23 families.
+Accepted, 1 Rejected: ADR-046), 238 invariants in 23 families.
 
 This file says what is true today. How it came about is in
 `specs/implementation/enforcement-parity.md`. **Derive a figure before you
@@ -12,7 +12,7 @@ repeat it**: the command stands beside each one.
 
 **Phase 32 is going on: what the product lacks** (rotation of a tenant's key,
 the C and Python libraries, a FIPS build in CI, three nodes per shard, adding a
-node). The release waits for it. Its steps are in
+node, files of 4 GiB and more over NFS and a mount). The release waits for it. Its steps are in
 `specs/implementation/phase-32-order.md`. The enforcement-parity programme is
 closed: every one of the 52 safety lemmas is built and runs in the shipped
 programs:
@@ -34,22 +34,22 @@ caller, and a caller does not imply a test that notices when it is gone.
 ## Formal verification
 
 `verification/`, `make verify-lean`. All figures come from `REPLAY_DECLS` in
-`verification/verify.sh` (189 entries) and from the gates.
+`verification/verify.sh` (211 entries) and from the gates.
 
 - **28 Anneal units** verify **169** functions of the production Rust in
   place. **161** of them are kernel functions that must be in a finished
   program, and all are: `make linked-kernels`, and CI on every PR. There is no
   list of exceptions. Owner's rule: a proven function is called by the running
   system, or it is not among the proofs.
-- **10 protocol modules** in Lean 4.35.0, **81** theorems. Each is bridged to
+- **10 protocol modules** in Lean 4.35.0, **89** theorems. Each is bridged to
   the theorem; none is bound to production Rust.
-- **The theorem** (`verification/theorem/`, 45 modules): 23 theorems and 85
+- **The theorem** (`verification/theorem/`, 45 modules): 25 theorems and 97
   bridges. `kiseki_safety` derives the clauses (T) (O) (D) (R) (I) (N) (A) and
   (Z) from the 52 lemmas. (P), progress, is stated and not proved.
 - **Assumed, not proved:** the lemmas themselves, that the symbolic reading of
   the cryptography is sound, that nonces are unique, and that there is no
   timing channel (`specs/theorem.md` §8).
-- **161 of 232 invariants are claimed** by a unit or module, and 185 are named
+- **162 of 238 invariants are claimed** by a unit or module, and 185 are named
   in some `.lean` file: `python3 verification/invariant-attribution.py
   --coverage`. Quote the first. Neither says how deep a proof is, nor that
   anything is enforced.
@@ -88,10 +88,12 @@ europe-west1. Not run since 2026-05. See `docs/performance/README.md`.
   Python via PyO3 (`kiseki-client/src/python.rs`, `python` feature). For C++ the
   header has a small class `kiseki::Client` around the C functions.
 - Crypto: aws-lc-rs, AES-256-GCM, HKDF-SHA256. **FIPS is opt-in and off by
-  default** — `kiseki-crypto`'s `fips` feature (`default = []`) gates
-  `aws-lc-rs/fips`, nothing in the workspace enables it, and CI only
-  `cargo check`s it (`feature-matrix.yml:58`). "FIPS-validated" describes the
-  intended deployment profile, not the default build.
+  default.** With the feature `fips` the programs link the FIPS module of
+  AWS-LC, leave out what it does not approve in TLS, Kerberos and chunk
+  names, and do not start otherwise; the
+  job "FIPS build" in `feature-matrix.yml` tests that. It is no claim of
+  compliance: the encryption of stored data derives its nonces, and the
+  module's policy does not approve that (`docs/secure/model.md`, "FIPS").
 - Formal proofs: Lean 4.35.0 + Anneal MIR (`verification/`)
 
 ## Workflow
@@ -105,10 +107,10 @@ Diamond workflow via `.claude/CLAUDE.md`. Role definitions in `.claude/roles/`.
 3. `specs/theorem.md` — the one theorem everything else serves:
    definitions, axioms (the failure model), eight safety clauses plus
    progress, and a lemma index giving every invariant exactly one role
-   (52 safety lemmas, 23 progress, 9 corollaries, 77 refinements, 71 policy
+   (52 safety lemmas, 23 progress, 9 corollaries, 82 refinements, 72 policy
    obligations). Read it before the invariants; an invariant that
    contradicts a clause is wrong. The safety clauses (T)–(A), (N) included, are mechanized and derived from the lemmas; (P) is stated, not proved.
-4. `specs/invariants.md` — 232 invariants across 23 families (the lemmas)
+4. `specs/invariants.md` — 238 invariants across 23 families (the lemmas)
 5. `specs/architecture/module-graph.md` — crate/package structure
 6. `specs/architecture/api-contracts.md` — per-context interfaces
 7. `specs/architecture/enforcement-map.md` — invariant → code. The rows of the

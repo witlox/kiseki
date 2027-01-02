@@ -63,6 +63,7 @@ impl RemoteHttpGateway {
     pub fn new(base_url: impl Into<String>) -> Self {
         let base_url = base_url.into();
         let trimmed = base_url.trim_end_matches('/').to_owned();
+        crate::choose_tls();
         let client = reqwest::Client::builder()
             .build()
             .expect("reqwest::Client::builder cannot fail with default config");
@@ -389,5 +390,16 @@ impl GatewayOps for RemoteHttpGateway {
             )));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `reqwest` has no cryptography of its own here, and panics if nobody has chosen one.
+    #[test]
+    fn a_client_over_http_has_its_cryptography() {
+        let _ = RemoteHttpGateway::new("https://node.example.com:9000");
     }
 }

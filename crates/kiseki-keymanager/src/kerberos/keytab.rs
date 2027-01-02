@@ -146,6 +146,17 @@ mod tests {
         .concat();
         let read = Keytab::read(&file).unwrap();
         let [kind, service] = [LeftOut::Kind(23), LeftOut::Service];
+        // A FIPS build leaves out the kind with SHA-1 as well.
+        if kiseki_crypto::approved::FIPS {
+            let sha1 = LeftOut::Kind(18);
+            assert_eq!(
+                read.left_out,
+                [sha1, kind, service, service, service, service]
+            );
+            let keys: Vec<_> = read.keys.iter().map(|k| k.key.etype()).collect();
+            assert_eq!(keys, [Etype::Aes128Sha256]);
+            return;
+        }
         assert_eq!(read.left_out, [kind, service, service, service, service]);
         let keys: Vec<_> = read
             .keys
@@ -168,7 +179,7 @@ mod tests {
         let nfs = ["nfs", "a"];
         for (why, first, entry) in [
             ("an old form", [5, 1], entry(&nfs, 18, &[1; 32], &[])),
-            ("a short key", [5, 2], entry(&nfs, 18, &[1; 16], &[])),
+            ("a short key", [5, 2], entry(&nfs, 20, &[1; 16], &[])),
         ] {
             let file = [&first[..], &entry].concat();
             assert_eq!(Keytab::read(&file).err(), Some(NoKeytab), "{why}");

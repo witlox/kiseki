@@ -1,9 +1,9 @@
 /-
   Mechanized Lean 4 distributed protocol proofs for Kiseki's dynamic topology,
   safe Raft voter drain replacement, non-blocking shard split & causal-order
-  shard merge, inline `small/objects.redb` GC coupling, and pNFS topology-event
-  lag / layout-TTL staleness bound (`I-N3`, `I-N5`, `I-L14`, `I-L15`, `I-O1`,
-  `I-SF3`, `I-SF5`, `I-SF6`, `I-PN5`, `I-PN9`, `ADR-033`, `ADR-034`, `ADR-035`,
+  shard merge, inline `small/objects.redb` GC coupling, pNFS topology-event
+  lag / layout-TTL staleness bound, and the change of a Raft group's voters
+  (`I-N3`, `I-N5`, `I-L14`, `I-L15`, `I-A1`, `I-O1`, `I-SF3`, `I-SF5`, `I-SF6`, `I-PN5`, `I-PN9`, `ADR-033`, `ADR-034`, `ADR-035`,
   `ADR-038`).
 
   Verified with Lean 4.35.0 (`0 sorry`, standard axioms only).
@@ -132,6 +132,265 @@ theorem eviction_implies_all_shards_replaced_and_at_rf
   intro s hs
   have hDone := of_decide_eq_true (List.all_eq_true.mp hEvict s hs)
   exact ⟨hDone, (hAllInv s hs).1⟩
+
+/-! ## 1b. A Raft group whose voters change (`I-L15`, `I-A1`, `I-SF3`; `specs/theorem.md` §7 G78)
+
+A new node gets a vote in the control plane and in the audit log, or the seat of a
+voter that is gone, and a group can get smaller again. How many voters there are
+is part of the state here, and so are both sets while a change is under way, each
+with its own count. -/
+
+inductive LearnerPhase where
+  | none
+  | added
+  | caughtUp
+  /-- The change has begun, and the old voters still count as a set of their own:
+      Raft's joint configuration. -/
+  | joint
+  deriving DecidableEq, Repr
+
+structure GrowthState where
+  /-- The voters. While `joint`, the new set. -/
+  voters : Nat
+  /-- How many of them are known to hold all that the group has committed. The
+      others may be away or behind. -/
+  complete : Nat
+  learner : LearnerPhase
+  /-- The voters of the old set, read only while `joint`. -/
+  outgoing : Nat := voters
+  /-- How many of the old set hold it all, read only while `joint`. -/
+  completeOut : Nat := complete
+  deriving DecidableEq, Repr
+
+inductive GrowthStep where
+  | addLearner
+  | catchUp
+  | promote
+  /-- `held`: the voter that goes holds everything. -/
+  | replace (held : Bool)
+  | shrink (held : Bool)
+  | finish
+  | undo
+  | cancel
+
+/-- **The question before each change:** are the voters that are known to be
+    complete, of those there will be, a majority of them? Who asks counts them by
+    node, over the new set: who is complete and goes is not among them. -/
+def changeKeepsQuorum (complete voters : Nat) : Prop := voters < 2 * complete
+
+instance (c v : Nat) : Decidable (changeKeepsQuorum c v) :=
+  inferInstanceAs (Decidable (v < 2 * c))
+
+/-- A change begins: `voters` and `complete` are those of the new set, and the old
+    one counts with what it had. -/
+def GrowthState.change (st : GrowthState) (voters complete : Nat) : GrowthState :=
+  if changeKeepsQuorum complete voters then
+    { voters := voters, complete := complete, learner := .joint,
+      outgoing := st.voters, completeOut := st.complete }
+  else
+    st
+
+/-- One step for one group:
+    - `addLearner`: the new node gets the log and has no vote.
+    - `catchUp`: it holds everything that was committed when it was asked.
+    - `promote`: the learner becomes one voter more.
+    - `replace`: the learner gets the seat of a voter, in one change. So the group
+      has as many voters as before, and never one more on the way.
+    - `shrink`: a voter goes and none comes. The last one stays.
+    - `replace` and `shrink` say whether the voter that goes is complete. That one is
+      not complete can only be said if there is such a voter.
+    - `finish`: the old set no longer counts.
+    - `undo`: the change goes back, and the new set no longer counts. To go on to a
+      third set while two count is not a step here (`specs/theorem.md` §8).
+    - `cancel`: the learner goes away. A change that has begun is finished or undone. -/
+def stepGrowth (st : GrowthState) (op : GrowthStep) : GrowthState :=
+  match op, st.learner with
+  | .addLearner, .none => { st with learner := .added }
+  | .catchUp, .added => { st with learner := .caughtUp }
+  | .promote, .caughtUp => st.change (st.voters + 1) (st.complete + 1)
+  | .replace true, .caughtUp => st.change st.voters st.complete
+  | .replace false, .caughtUp =>
+    if st.complete < st.voters then st.change st.voters (st.complete + 1) else st
+  | .shrink true, .none =>
+    if 2 ≤ st.voters then st.change (st.voters - 1) (st.complete - 1) else st
+  | .shrink false, .none =>
+    if 2 ≤ st.voters then
+      if st.complete < st.voters then st.change (st.voters - 1) st.complete else st
+    else st
+  | .finish, .joint => { st with learner := .none }
+  | .undo, .joint => { st with voters := st.outgoing, complete := st.completeOut, learner := .none }
+  | .cancel, .added => { st with learner := .none }
+  | .cancel, .caughtUp => { st with learner := .none }
+  | _, _ => st
+
+/-- The complete voters are a majority of the voters, and while two sets count the
+    old one has a majority of its own. -/
+def GrowthMajority (st : GrowthState) : Prop :=
+  st.voters < 2 * st.complete ∧ (st.learner = .joint → st.outgoing < 2 * st.completeOut)
+
+theorem change_keeps_majority (st : GrowthState) (v c : Nat) (h : GrowthMajority st) :
+    GrowthMajority (st.change v c) := by
+  unfold GrowthState.change
+  split
+  · rename_i hq; exact ⟨hq, fun _ => h.1⟩
+  · exact h
+
+/-- **A group whose voters change keeps its majority**, counted at each step among
+    the voters of that step: whatever step comes, what the group had committed is on
+    a majority of the voters it has afterwards, and while two sets count, on a
+    majority of each, counted in that set. -/
+theorem stepGrowth_keeps_majority (st : GrowthState) (op : GrowthStep)
+    (h : GrowthMajority st) : GrowthMajority (stepGrowth st op) := by
+  unfold stepGrowth
+  split
+  case h_1 => exact ⟨h.1, fun h => by cases h⟩
+  case h_2 => exact ⟨h.1, fun h => by cases h⟩
+  case h_3 => exact change_keeps_majority _ _ _ h
+  case h_4 => exact change_keeps_majority _ _ _ h
+  case h_5 =>
+    split
+    · exact change_keeps_majority _ _ _ h
+    · exact h
+  case h_6 =>
+    split
+    · exact change_keeps_majority _ _ _ h
+    · exact h
+  case h_7 =>
+    split
+    · split
+      · exact change_keeps_majority _ _ _ h
+      · exact h
+    · exact h
+  case h_8 => exact ⟨h.1, fun h => by cases h⟩
+  case h_9 hj => exact ⟨h.2 hj, fun h => by cases h⟩
+  case h_10 => exact ⟨h.1, fun h => by cases h⟩
+  case h_11 => exact ⟨h.1, fun h => by cases h⟩
+  case h_12 => exact h
+
+/-- A change that goes back leaves the group as it was before it began. -/
+example : stepGrowth (stepGrowth { voters := 3, complete := 3, learner := .caughtUp } .promote)
+    .undo = { voters := 3, complete := 3, learner := .none } := by decide
+
+/-- The complete voters are voters, in each set that counts. -/
+def GrowthCounts (st : GrowthState) : Prop :=
+  st.complete ≤ st.voters ∧ (st.learner = .joint → st.completeOut ≤ st.outgoing)
+
+theorem change_keeps_counts (st : GrowthState) (v c : Nat) (hc : c ≤ v) (h : GrowthCounts st) :
+    GrowthCounts (st.change v c) := by
+  unfold GrowthState.change
+  split
+  · exact ⟨hc, fun _ => h.1⟩
+  · exact h
+
+/-- **No step counts more complete voters than there are voters**, in either set. -/
+theorem stepGrowth_keeps_counts (st : GrowthState) (op : GrowthStep)
+    (h : GrowthCounts st) : GrowthCounts (stepGrowth st op) := by
+  have hc := h.1
+  unfold stepGrowth
+  split
+  case h_1 => exact ⟨h.1, fun h => by cases h⟩
+  case h_2 => exact ⟨h.1, fun h => by cases h⟩
+  case h_3 => exact change_keeps_counts _ _ _ (Nat.succ_le_succ hc) h
+  case h_4 => exact change_keeps_counts _ _ _ hc h
+  case h_5 =>
+    split
+    · rename_i hl; exact change_keeps_counts _ _ _ hl h
+    · exact h
+  case h_6 =>
+    split
+    · exact change_keeps_counts _ _ _ (Nat.sub_le_sub_right hc 1) h
+    · exact h
+  case h_7 =>
+    split
+    · split
+      · rename_i hl; exact change_keeps_counts _ _ _ (Nat.le_sub_of_add_le hl) h
+      · exact h
+    · exact h
+  case h_8 => exact ⟨h.1, fun h => by cases h⟩
+  case h_9 hj => exact ⟨h.2 hj, fun h => by cases h⟩
+  case h_10 => exact ⟨h.1, fun h => by cases h⟩
+  case h_11 => exact ⟨h.1, fun h => by cases h⟩
+  case h_12 => exact h
+
+/-- **The question decides for the new set by itself.** Whatever was true of the
+    group before, a change that begins leaves a majority of the new voters
+    complete. That the old ones have a majority too is not asked, and is needed:
+    with two complete voters of five the question can be answered with yes, and the
+    old set has none (`stepGrowth_keeps_majority` has it as its hypothesis). In the
+    real group Raft sees to it, as it commits no change without that majority. -/
+theorem change_has_majority (st : GrowthState) (op : GrowthStep) (hn : st.learner ≠ .joint)
+    (hp : (stepGrowth st op).learner = .joint) :
+    (stepGrowth st op).voters < 2 * (stepGrowth st op).complete := by
+  have key (v c : Nat) (h : (st.change v c).learner = .joint) :
+      (st.change v c).voters < 2 * (st.change v c).complete := by
+    unfold GrowthState.change at h ⊢
+    split at h
+    · rename_i hq; rw [ite_eq_left hq]; exact hq
+    · exact absurd h hn
+  revert hp
+  unfold stepGrowth
+  split
+  case h_3 => exact key _ _
+  case h_4 => exact key _ _
+  case h_5 =>
+    split
+    · exact key _ _
+    · exact fun hp => absurd hp hn
+  case h_6 =>
+    split
+    · exact key _ _
+    · exact fun hp => absurd hp hn
+  case h_7 =>
+    split
+    · split
+      · exact key _ _
+      · exact fun hp => absurd hp hn
+    · exact fun hp => absurd hp hn
+  case h_12 => exact fun hp => absurd hp hn
+  all_goals exact fun hp => nomatch hp
+
+/-- **The second question**, asked without the node that comes: `c` voters of the new
+    set are complete with it and `v` is the new set's size. Yes means that the group
+    can lose that node right after the change and keeps its majority: it is what F2
+    asks before a crash (`v / 2 + 1 < c`). -/
+theorem second_question (c v : Nat) : changeKeepsQuorum (c - 1) v ↔ v / 2 + 1 < c := by
+  unfold changeKeepsQuorum; constructor <;> intro h <;> omega
+
+/-- For a voter more, asked from a majority, the second question is about going on
+    and not about a loss: without the new node at least half of the new voters are
+    complete, so those that are not are no majority. -/
+theorem promote_half (c v : Nat) (h : v < 2 * c) : ¬ (v + 1 < 2 * (v + 1 - c)) := by omega
+
+/-- For a seat that is taken over it is about a loss. Three voters, two complete, and
+    one of these goes: the first question says yes, the second no. If the new node
+    then loses its disk, two of the three voters hold nothing, and elect one. -/
+theorem replace_needs_the_second_question :
+    (stepGrowth { voters := 3, complete := 2, learner := .caughtUp } (.replace true)).learner
+      = .joint ∧
+    changeKeepsQuorum 2 3 ∧ ¬ changeKeepsQuorum (2 - 1) 3 ∧ 3 < 2 * (3 - (2 - 1)) := by decide
+
+/-- To take over a seat adds no voter, at no step of it. So a group that is as large
+    as it may be can still get a working voter for a dead one. -/
+theorem replace_keeps_size (st : GrowthState) (held : Bool) :
+    (stepGrowth st (.replace held)).voters = st.voters := by
+  have change (c : Nat) : (st.change st.voters c).voters = st.voters := by
+    unfold GrowthState.change; split <;> rfl
+  cases held <;> cases hP : st.learner <;> dsimp only [stepGrowth] <;> rw [hP]
+  case true.caughtUp => exact change _
+  case false.caughtUp =>
+    dsimp only
+    split
+    · exact change _
+    · rfl
+
+/-- **To vote before it has caught up breaks it.** Three voters, one of them
+    away: two complete ones are a majority. A fourth voter that holds nothing
+    leaves two of four, which is none. The same voter in the seat of one that
+    holds everything leaves one of three. -/
+theorem vote_before_catch_up_breaks_majority :
+    GrowthMajority { voters := 3, complete := 2, learner := .added } ∧
+    ¬ changeKeepsQuorum 2 4 ∧ ¬ changeKeepsQuorum 1 3 := by
+  refine ⟨⟨by decide, fun h => nomatch h⟩, by decide, by decide⟩
 
 /-! ## 2. Shard Split Partition, Merge Causal Order & Inline Redb GC (`I-L14`, `I-L15`, `I-O1`, `I-SF5`, `I-SF6`) -/
 

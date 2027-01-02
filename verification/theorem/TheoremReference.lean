@@ -105,7 +105,7 @@ def refAnswer (S : Sys) (r : Read) : Answer :=
 def restrict (S : Sys) (map' : Key → ShardId) (x : ShardId) : State :=
   fun k => if map' k = x then S.sigma k else none
 
-def Sys.retopo (cfg : Cfg) (S : Sys) (retire fresh : List ShardId)
+def Sys.retopo (cfg : Cfg) (τ : Nat) (S : Sys) (retire fresh : List ShardId)
     (map' : Key → ShardId) (id : Nat) : Sys :=
   let src := (retire.map (fun s => (S.shards s).inherited ++
     (S.shards s).log.map Delta.idem)).flatten
@@ -118,14 +118,27 @@ def Sys.retopo (cfg : Cfg) (S : Sys) (retire fresh : List ShardId)
       else S.shards x
     map := map'
     copies := fun g => match g with
-      | .shard x => if x ∈ fresh then cfg.rf (.shard x) else S.copies (.shard x)
+      | .shard x => if x ∈ fresh then cfg.rf τ (.shard x) else S.copies (.shard x)
       | g => S.copies g
+    copiesOut := fun g => match g with
+      | .shard x => if x ∈ fresh then cfg.rfOut τ (.shard x) else S.copiesOut (.shard x)
+      | g => S.copiesOut g
     cpLog := S.cpLog ++ [⟨id⟩]
     audit := S.audit ++ [.single id (retire.headD (0, 0)).1 .topology S.now] }
 
-def enabled (cfg : Cfg) (S : Sys) : Label → Prop
+/-- What may happen at step `τ`. Voters begin to change when no other change is
+    under way, to any number, if the voters there will be have a majority that
+    holds everything. The old ones have theirs. Raft asks for both before it
+    commits the entry with both sets, and that commit is this step (G78). A change
+    that goes back, or on to a third set, is not a step here. -/
+def enabled (cfg : Cfg) (τ : Nat) (S : Sys) : Label → Prop
+  | .changeVoters g come go => cfg.joint τ g = false ∧ cfg.joint (τ + 1) g = true ∧
+      cfg.rfOut (τ + 1) g = cfg.rf τ g ∧ S.copies g + come ≤ cfg.rf (τ + 1) g + go ∧
+      cfg.rf (τ + 1) g / 2 + 1 ≤ S.copies g + come - go
+  | .settleVoters g => cfg.joint τ g = true ∧ cfg.joint (τ + 1) g = false ∧
+      cfg.rf (τ + 1) g = cfg.rf τ g
   | .noop | .tick | .writeChunk _ | .rotateKey _ | .destroyKey _ _ | .emit _ _ _ => True
-  | .crash _ | .repair _ | .kmsLoss _ | .loseChunk _ | .setHold _ _ _ | .setPipeline _ _ _
+  | .crash _ _ | .repair _ | .kmsLoss _ | .loseChunk _ | .setHold _ _ _ | .setPipeline _ _ _
   | .giveUp _ _ | .setReads _ _ _ | .setFull _ _ _ | .auditAway _ | .noRoom _ _ | .takeOn _ _ => True
   | .expire t c x h => S.auditHold t = false ∧ S.horizon t c x ≤ h ∧
       h + cfg.aggWindow ≤ S.now ∧ S.lastAway x + cfg.aggWindow ≤ S.now ∧
@@ -139,10 +152,10 @@ def enabled (cfg : Cfg) (S : Sys) : Label → Prop
   | .auditAdvance s w => (S.shards s).auditW ≤ w ∧ w ≤ (S.shards s).log.length
   | .prune s b' => (S.shards s).used = true ∧ (S.shards s).b ≤ b' ∧
       b' ≤ (S.shards s).auditW ∧ S.consumersPassed s b' ∧
-      cfg.maj (.shard s) ≤ S.copies (.shard s) ∧ (S.shards s).transferable = true
+      cfg.quorum τ (.shard s) S ∧ (S.shards s).transferable = true
   | .pruneWithGap s b' => (S.shards s).used = true ∧ (S.shards s).b ≤ b' ∧
       (S.shards s).auditW < b' ∧ b' ≤ (S.shards s).log.length ∧
-      S.consumersPassed s b' ∧ cfg.maj (.shard s) ≤ S.copies (.shard s) ∧
+      S.consumersPassed s b' ∧ cfg.quorum τ (.shard s) S ∧
       (S.shards s).transferable = true ∧ cfg.backpressure s.1 = false
   | .pin s _ => (S.shards s).used = true ∧ (S.shards s).retired = false
   | .gc c => ¬ S.refsLive c ∧ ¬ S.refsIntent c ∧ c ∉ S.holds
@@ -158,7 +171,10 @@ def enabled (cfg : Cfg) (S : Sys) : Label → Prop
       (cfg.strict r.key.1 = true ∨ S.readsOn r.key = true → r.recorded = true)
   | .retireEpoch e => ∀ s, ∀ d ∈ (S.shards s).log ++ (S.shards s).intents, d.epoch ≠ e
 
-def rstep (cfg : Cfg) (S : Sys) : Label → Sys
+/-- What step `τ` does. When voters begin to change, the copies so far are the old
+    set's, and the new set has those of its voters. When the change ends, only the
+    new set's count. A crash takes a copy from each set that the voter is in. -/
+def rstep (cfg : Cfg) (τ : Nat) (S : Sys) : Label → Sys
   | .noop => S
   | .tick => { S with now := S.now + 1 }
   | .writeChunk c => { S with durable := fun x => if x = c then true else S.durable x }
@@ -193,7 +209,7 @@ def rstep (cfg : Cfg) (S : Sys) : Label → Sys
         audit := S.audit ++ [.gap s sh.auditW b'] }
   | .pin s exp => { S with pins := S.pins ++ [⟨s, (S.shards s).log.length, exp⟩] }
   | .gc c => { S with durable := fun x => if x = c then false else S.durable x }
-  | .retopo retire fresh map' id => S.retopo cfg retire fresh map' id
+  | .retopo retire fresh map' id => S.retopo cfg τ retire fresh map' id
   | .read r => { S with audit := S.audit ++ [.single r.op r.key.1 .dataPlane S.now] }
   | .emit id t c => { S with audit := S.audit ++ [.single id t c S.now] }
   | .rotateKey e => { S with sysKeys := S.sysKeys ++ [e] }
@@ -223,10 +239,25 @@ def rstep (cfg : Cfg) (S : Sys) : Label → Sys
   | .noRoom _ _ => S
   | .takeOn id t => { S with audit := S.audit ++ [.single id t .dataPlane S.now] }
   | .auditAway x => { S with lastAway := fun y => if y = x then S.now else S.lastAway y }
-  | .crash g => { S with copies := fun x => if x = g then S.copies x - 1 else S.copies x }
-  | .repair g => { S with copies := fun x => if x = g then cfg.rf x else S.copies x }
+  | .crash g w =>
+      { S with
+        copies := fun x =>
+          if x = g then (if (!cfg.joint τ x || w.inNew) = true then S.copies x - 1 else S.copies x)
+          else S.copies x
+        copiesOut := fun x =>
+          if x = g then (if w.inOld = true then S.copiesOut x - 1 else S.copiesOut x)
+          else S.copiesOut x }
+  | .repair g =>
+      { S with
+        copies := fun x => if x = g then cfg.rf τ x else S.copies x
+        copiesOut := fun x => if x = g then cfg.rfOut τ x else S.copiesOut x }
   | .kmsLoss t => { S with tenantKey := fun x => if x = t then .lost else S.tenantKey x }
   | .loseChunk c => { S with durable := fun x => if x = c then false else S.durable x }
+  | .changeVoters g come go =>
+      { S with
+        copies := fun x => if x = g then S.copies x + come - go else S.copies x
+        copiesOut := fun x => if x = g then S.copies x else S.copiesOut x }
+  | .settleVoters _ => S
 
 def sys0 (cfg : Cfg) : Sys where
   now := 0
@@ -238,15 +269,22 @@ def sys0 (cfg : Cfg) : Sys where
   derived := []
   sysKeys := [0]
   tenantKey := fun _ => .live
-  copies := fun g => cfg.rf g
+  copies := fun g => cfg.rf 0 g
+  copiesOut := fun g => cfg.rfOut 0 g
   cpLog := []
   audit := []
+
+/-- The voters of a group change only by the two steps that say so. -/
+def VotersByLabel (E : Exec) : Prop :=
+  ∀ t g, (∀ come go, E.label t ≠ .changeVoters g come go) → E.label t ≠ .settleVoters g →
+    E.cfg.rf (t + 1) g = E.cfg.rf t g ∧ E.cfg.rfOut (t + 1) g = E.cfg.rfOut t g ∧
+    E.cfg.joint (t + 1) g = E.cfg.joint t g
 
 /-- `E` is an execution of the reference system. -/
 def Reference (E : Exec) : Prop :=
   E.sys 0 = sys0 E.cfg ∧
-  (∀ t, enabled E.cfg (E.sys t) (E.label t) ∧
-    E.sys (t + 1) = rstep E.cfg (E.sys t) (E.label t)) ∧
-  A_first E
+  (∀ t, enabled E.cfg t (E.sys t) (E.label t) ∧
+    E.sys (t + 1) = rstep E.cfg t (E.sys t) (E.label t)) ∧
+  A_first E ∧ VotersByLabel E
 
 end Kiseki.Theorem

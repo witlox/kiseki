@@ -97,8 +97,9 @@ because every node has the metadata of all files.
 There are no measured minimum figures. What is known:
 
 - Files that clients have written and not finished are in memory: a sixth of the machine's memory by default
-  (`KISEKI_WRITE_MEMORY_MB`). One tenant can have half of that, which is also the largest file that can be
-  written over NFS or FUSE. A node with 64 GiB takes files of up to about 5 GiB that way; over S3 use multipart uploads.
+  (`KISEKI_WRITE_MEMORY_MB`). One tenant can have half of that, and no file that is
+  written over NFS or a mount can be larger. **Nor can it be 4 GiB or more**, on any node: with the default a node needs 48 GiB
+  to take the largest. Larger files go in over S3, [in parts](../clients/s3.md).
 - The production profile locks the memory that holds keys. The service needs the right to do so (`LimitMEMLOCK=infinity`).
 
 ## Network
@@ -139,10 +140,12 @@ Know this before you plan around it:
 |---|---|
 | Backup and restore | No program copies the data elsewhere. See [Backup](../operate/backup.md). |
 | Adding a node to a production cluster | Begin with as many as you will need. |
-| Renewing a tenant's key | Only a key that is at the tenant's own provider can be changed. See [Keys](../secure/keys.md#rotation-of-a-tenants-key). |
+| Sealing older data again under a new key of its tenant | A tenant's key can be rotated, and what was stored before stays under the earlier one. See [Keys](../secure/keys.md#rotation-of-a-tenants-key). |
+| NFS for every tenant | NFS serves the cluster's first tenant, and its bucket `default`. All others use [S3](../clients/s3.md) or the [FUSE mount](../clients/fuse-mount.md). See [NFS](../clients/nfs.md). |
+| Files of 4 GiB and more over NFS or a mount | They are refused (`EFBIG`), and on a small node also smaller ones. Write them over S3, in parts. To be built before the next release ([#725](https://github.com/witlox/kiseki/issues/725)). See [Memory for unstored writes](../reference/settings.md#memory-for-unstored-writes). |
 | A second site, or federation between clusters | One cluster is one site. |
 | RDMA (InfiniBand, RoCE, Slingshot) | There is code for it, and no program that is shipped uses it. All traffic is TCP. |
 | GPU-direct reads | Data goes through the client's memory. |
-| FIPS-validated cryptography in the normal build | It needs a build of your own with the feature `fips` of `kiseki-crypto`, which is not tested as a whole. |
+| FIPS-validated cryptography in the normal build | You can [build it yourself](../develop/build-and-test.md#a-fips-build). It is [no claim of compliance](../secure/model.md#fips). |
 
 Next: [Certificates and Roles](certificates.md).

@@ -1004,6 +1004,9 @@ pub async fn run_main(
         cfg.tls.is_some(),
         kiseki_common::profile::Profile::from_env()?.is_production(),
     )?;
+    if let Some(dir) = &cfg.data_dir {
+        crate::chunk_names::stay_the_same(dir)?;
+    }
     let admin_peers = crate::config::admin_forward_peers(
         cfg.mgmt_addr,
         &cfg.mgmt_peers,

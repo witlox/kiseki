@@ -512,6 +512,16 @@ async fn no_key_is_rotated_or_shredded_when_it_cannot_be_recorded() {
         before
     );
 
+    let err = admin
+        .rotate_tenant_key(kiseki_proto::v1::RotateTenantKeyRequest {
+            tenant_id: id(),
+            reason: "quarterly".into(),
+        })
+        .await
+        .unwrap_err();
+    assert!(err.message().contains("was not attempted"), "{err:?}");
+    assert_eq!(ensure().await.unwrap().current_epoch(), 1);
+
     let mut alice = tenant_store_client(&ca, port, admin_cert(&ca, "alice")).await;
     let err = alice
         .propose_tenant_shred(ProposeTenantShredRequest {
@@ -1591,4 +1601,79 @@ async fn only_the_tenants_admin_decides_on_a_key_of_its_own() {
         "a cluster admin",
     );
     refused(admin.drop_own_key(drop_it).await, "it is in force");
+}
+
+/// A tenant's admin rotates the key of its own tenant. Nobody else does, a cluster admin neither
+/// (I-T4), and nobody else is told what epochs there are. What the storage nodes get has the earlier
+/// keys too, also after the keyserver began anew (I-K6).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tenants_key_is_rotated_by_its_own_admin_only() {
+    use common::{admin_cert, tenant_cert, workload_cert};
+    use kiseki_keymanager::keyserver_client::ensure_tenant_keys;
+    use kiseki_proto::v1::{OrgId as ProtoOrgId, RotateTenantKeyRequest, TenantKeysRequest};
+
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let dir = tempfile::tempdir().unwrap();
+    let ca = test_ca("kiseki test cluster CA");
+    let (cert, key) = member_cert(&ca, "ks-1");
+    let env = tls_env(dir.path(), &ca, &cert, &key);
+    let (data, port) = (dir.path().join("data"), free_port());
+    let (own, other) = (uuid::Uuid::from_u128(0xa1), uuid::Uuid::from_u128(0xa2));
+    let cfg = client_cfg(dir.path(), &ca, port, "node-9", Some(ROLE_FABRIC));
+    let keys = || ensure_tenant_keys(&cfg, kiseki_common::ids::OrgId(own));
+    let id = |tenant: uuid::Uuid| {
+        Some(ProtoOrgId {
+            value: tenant.to_string(),
+        })
+    };
+    let rotate = |reason: &str| RotateTenantKeyRequest {
+        tenant_id: id(own),
+        reason: reason.into(),
+    };
+    let of_own = || TenantKeysRequest { tenant_id: id(own) };
+
+    let first = {
+        let _ks = spawn(&data, port, &env);
+        let _ = node_client(&ca, port).await;
+        let first = keys().await.unwrap();
+        let may_not = [
+            ("a cluster admin", admin_cert(&ca, "ops")),
+            ("a workload", workload_cert(&ca, own)),
+            ("another tenant's admin", tenant_cert(&ca, other)),
+            (
+                "a storage node",
+                role_cert(&ca, "node-1", Some(ROLE_FABRIC)),
+            ),
+            ("a keyserver", role_cert(&ca, "ks-2", Some(ROLE_KEYSERVER))),
+            ("nobody in particular", role_cert(&ca, "anon", None)),
+        ];
+        for (who, cert) in may_not {
+            let mut client = tenant_store_client(&ca, port, cert).await;
+            let refused = client.rotate_tenant_key(rotate("r")).await.unwrap_err();
+            assert_eq!(refused.code(), Code::PermissionDenied, "{who}: {refused:?}");
+            let refused = client.get_tenant_key_epochs(of_own()).await.unwrap_err();
+            assert_eq!(refused.code(), Code::PermissionDenied, "{who}: {refused:?}");
+        }
+        let mut admin = tenant_store_client(&ca, port, tenant_cert(&ca, own)).await;
+        let refused = admin.rotate_tenant_key(rotate(" ")).await.unwrap_err();
+        assert_eq!(refused.code(), Code::InvalidArgument, "{refused:?}");
+        for epoch in [2, 3] {
+            let done = admin.rotate_tenant_key(rotate("quarterly")).await;
+            assert_eq!(done.unwrap().into_inner().new_epoch, epoch);
+            let told = admin.get_tenant_key_epochs(of_own()).await.unwrap();
+            let all: Vec<u64> = (1..=epoch).collect();
+            assert_eq!(told.into_inner().epochs, all);
+        }
+        first
+    };
+
+    let _ks = spawn(&data, port, &env);
+    let _ = node_client(&ca, port).await;
+    let now = keys().await.unwrap();
+    assert_eq!(now.current_epoch(), 3);
+    assert_ne!(now.current_kek(), first.current_kek());
+    let kept = now.kek(1).expect("what opens the data of before");
+    assert_eq!(kept, first.current_kek());
+    // Names, chunk ids and credentials come from it.
+    assert_eq!(*now.unwrap_root().unwrap(), *first.unwrap_root().unwrap());
 }

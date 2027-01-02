@@ -320,6 +320,27 @@ Feature: Key Management — Two-layer encryption, key lifecycle, crypto-shred
     And the shard leader stores the object "inline-cross-after"
     Then within 20 seconds every other node reads all three objects intact
 
+  # ADR-003, "Tenant KEK rotation". A node goes by the keys it has for the
+  # tenant key TTL, 5 seconds here. The tenant's root stays, so the same
+  # content is the same chunk, and the earlier keys stay, so what was stored
+  # under them is read. A shred takes them all. Who else may not rotate:
+  # `keyserver_binary.rs`. Mutants: verification/mutants/tenant-rotation-*.patch.
+  @integration @multi-node @cross-node @lemma:I-K6 @lemma:I-A7
+  Scenario: A tenant's key is rotated, and every node reads what was stored before and after
+    Given a 3-node mTLS kiseki cluster whose nodes ask for tenant keys every 5 seconds
+    And a tenant with a bucket
+    And every node has stored objects for it, and an upload in parts has begun
+    When the tenant's admin, and nobody else's, rotates the tenant's key with kiseki-admin
+    Then once its keys have run out every node stores under the new key
+    And content that is stored again is the same chunk, with its secret under the new key
+    And the upload is completed, with a part under each key
+    And every node reads what was stored before the rotation and after it
+    And the tenant's own receiver gets the record of the rotation
+    When all nodes start again
+    Then every node reads what was stored before the rotation and after it
+    When the tenant is shredded at the cluster's keyserver
+    Then within 10 seconds no node reads anything of it, whichever key it was under
+
   # #365 (ADR-003 Rev 3, "Retiring an epoch"). Each node has fragments of
   # its own, so the old ones may go only when every node has the new ones and
   # can open them. A node that is away has no new key: nothing begins.

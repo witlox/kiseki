@@ -113,7 +113,8 @@ follows no redirect, and reads 64 KiB at most. Without these settings a tenant's
 |---|---|---|
 | `KISEKI_WRITE_MEMORY_MB` | a sixth of the memory | What the node holds of files that clients write over NFS or a mount and that are not stored yet. One tenant gets at most half |
 
-- **Half of it is also the largest file** that can be written to that way. A longer one is refused (`EFBIG`). S3 uploads in parts have no such limit.
+- **Half of it is also the largest file** that can be written to that way, **and 4 GiB less one byte is the most**, whatever
+  the value. A longer one is refused (`EFBIG`). S3 uploads in parts have no such limit.
 - Give it more than the files to which one tenant writes at the same time on this node. Otherwise they take turns, and at each turn a whole
   file is stored and read again.
 - While a file is stored it takes up to twice its size on top. At the worst the node uses three to four times the value: with the default,
@@ -134,7 +135,7 @@ Read [Durability](../operate/durability.md) first: the first five decide how muc
 | `KISEKI_RAFT_FLUSH_INTERVAL_MS` | none: at each write | The same for the log of a single node. Without effect in a cluster |
 | `KISEKI_RAFT_FSYNC_WINDOW_US`, `KISEKI_RAFT_FSYNC_BATCH` | none: off | In a cluster: gather entries of a shard's log for so many microseconds, or so many entries, before a sync. Works only if both are above 0 |
 | `KISEKI_MIN_ACKS` | `2` | On how many nodes a write is before it is confirmed, never less than a majority of the shard's voters. 1 or more. A new shard takes it from its first leader; later changes do not reach it |
-| `KISEKI_CHUNK_HASH` | `blake3` | `blake3` or `sha256`: what the name of a chunk is made with. The same on all nodes, and never changed on a cluster with data |
+| `KISEKI_CHUNK_HASH` | `blake3`; in a [FIPS build](../secure/model.md#fips) `sha256`, and nothing else | `blake3` or `sha256`: what the name of a chunk is made with. The same on all nodes, and never changed on a cluster with data: a node keeps it on record in `chunk-names` in its data directory, and does not start with another |
 | `KISEKI_CHUNK_RECLAIM_GRACE_S` | `300` | At least 60; the node warns below 120. Seconds from the deletion of data until its space is free. The same on all nodes |
 | `KISEKI_CHUNK_GC_INTERVAL_S` | `60` | Seconds between two rounds that free space |
 | `KISEKI_SMALL_GC_INTERVAL_S` | `3600` | The same for small files |

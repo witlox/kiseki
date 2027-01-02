@@ -33,7 +33,7 @@ const MAX_ACTOR_BYTES: usize = 256;
 /// Which key-lifecycle class a record belongs to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KeyEventKind {
-    /// A new system-key epoch.
+    /// A new epoch of the system key, or of the key of a tenant.
     Rotation,
     /// A crypto-shred, or a break-glass step towards one.
     Destruction,

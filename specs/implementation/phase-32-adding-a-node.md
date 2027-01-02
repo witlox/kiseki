@@ -120,7 +120,7 @@ consensus does". Today nothing there says so, and the drain relies on it already
 
 | Function | True if | Called by |
 |---|---|---|
-| `change_keeps_quorum(complete_after, voters_after)`, new `kiseki-raft/src/join_kernel.rs` | `2 * complete_after > voters_after` | `tend.rs::next`, for each promotion and removal. **Called twice for a promotion**: with the new node counted (safe, I-N9) and without it (A9, section 5) |
+| `change_keeps_quorum(complete_after, voters_after)`, new `kiseki-raft/src/join_kernel.rs` | `2 * complete_after > voters_after` | `tend.rs::next`, for each promotion and removal. **Called twice for a promotion and for a seat that is taken over**: with the new node counted (I-N9) and without it (F2 allows its loss right after the change; A9, section 5). The caller counts the complete voters by node, over the new set: one that is complete and goes does not count |
 | `learner_holds_all(matched, committed)`, same file | `matched >= committed` | `tend.rs::look`. `kiseki-raft` does not depend on `kiseki-control`, where its twin is |
 | `joining_node_may_activate(holds_control, reaches_audit, has_keys, unreached)`, `node_drain_kernel.rs` | all three, and `unreached == 0` | the leader, before `ActivateNode` |
 | `surplus_piece_may_go(rows_here, shards_silent, moved, live_rows, pieces_unseen, relied_on)`, `reclaim_fence_kernel.rs` | `rows_here == 0`, `shards_silent == 0`, `moved == 0`, `live_rows > 0`, `pieces_unseen == 0`, not `relied_on` | `SurplusSweep`, for each piece |
@@ -245,7 +245,7 @@ Two questions stay apart: **who can have something** (all) and **who may get som
 
 ### With a voter away (A9)
 
-`change_keeps_quorum(complete, voters_after)` is asked **without the new node** too. Then a change is made only if the group could go on, and take it back, should the new node die at once:
+`change_keeps_quorum(complete, voters_after)` is asked **without the new node** too, for a promotion and for each seat that is taken over. Then a change is made only if the group could go on, and take it back, should the new node die at once:
 
 | Voters, dead | Change | With the new one | Without it | |
 |---|---|---|---|---|
@@ -256,6 +256,7 @@ Two questions stay apart: **who can have something** (all) and **who may get som
 | 5, two | 5 → 6 | 4 of 6 | **3 of 6** | not made |
 | 2, one | 1, ~~2~~ → 1, 4 | 2 of 2 | 1 of 2 | not made, and cannot be: of the old two, both are needed. Forced removal is the way, as today |
 
+- **For a seat that is taken over the second question is one of safety, not only of going on.** Voters 1, 2, 3, of which 1 and 2 hold everything, and 4 takes the seat of 1. The first question says yes: 2 and 4 are two of three. If 4 then loses its disk, which F2 allows before the group is repaired, 3 and 4 are a majority that lacks what was committed. The second question says no (Lean: `second_question`, `replace_needs_the_second_question`). For a voter more it is about going on: without the new node those that lack something are never a majority (`promote_half`).
 - **The seat of a voter that goes is taken over in one change** (joint consensus: `ChangeMembers::ReplaceAllVoters`, for which each new voter has to be a learner already; openraft 0.10.0-alpha.21 makes one joint step of it; it needs the majority of the old set and of the new one). While it is under way, 1 and 2 are a majority of both sets, whether 4 lives or not. So nothing is worse than before.
 - **When:** the dead node drains or is removed by force (`Left`), and a learner holds everything. Without a drain: the learner waits, and `node add` and `nodes` say "node 4 is Active and does not vote, because node 3 does not answer. Bring node 3 back, or drain it: `kiseki-admin node drain 3`".
 - The same for a voter that is alive and drains: a learner takes its seat in one change. Without a learner the group shrinks, as today.
@@ -333,7 +334,7 @@ of the pieces and then stops by itself. Shard leaders do it, after any drain's w
 still has its piece: it goes only when every piece that the row places was seen (`pieces_unseen`). If the mover dies in between, scrub makes the piece again, from the source or the others.
 
 **Free** is missing, also after a drain that was cancelled: the old node keeps the bytes for ever. New: `SurplusSweep`, by I-C10. Ask (N6), look at every piece that the rows place, mark as dying
-(`dying.rs`), wait the grace period and for `all_decided`, ask and look again, ask whether rows moved meanwhile (`Moved`), `surplus_piece_may_go`, and free within 60 s of the answer. Then `extra_copy_may_go` (stage 2 design 7.3): one rule for surplus pieces, small bytes and replicas that left. **Until Q1 is answered: none of them while a hold exists that may cover it**, and `node add` says "gives no room while there are retention holds". It acts on **positive evidence**, never because a row is not found.
+(`dying.rs`), wait the grace period and for `all_decided`, ask and look again, ask whether rows moved meanwhile (`Moved`), `surplus_piece_may_go`, and free within 60 s of the answer. Then `extra_copy_may_go` (stage 2 design 7.3): one rule for surplus pieces, small bytes and replicas that left. A retention hold does not stop it (owner, section 14). It acts on **positive evidence**, never because a row is not found.
 
 > **Danger for the two sweeps that exist.** `ReclaimSweep` decides "from all shards", and gets them from `hosted.shard_ids()` (`runtime.rs`, GH #36 block); `OrphanSweep` reads local rows too. After stage 2 a node hosts few
 > shards, "no live row" is the normal case, and **every holder that does not host the chunk's shard would free its piece of a live chunk**. If more of them do than the chunk can lose, it is gone. The proof does not notice: `BridgeReclaimFenceKernel::GcByKernel` *assumes* that the count is positive
@@ -402,7 +403,7 @@ There is no limit of nine nodes any more. What limits the release is what was me
 | J1 | `ClusterNodes`; all readers take it, contents as today. A gate forbids `cfg.raft_peers` elsewhere | no. **Must be merged before S1**, both change `raft_shard_store.rs` |
 | J2 | The list, three commands, `Knows`, refusals (one node too), records, check of the setting against the list; cancelled numbers in `Left` | no |
 | J10a | Certificates bind to the list: `admit_node`, audit forward, key counts. Adversary first | no; **before J4** |
-| J3 | `join_kernel.rs` with unit and bridge; `tend` calls it, with and without the new node; the seat of a voter that goes is taken over in one change; cancel | no |
+| J3 | `join_kernel.rs` with unit and bridge; `tend` calls it, with and without the new node, for each promotion and each seat that is taken over, and counts over the new set by node; the seat of a voter that goes is taken over in one change; cancel | no |
 | J10b | At most 7 voters, odd; founding with more; audit log on its voters only, reads ask a voter | no |
 | J10c | The fence for holds has a time; a hold is acknowledged with nodes away. Adversary first | no |
 | J4 | `Joining` → `Active` with its kernel, closed ports, cancel, `nodes` | no to build; N5 to be of use |
@@ -446,10 +447,11 @@ row changed before the copy is checked; sweep frees on "no row found" (11); swee
 - Old chunks from three copies to EC (ADR-005; rewrites data). Placement by free space: with unequal nodes the smallest is full first; needs weights in the list, after the release.
 - Several nodes at once: one after the other is enough, as the moves overlap. A new host under an old number (I-N1). A node that adds itself: who may join is an admin's decision.
 
-## 14. For the owner
+## 14. What the owner decided (2027-01-02)
 
-1. **May an extra copy go while a retention hold exists, if it is proven that the data is complete without it?** One question for surplus pieces, for small files of a shard that left a node, and for that shard's replica (stage 2 design 7.3). Today nothing of tenants is freed while any hold exists (`Cover::Holds`), so one tenant's hold makes a new node useless for a full cluster. Recommended: **yes**. The hold keeps the chunk, complete, where its row says; only a piece too many goes. If no, `node add` must say that it gives no room. **Until it is answered, the design is the strict one: none goes.**
-2. **A longer setting without the command: start and warn, or refuse as today?** Recommended: **start and warn**. The unknown node gets nothing, and a restart takes no good node away.
+1. **An extra copy may go while a retention hold exists,** if it is proven that the data is complete without it. This is for surplus pieces, for small files of a shard that left a node, and for that shard's replica (three-nodes design 7.3).
+   The hold keeps the chunk, complete, where its row says. So nothing of the strict variant is built.
+2. **A longer setting without the command** starts with a warning (architect default). The unknown node gets nothing, and a restart takes no good node away.
 
 ## 15. What the review changed (rev 2)
 
@@ -458,9 +460,9 @@ row changed before the copy is checked; sweep frees on "no row found" (11); swee
 | A2 | reads go by the row's place; the index is a bounded hint for writes | 7.1, scenario 4 |
 | A7 | the mover renews its target after the change; frees within 60 s of the answer; `moved` in the kernel | 7.4 |
 | A8 | a cancelled number goes into `Left` in both groups | 5, 8 |
-| A9 | the kernel is asked without the new node too; the seat of a dead voter is taken over in one change; `Active` does not need a vote | 1 (I-N10), 5 |
+| A9 | the kernel is asked without the new node too, for a promotion and for each seat that is taken over; the seat of a dead voter is taken over in one change; `Active` does not need a vote | 1 (I-N10), 5 |
 | A10 | one node: refused, in every profile, and the docs say so | 3 |
-| A11 | one rule for extra copies; strict until the owner answers | 7.4, 14 |
+| A11 | one rule for extra copies; the owner has answered (14) | 7.4, 14 |
 | A12 | hypotheses with names | 2 |
 | Low | no second text of I-N11; J1 before S1 is a condition; J7 needs S5 and the rule of A7 | 1, 11 |
 | J10 | in this release, before J4, in three parts; no limit of nine nodes; 100 nodes checked | 5, 10, 11 |

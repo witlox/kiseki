@@ -178,8 +178,10 @@ keys be destroyed ([how](../secure/keys.md#retiring-old-epochs)). To seal a chun
 does it while it has the tenant's key. Where the tenant's provider does not answer, the chunk stays on its old epoch, and the
 old key stays too.
 
-**A tenant's key cannot be rotated.** The design re-wraps the object secrets and the tenant root (I-K20); that is
-[not built](../secure/keys.md#rotation-of-a-tenants-key).
+**A tenant's key** can be rotated as well. The secrets of new objects are wrapped under the new epoch's key. Those of
+older objects stay under the earlier keys, which the keyservers keep until the tenant is shredded, and the tenant's root
+does not change: [what this protects and what not](../secure/keys.md#rotation-of-a-tenants-key). The design also re-wraps the
+older secrets; that is not built.
 
 ---
 
@@ -232,9 +234,9 @@ A tenant's keys come from one of two places, chosen before its first key is made
 
 ## FIPS
 
-**The released programs are not FIPS builds**, and no FIPS build is tested. `kiseki-crypto` has a feature `fips` that takes the
-validated module of `aws-lc-rs`. Nothing turns it on. Even then the default hash for chunk IDs, BLAKE3, is not an approved
-primitive; the profile with SHA-256 would be needed (ADR-044 rev 2, assumption `A-R1`).
+**The released programs are not FIPS builds.** The feature `fips` makes one: it links the FIPS module of AWS-LC and takes the hash
+profile with SHA-256 (ADR-044 rev 2, assumption `A-R1`). CI tests it. What it does and what it does not promise is in
+[Security Model](../secure/model.md#fips).
 
 ---
 

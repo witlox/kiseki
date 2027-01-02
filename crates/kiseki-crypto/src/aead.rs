@@ -1,12 +1,14 @@
 //! AES-256-GCM authenticated encryption (I-K7).
 //!
-//! Uses `aws-lc-rs` for FIPS-validated AEAD. Nonces are 96-bit,
+//! Uses `aws-lc-rs`. Nonces are 96-bit,
 //! generated from a CSPRNG. The caller must ensure nonce uniqueness
 //! per key — in practice, each (`master_key`, `chunk_id`) pair yields a
 //! unique derived DEK, so a random nonce is safe (collision probability
 //! negligible at chunk-level granularity).
 
-use aws_lc_rs::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM, NONCE_LEN};
+use aws_lc_rs::aead::{
+    Aad, LessSafeKey, Nonce, RandomizedNonceKey, UnboundKey, AES_256_GCM, NONCE_LEN,
+};
 use zeroize::Zeroizing;
 
 use crate::error::CryptoError;
@@ -70,6 +72,8 @@ impl Aead {
     }
 
     /// Encrypt `plaintext` with `key`, returning `(ciphertext_with_tag, nonce)`.
+    /// The module draws the nonce itself: FIPS counts AES-GCM as approved only then
+    /// (SP 800-38D §8.2.2).
     ///
     /// The ciphertext includes the 16-byte authentication tag appended.
     /// The `aad` (additional authenticated data) is authenticated but
@@ -80,22 +84,16 @@ impl Aead {
         plaintext: &[u8],
         aad: &[u8],
     ) -> Result<(Vec<u8>, [u8; GCM_NONCE_LEN]), CryptoError> {
-        let unbound =
-            UnboundKey::new(&AES_256_GCM, key.as_ref()).map_err(|_| CryptoError::HkdfFailed)?;
-        let sealing_key = LessSafeKey::new(unbound);
-
-        // Generate random nonce via aws-lc-rs CSPRNG.
-        let mut nonce_bytes = [0u8; GCM_NONCE_LEN];
-        aws_lc_rs::rand::fill(&mut nonce_bytes).map_err(|_| CryptoError::NonceGenerationFailed)?;
-        let nonce = Nonce::assume_unique_for_key(nonce_bytes);
+        let sealing_key = RandomizedNonceKey::new(&AES_256_GCM, key.as_ref())
+            .map_err(|_| CryptoError::HkdfFailed)?;
 
         // Encrypt in-place: plaintext + space for tag.
         let mut in_out = plaintext.to_vec();
-        sealing_key
-            .seal_in_place_append_tag(nonce, Aad::from(aad), &mut in_out)
+        let nonce = sealing_key
+            .seal_in_place_append_tag(Aad::from(aad), &mut in_out)
             .map_err(|_| CryptoError::AuthenticationFailed)?;
 
-        Ok((in_out, nonce_bytes))
+        Ok((in_out, *nonce.as_ref()))
     }
 
     /// Seal with a **caller-supplied** nonce (ADR-044 convergent

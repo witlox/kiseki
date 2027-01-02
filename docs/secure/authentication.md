@@ -88,7 +88,7 @@ if all keyservers start with new ones, all data is lost. See
 | `GatewayDataService` | any certificate of a tenant, for that tenant's data. The tenant that a request names has to be the certificate's |
 | `WorkflowAdvisoryService` | any certificate of a tenant, for workflows of that tenant |
 | `ClusterChunkService`, and what nodes ask each other | a storage node |
-| the keyservers' services | a storage node for keys; a cluster admin for rotation and break-glass; a tenant's admin to destroy its key |
+| the keyservers' services | a storage node for keys; a cluster admin for rotation and break-glass; a tenant's admin to rotate or destroy its key |
 
 The services are described in [gRPC services](../develop/grpc.md).
 

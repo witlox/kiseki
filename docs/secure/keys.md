@@ -215,9 +215,46 @@ or fails. Make room and start it again.
 
 ## Rotation of a tenant's key
 
-Does not exist for keys that the cluster keeps. If one may have been read, the only way today is
-to store the data again for a new tenant and to [shred](retention-and-shred.md#crypto-shred) the
-old one. A tenant with [its own key](tenants-own-key.md) can change that one.
+```bash
+kiseki-admin keys rotate-tenant <tenant-id> --reason "quarterly" \
+  --keyserver ks-1:9400,ks-2:9400,ks-3:9400
+kiseki-admin keys status --tenant <tenant-id> --keyserver ks-1:9400,ks-2:9400,ks-3:9400
+```
+
+Both are for the tenant's own admin (a certificate with the tenant's SAN and `OU=tenant-admin`). A cluster
+admin is refused: the key is the tenant's matter. The tenant gets a new key, and what it stores from then on is sealed under that one. Nothing stops meanwhile, and uploads
+that have begun go on. Each node takes the new key when it next asks for the tenant's keys: after
+`KISEKI_TENANT_KEY_TTL_SECS` at the latest (60 s by default, 300 s at most). `keys status --tenant` shows
+which epochs the keyserver has. A tenant that was shredded has
+no key to rotate, and the cluster's own key, which seals the audit log, is not rotated.
+
+**A tenant's key can be rotated 24 times in a day, and 1000 times in all.** The keys stay for good, so the
+second limit does not come back; at 24 a day it takes more than 40 days to get there. The keyserver that leads
+counts the day in its memory: when it starts again, or another one takes over, the count begins at nothing.
+
+**What it protects is what is stored later.** To open what is on the disks takes a system key and the
+tenant's key, each of the epoch it was sealed under. So whoever has read an earlier key of the tenant, and has
+the system key too:
+
+- cannot open what is stored after the rotation with them, except for content that the tenant had stored
+  before as well: it is the same chunk, and the older object still opens it;
+- **can still open all that was stored before.** It stays under the earlier keys, and these are kept.
+
+To shut them out of the older contents, [rotate the system key, retire the old epochs](#system-key-rotation) and
+destroy them as well. The nodes then seal the chunks again under a new system key, which the reader of the old
+one has not. A copy of the disks from before stays readable to them.
+
+**It does not change the tenant's root**, a secret beside the key. From it come the names of chunks, the sealing of
+file names and attributes, S3 access keys, session tokens and NFS passes, which is why all of these go on
+working. Whoever read the memory of a node or a keyserver has to be taken to have the root. Against them a
+rotation is not enough: store the data again for a new tenant, and [shred](retention-and-shred.md#crypto-shred)
+the old one.
+
+Not built, and planned for later ([#718](https://github.com/witlox/kiseki/issues/718)): to seal the secrets of older
+objects again under the new key, and to destroy a tenant's earlier keys one by one. A shred destroys all of them.
+
+For a tenant with [its own key](tenants-own-key.md) this rotates the cluster's half. The key at the tenant's provider
+is changed there, by the tenant.
 
 ## S3 access keys
 
@@ -234,7 +271,7 @@ A tenant's admin makes and revokes them with
 
 ## Records of what is done with keys {#audit-records-of-key-operations}
 
-A keyserver commits a record to the storage cluster's audit log **before** it rotates the system
+A keyserver commits a record to the storage cluster's audit log **before** it rotates a
 key, shreds a tenant or takes a break-glass step, and the outcome after. Without the first
 record the operation is refused (`UNAVAILABLE`). A tenant's objection to a break-glass shred is
 the exception: it counts whether or not it can be recorded.
@@ -253,15 +290,16 @@ the exception: it counts whether or not it can be recorded.
   a request with no outcome says nothing about whether the operation ran.
 - An operation carries on after its caller disconnects or times out. Look
   in the audit log before repeating it.
-- One rotation runs at a time; a second is refused with `ALREADY_EXISTS`,
-  whoever asks.
+- One rotation of the system key runs at a time, and one of each tenant's key; a second is
+  refused with `ALREADY_EXISTS`, whoever asks.
 - Each caller has one shred step in progress at a time; a second is refused
   with `RESOURCE_EXHAUSTED` until the first is recorded. A tenant's
   objection is not held up by its other operations.
 - An objection has no `requested` record. If its record cannot be
   committed, only the keyserver's log shows it.
 - Update `KISEKI_KEYSERVER_AUDIT_ADDRS` when the cluster's voters change.
-- A tenant's shreds are in that tenant's trail, rotations in the system's.
+- Shreds and rotations of a tenant's key are in that tenant's trail, rotations of the system key in
+  the system's. A tenant reads its own with [its receiver](audit.md#taking-the-records-out).
 
 ## How keys are protected in memory
 
@@ -281,13 +319,15 @@ the exception: it counts whether or not it can be recorded.
   Less than that can go unseen.
 - `gdb`, `strace` and `perf record -p` on a running server need root. `strace` leaves a record, and
   so does `gdb` if it holds the server for five seconds or more. If it was none of you, get a new system key (`keys rotate`, then `keys retire`). The
-  keys of tenants may have been read as well, and [nothing rotates those](#rotation-of-a-tenants-key).
+  keys of tenants may have been read as well, with their roots, and [a rotation does not change
+  those](#rotation-of-a-tenants-key).
 
 ## How often, and what to watch
 
 | Key | Suggestion |
 |---|---|
 | System master key | Every three months: `keys rotate`, then `keys retire`, then `keys destroy` |
+| A tenant's key | Once a year: `keys rotate-tenant`. If one may have been read, see [what a rotation protects](#rotation-of-a-tenants-key) |
 | A tenant's own key | The tenant's choice, at its Vault |
 | Certificates | Before they expire: [certificates](../install/certificates.md) |
 

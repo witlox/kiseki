@@ -6,7 +6,9 @@
 
 use std::sync::Mutex;
 
-use aws_lc_rs::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM, NONCE_LEN};
+use aws_lc_rs::aead::{
+    Aad, LessSafeKey, Nonce, RandomizedNonceKey, UnboundKey, AES_256_GCM, NONCE_LEN,
+};
 use zeroize::Zeroizing;
 
 use crate::provider::{KmsEpochId, KmsError, KmsHealth, TenantKmsProvider};
@@ -63,23 +65,19 @@ impl TenantKmsProvider for InternalProvider {
     fn wrap(&self, plaintext: &[u8], aad: &[u8]) -> Result<Vec<u8>, KmsError> {
         let state = self.inner.lock().lock_or_die("internal_provider.inner");
 
-        let sealing_key = Self::make_aead_key(&state.key)?;
-
-        // Generate random nonce.
-        let mut nonce_bytes = [0u8; GCM_NONCE_LEN];
-        aws_lc_rs::rand::fill(&mut nonce_bytes)
-            .map_err(|_| KmsError::CryptoError("nonce generation failed".into()))?;
-        let nonce = Nonce::assume_unique_for_key(nonce_bytes);
+        // The module draws the nonce, as in `kiseki_crypto::Aead::seal`.
+        let sealing_key = RandomizedNonceKey::new(&AES_256_GCM, &state.key)
+            .map_err(|_| KmsError::CryptoError("invalid key material".into()))?;
 
         // Encrypt in-place with appended tag.
         let mut in_out = plaintext.to_vec();
-        sealing_key
-            .seal_in_place_append_tag(nonce, Aad::from(aad), &mut in_out)
+        let nonce = sealing_key
+            .seal_in_place_append_tag(Aad::from(aad), &mut in_out)
             .map_err(|_| KmsError::CryptoError("seal failed".into()))?;
 
         // Prepend nonce to ciphertext+tag.
         let mut result = Vec::with_capacity(GCM_NONCE_LEN + in_out.len());
-        result.extend_from_slice(&nonce_bytes);
+        result.extend_from_slice(nonce.as_ref());
         result.extend_from_slice(&in_out);
         Ok(result)
     }

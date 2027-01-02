@@ -503,15 +503,51 @@ impl KeyserverFixture {
     /// The command failed.
     pub async fn shred_tenant_keys(&self, tenant: kiseki_common::ids::OrgId) -> Result<(), String> {
         let id = tenant.0.to_string();
-        let files = self.write_client_cert(
-            &format!("tenant-{id}"),
-            Some("tenant-admin"),
-            Some(&format!("spiffe://kiseki/tenant/{id}")),
-        );
+        let files = self.tenant_admin(tenant);
         // This keyserver has no storage node to ask what has to be retained.
         let unchecked = ["--without-hold-check", "--reason", "closed"];
         let args = [&["shred", &id, "--yes"][..], &unchecked].concat();
         self.admin_keys(&args, &files).map(drop)
+    }
+
+    fn tenant_admin(&self, tenant: kiseki_common::ids::OrgId) -> (PathBuf, PathBuf, PathBuf) {
+        let id = tenant.0;
+        self.write_client_cert(
+            &format!("tenant-{id}"),
+            Some("tenant-admin"),
+            Some(&format!("spiffe://kiseki/tenant/{id}")),
+        )
+    }
+
+    /// Rotate the key of `tenant` as the admin of `by` does, or a cluster admin without one:
+    /// `kiseki-admin keys rotate-tenant`. Returns the new epoch.
+    ///
+    /// # Errors
+    /// The command failed or named no epoch.
+    pub fn rotate_tenant_key(
+        &self,
+        tenant: kiseki_common::ids::OrgId,
+        by: Option<kiseki_common::ids::OrgId>,
+    ) -> Result<u64, String> {
+        let files = match by {
+            Some(by) => self.tenant_admin(by),
+            None => self.write_client_cert("ops", Some("admin"), None),
+        };
+        let id = tenant.0.to_string();
+        let args = ["rotate-tenant", &id, "--reason", ROTATION_REASON];
+        let said = self.admin_keys(&args, &files)?;
+        said["epoch"].as_u64().ok_or(format!("no epoch: {said}"))
+    }
+
+    /// The epochs of the key of `tenant`, as `kiseki-admin keys status` tells its admin.
+    ///
+    /// # Errors
+    /// The command failed or named no epochs.
+    pub fn tenant_key_epochs(&self, tenant: kiseki_common::ids::OrgId) -> Result<Vec<u64>, String> {
+        let args = ["status", "--tenant", &tenant.0.to_string()];
+        let said = self.admin_keys(&args, &self.tenant_admin(tenant))?;
+        let epochs = said["epochs"].as_array().ok_or(format!("none: {said}"))?;
+        Ok(epochs.iter().filter_map(|e| e.as_u64()).collect())
     }
 
     /// What `kiseki-admin --json keys <args>` answers, asked with the CA,
