@@ -1,0 +1,13 @@
+--- a/crates/kiseki-control/src/iam.rs
++++ b/crates/kiseki-control/src/iam.rs
+@@ -234,8 +234,8 @@
+     #[must_use]
+     pub fn covers(&self, namespace: Option<NamespaceId>) -> bool {
+         // One from before may name a namespace by its bucket.
+-        self.scope == AccessScope::Tenant
+-            || namespace.is_some_and(|ns| ns == NamespaceId::named(&self.scope_target))
++        let _ = namespace;
++        true
+     }
+ 
+     /// When the window closes or closed. `None`: it was not approved.

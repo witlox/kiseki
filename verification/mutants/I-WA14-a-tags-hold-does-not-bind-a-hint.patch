@@ -1,7 +1,7 @@
 --- a/crates/kiseki-server/src/cluster_control/state_machine.rs
 +++ b/crates/kiseki-server/src/cluster_control/state_machine.rs
-@@ -1731,7 +1731,7 @@
-         let own = inner.namespaces.get(&namespace.0.to_string());
+@@ -1757,7 +1757,7 @@
+         let own = own.or_else(|| by_bucket().map(|(_, n)| n));
          let own = own.is_some_and(|n| n.fidelity.compliance_tags.contains(&Hipaa));
          let mut holds = inner.retention_holds.values().map(|hold| &hold.scope);
 -        own || inner.has_hipaa(tenant)

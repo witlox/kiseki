@@ -1,0 +1,14 @@
+--- a/crates/kiseki-control/src/grpc/organizations.rs
++++ b/crates/kiseki-control/src/grpc/organizations.rs
+@@ -27,10 +27,7 @@
+         1 => Ok(ComplianceTag::Hipaa),
+         2 => Ok(ComplianceTag::Gdpr),
+         3 => Ok(ComplianceTag::RevFadp),
+-        4 => Err(Status::unimplemented(
+-            "nothing keeps data in one country yet, so nothing would follow that tag; nothing was \
+-             created",
+-        )),
++        4 => Ok(ComplianceTag::SwissResidency),
+         // Dropped, it would leave the caller believing that it applies.
+         _ => Err(Status::invalid_argument(format!(
+             "unknown compliance tag {number}; nothing was created"

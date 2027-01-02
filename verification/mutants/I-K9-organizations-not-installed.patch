@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/state_machine.rs
++++ b/crates/kiseki-server/src/cluster_control/state_machine.rs
+@@ -2375,7 +2375,7 @@
+             inner.merging = snap.merging;
+             inner.key_shares = snap.key_shares;
+             inner.crypto_boundaries = snap.crypto_boundaries;
+-            inner.organizations = snap.organizations;
++            let _ = snap.organizations;
+             inner.shard_bounds = snap.shard_bounds;
+             inner.cache = snap.cache;
+             inner.capacity_kept.get_mut().clear();

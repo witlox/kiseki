@@ -183,6 +183,11 @@ impl AuditOps for ReplicatedAudit {
         true
     }
 
+    fn voters(&self) -> Vec<u64> {
+        let voters = self.store.voters().into_iter();
+        voters.map(|(id, _)| id).collect()
+    }
+
     fn query(&self, q: &AuditQuery) -> Vec<AuditEvent> {
         self.store.query(q)
     }

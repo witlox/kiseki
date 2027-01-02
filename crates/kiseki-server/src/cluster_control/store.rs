@@ -744,6 +744,8 @@ pub struct OpenRaftControlStore {
     node_id: u64,
     /// The disk that it keeps the log on.
     disk: Option<kiseki_raft::DiskId>,
+    /// Who has left the cluster.
+    left: kiseki_raft::Left,
     /// State machine handle — exposed via `state()` so future
     /// read-side admin RPCs can read the namespace shard map
     /// without going through Raft.
@@ -951,6 +953,7 @@ impl OpenRaftControlStore {
             )),
         );
 
+        let left = kiseki_raft::Left::default();
         let tended = kiseki_raft::Tended {
             group: CONTROL_RAFT_GROUP_ID,
             node: node_id,
@@ -959,6 +962,7 @@ impl OpenRaftControlStore {
             begins: bootstrap,
             seats: data_dir.map(|dir| dir.join("raft").join("cluster_control.voters")),
             tls: None,
+            left: left.clone(),
         };
         tended.start(raft.clone()).await?;
 
@@ -967,9 +971,16 @@ impl OpenRaftControlStore {
             peers: peers.clone(),
             node_id,
             disk,
+            left,
             state: state_machine,
             metrics,
         })
+    }
+
+    /// Where this node notes which nodes have left the cluster: they lose their votes here.
+    #[must_use]
+    pub fn left(&self) -> &kiseki_raft::Left {
+        &self.left
     }
 
     /// I-CS2: a control-plane log index the leader confirmed by `ReadIndex`
@@ -1408,6 +1419,7 @@ impl OpenRaftControlStore {
             // The leader asks the state machine each hour.
             | ControlCommand::RecordKeyCount { .. }
             | ControlCommand::RecordTenantTags { .. }
+            | ControlCommand::CreateOrganization { .. }
             | ControlCommand::SetReadStaleness { .. }
             // The state machine tells the hook all of it.
             | ControlCommand::SetMaintenance { .. } => {}

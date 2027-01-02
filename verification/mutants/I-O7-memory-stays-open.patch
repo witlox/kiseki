@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/integrity.rs
++++ b/crates/kiseki-server/src/integrity.rs
+@@ -30,7 +30,7 @@
+     if profile == Profile::Dev {
+         return;
+     }
+-    let _ = shut_out();
++    // MUTANT (I-O7): other programs of the same user may read the memory.
+ }
+ 
+ /// The tenants whose keys are in memory now.

@@ -308,11 +308,13 @@ see [Key Management](../admin/key-management.md#crypto-shred).
 ```
 kiseki-admin retention-hold set <hold-id> bucket <bucket>|tenant <tenant-id> --reason TEXT
 kiseki-admin retention-hold release <hold-id>
+kiseki-admin retention-hold list
 ```
 
 `retention-hold` keeps data on the disks until the hold is released, whatever is
 deleted, as a cluster admin and with the options of `access-key`. It takes a
-bucket's name or the id of its namespace.
+bucket's name or the id of its namespace. `list` shows all there are, by ids. One that is set by `hipaa-tag` follows from
+the tag of a tenant or a namespace, and cannot be released.
 
 The break-glass RPCs are reachable through `keys break-glass`, which
 talks to the keyserver over mTLS with the caller's own certificate:
@@ -915,20 +917,52 @@ else goes wrong it prints, and tries again. Give it more than one address with `
 ### tenant
 
 ```
-kiseki-admin tenant list                  # orgs (default)
-kiseki-admin tenant list --type project --access-request <request-id>
-kiseki-admin tenant list --type workload --access-request <request-id>
-kiseki-admin tenant list --type namespace --access-request <request-id>
-kiseki-admin tenant create-org "Acme Corp"
-kiseki-admin tenant create-project <org-id> <name>
-kiseki-admin tenant create-workload <project-id> <name>
-kiseki-admin tenant create-namespace <workload-id> <name>
-kiseki-admin tenant describe <id> [--access-request <request-id>]
+kiseki-admin tenant list
+kiseki-admin tenant create-org "Acme Corp" --tag hipaa
+kiseki-admin tenant describe <tenant-id>
+kiseki-admin tenant describe
+kiseki-admin tenant namespaces
+kiseki-admin tenant namespaces <tenant-id> --access-request <request-id>
 ```
 
-Everything below the organization is the tenant's: reading it needs an access
-request that the tenant's admin approved (see
-[REST API](rest.md#reads-of-a-tenants-data)).
+What the cluster calls its tenants, and the compliance tags that they started with. All nodes have
+the same, also after a restart. These commands take the same options as `access-key`.
+
+- **A tenant needs no record here.** It is a tenant because of its certificate. A record gives it a name in the list, and tags.
+- `create-org` is for a cluster admin. It prints the tenant's id, and the SAN that its certificates need. Tags are `hipaa`, `gdpr` and
+  `revfadp`; give `--tag` once for each. **They cannot be taken back, and not be added later.**
+- Names are 1 to 128 bytes, and no two organizations have the same one. A cluster keeps 4096 at most. A name cannot be changed, and a record not be removed;
+  what ends a tenant is the destruction of its key (`keys shred`).
+- Who administers the cluster sees all names. The audit log has the id only.
+- `list` is for a cluster admin. A tenant without a name there got its tags from a version before this one.
+- `describe` shows a tenant's admin its own record, and a cluster admin anybody's.
+- `namespaces` shows a tenant's admin its own, with the names of the buckets. A cluster admin sees their ids, numbers of shards and tags, and only with an access
+  request that it made itself and that the tenant approved (`access`, below). The tenant's audit trail says that it looked.
+- A bucket is made with [`bucket make`](#shards--forwarding), or over S3.
+- If `create-org` cannot say whether it was done, look at `tenant list`: if the name is there, it was made.
+- Projects and workloads are not built: nothing that a client sends names one.
+- A server alone, without a control plane, keeps no organizations. All nodes have to be upgraded before the first `create-org`.
+
+### access
+
+```
+kiseki-admin access request <tenant-id>
+kiseki-admin access request <tenant-id> --namespace <namespace-id> --hours 8
+kiseki-admin access approve <request-id>
+kiseki-admin access deny <request-id> --reason "not during the trial"
+kiseki-admin access list
+```
+
+A cluster admin asks a tenant to let it see what is the tenant's, and the tenant's admin answers.
+These commands take the same options as `access-key`; the certificate says who asks and who answers.
+
+- `request` prints the id of the request. It is for reading, and without `--hours` for 24 hours; 720 is the most.
+  The time begins when the tenant's admin approves. With `--namespace` it is for that one only.
+- An approval holds on every node, and ends by itself. It opens `tenant namespaces`, for who asked and for nobody else, and the
+  [record of an object](rest.md#reads-of-a-tenants-data) over HTTP. There one signs in with a token, and the node cannot tell who it is.
+- `list` shows a cluster admin what it asked for itself, and a tenant's admin what the tenant is asked: by whom, for what, and until when.
+- An answer cannot be changed. To a tenant, a request that is another's is as one that does not exist.
+- Requests and answers are in the tenant's audit trail.
 
 ### config show
 
@@ -1004,16 +1038,15 @@ Shows and changes the rights list of a file or a directory, without a mount. It 
 
 ```
 kiseki-client whoami [--endpoint URL]
-kiseki-client namespaces list [--endpoint URL]
 kiseki-client quota [--endpoint URL]
 kiseki-client topology [--endpoint URL]
 kiseki-client --version
 ```
 
-The client sends no token. `whoami`, `namespaces` and `topology` hit
+The client sends no token. `whoami` and `topology` hit
 admin-tier routes and work only against servers running with
 `KISEKI_ADMIN_AUTH_DISABLED=true`. `quota` scrapes `/metrics`, which is
-open.
+open. A tenant's namespaces are shown by [`kiseki-admin tenant namespaces`](#tenant).
 
 ### get
 

@@ -237,20 +237,7 @@ impl ServerConfig {
         let mgmt_addr =
             parse_mgmt_addr(std::env::var("KISEKI_MGMT_ADDR").ok().as_deref(), data_addr)
                 .unwrap_or_else(|e| panic!("{e}"));
-        let mgmt_peers: Vec<(u64, String)> = std::env::var("KISEKI_MGMT_PEERS")
-            .unwrap_or_default()
-            .split(',')
-            .filter(|s| !s.is_empty())
-            .map(|entry| {
-                let (id, addr) = entry
-                    .split_once('=')
-                    .unwrap_or_else(|| panic!("invalid KISEKI_MGMT_PEERS entry {entry:?}"));
-                let id: u64 = id
-                    .parse()
-                    .unwrap_or_else(|_| panic!("invalid KISEKI_MGMT_PEERS id {id:?}"));
-                (id, addr.to_owned())
-            })
-            .collect();
+        let mgmt_peers = peers_in("KISEKI_MGMT_PEERS");
 
         let metrics_addr = std::env::var("KISEKI_METRICS_ADDR")
             .unwrap_or_else(|_| "0.0.0.0:9090".into())
@@ -261,42 +248,22 @@ impl ServerConfig {
             .ok()
             .map(std::path::PathBuf::from);
 
-        let node_id = std::env::var("KISEKI_NODE_ID")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(0);
+        let node_id = given("KISEKI_NODE_ID").unwrap_or(0);
 
         // D38b S3b (S3a review F3): a malformed entry stops the node. It
         // used to be dropped silently, which shrank the voter set.
         let raft_peers = parse_raft_peers(&std::env::var("KISEKI_RAFT_PEERS").unwrap_or_default())
             .unwrap_or_else(|e| panic!("{e}"));
 
-        let fabric_peers = std::env::var("KISEKI_FABRIC_PEERS")
-            .unwrap_or_default()
-            .split(',')
-            .filter(|s| !s.is_empty())
-            .filter_map(|entry| {
-                let (id_str, addr) = entry.split_once('=')?;
-                let id: u64 = id_str.parse().ok()?;
-                Some((id, addr.to_owned()))
-            })
-            .collect();
+        let fabric_peers = peers_in("KISEKI_FABRIC_PEERS");
 
-        let raft_addr = std::env::var("KISEKI_RAFT_ADDR")
-            .ok()
-            .and_then(|v| v.parse().ok());
+        let raft_addr = given("KISEKI_RAFT_ADDR");
 
         let bootstrap = std::env::var("KISEKI_BOOTSTRAP").is_ok_and(|v| v == "true" || v == "1");
 
-        let meta_soft_limit_pct = std::env::var("KISEKI_META_SOFT_LIMIT_PCT")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(50);
+        let meta_soft_limit_pct = given("KISEKI_META_SOFT_LIMIT_PCT").unwrap_or(50);
 
-        let meta_hard_limit_pct = std::env::var("KISEKI_META_HARD_LIMIT_PCT")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(75);
+        let meta_hard_limit_pct = given("KISEKI_META_HARD_LIMIT_PCT").unwrap_or(75);
 
         let raw_devices = std::env::var("KISEKI_RAW_DEVICES")
             .unwrap_or_default()
@@ -313,36 +280,18 @@ impl ServerConfig {
         let kms_hosts = std::env::var("KISEKI_KMS_HOSTS").unwrap_or_default();
         let idp_fetch_ca = std::env::var("KISEKI_IDP_FETCH_CA").ok().map(PathBuf::from);
 
-        let ds_addr = std::env::var("KISEKI_DS_ADDR")
-            .unwrap_or_else(|_| "0.0.0.0:2052".into())
-            .parse()
-            .ok();
+        let ds_addr = given("KISEKI_DS_ADDR").or_else(|| "0.0.0.0:2052".parse().ok());
 
-        let ds_peers = std::env::var("KISEKI_DS_PEERS")
-            .unwrap_or_default()
-            .split(',')
-            .filter(|s| !s.is_empty())
-            .filter_map(|entry| {
-                let (id_str, addr) = entry.split_once('=')?;
-                let id: u64 = id_str.parse().ok()?;
-                Some((id, addr.to_owned()))
-            })
-            .collect();
+        let ds_peers = peers_in("KISEKI_DS_PEERS");
 
         let pnfs_enabled =
             std::env::var("KISEKI_PNFS_ENABLED").map_or(true, |v| v == "true" || v == "1");
 
         let mut pnfs = PnfsSettings::default();
-        if let Some(v) = std::env::var("KISEKI_PNFS_STRIPE_BYTES")
-            .ok()
-            .and_then(|s| s.parse().ok())
-        {
+        if let Some(v) = given("KISEKI_PNFS_STRIPE_BYTES") {
             pnfs.stripe_size_bytes = v;
         }
-        if let Some(v) = std::env::var("KISEKI_PNFS_LAYOUT_TTL_SECONDS")
-            .ok()
-            .and_then(|s| s.parse().ok())
-        {
+        if let Some(v) = given("KISEKI_PNFS_LAYOUT_TTL_SECONDS") {
             pnfs.layout_ttl_seconds = v;
             pnfs.layout_cache_sweep_interval_seconds = (v / 4).max(1);
         }
@@ -463,21 +412,7 @@ pub fn admin_forward_peers(
 /// An entry without `=`, or whose id is not a `u64` (D38b S3b). An address that two
 /// nodes have: one of them would have two votes.
 pub fn parse_raft_peers(raw: &str) -> Result<Vec<(u64, String)>, String> {
-    let peers = raw
-        .split(',')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|entry| {
-            let (id, addr) = entry
-                .split_once('=')
-                .ok_or_else(|| format!("invalid KISEKI_RAFT_PEERS entry {entry:?}: no `=`"))?;
-            let id: u64 = id
-                .trim()
-                .parse()
-                .map_err(|_| format!("invalid KISEKI_RAFT_PEERS id {id:?} in {entry:?}"))?;
-            Ok((id, addr.trim().to_owned()))
-        })
-        .collect::<Result<Vec<_>, String>>()?;
+    let peers = parse_peers("KISEKI_RAFT_PEERS", raw)?;
     let by_id: std::collections::BTreeMap<_, _> = peers.iter().cloned().collect();
     if let Some((one, other)) = kiseki_raft::share_an_address(&by_id) {
         let both = format!("nodes {one} and {other}");
@@ -486,9 +421,57 @@ pub fn parse_raft_peers(raw: &str) -> Result<Vec<(u64, String)>, String> {
     Ok(peers)
 }
 
+/// The value of the variable `name`, `None` if it is not set or empty. One that cannot be read
+/// stops the node: taken for none, a misspelt node id made a cluster of its own.
+fn given<T: std::str::FromStr>(name: &str) -> Option<T> {
+    let raw = std::env::var(name).unwrap_or_default();
+    parse_given(name, &raw).unwrap_or_else(|e| panic!("{e}"))
+}
+
+fn parse_given<T: std::str::FromStr>(name: &str, raw: &str) -> Result<Option<T>, String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    let value = raw.parse().map_err(|_| format!("invalid {name} {raw:?}"));
+    value.map(Some)
+}
+
+/// The list of nodes in the variable `name`, which stops the node if it cannot be read.
+fn peers_in(name: &str) -> Vec<(u64, String)> {
+    let raw = std::env::var(name).unwrap_or_default();
+    parse_peers(name, &raw).unwrap_or_else(|e| panic!("{e}"))
+}
+
+fn parse_peers(name: &str, raw: &str) -> Result<Vec<(u64, String)>, String> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|entry| {
+            let (id, addr) = entry
+                .split_once('=')
+                .ok_or_else(|| format!("invalid {name} entry {entry:?}: no `=`"))?;
+            let id: u64 = id
+                .trim()
+                .parse()
+                .map_err(|_| format!("invalid {name} id {id:?} in {entry:?}"))?;
+            Ok((id, addr.trim().to_owned()))
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod raft_peers_tests {
-    use super::parse_raft_peers;
+    use super::{parse_given, parse_raft_peers};
+
+    /// A node id that is misspelt is no node without one.
+    #[test]
+    fn a_setting_that_cannot_be_read_is_an_error() {
+        assert_eq!(parse_given::<u64>("KISEKI_NODE_ID", " 2 "), Ok(Some(2)));
+        assert_eq!(parse_given::<u64>("KISEKI_NODE_ID", ""), Ok(None));
+        let wrong = parse_given::<u64>("KISEKI_NODE_ID", "node2");
+        assert_eq!(wrong, Err("invalid KISEKI_NODE_ID \"node2\"".to_owned()));
+    }
 
     /// D38b S3b (S3a review F3): a malformed entry is an error, not a
     /// silently smaller voter set.

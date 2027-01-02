@@ -68,6 +68,12 @@ fn main() {
         std::process::exit(2);
     }
 
+    // I-O7, before anything else: a file on this process's memory that is opened now can be read
+    // later on.
+    if let Ok(profile) = kiseki_common::profile::Profile::from_env() {
+        integrity::begin(profile);
+    }
+
     // Heap-profile guard. When `--features dhat` AND the binary is
     // run normally, this writes `dhat-heap.json` to CWD on exit.
     // The instrumented allocator slows the data path by ~5×; only
@@ -174,7 +180,7 @@ fn main() {
     // crash must not write them to a core file. The keys themselves are
     // also `MADV_DONTDUMP` (`kiseki_crypto::LockedSecret32`); this covers
     // every other copy (request buffers, plaintext in flight).
-    let dumps = integrity::disable_core_dumps().map_err(|e| e.to_string());
+    let dumps = kiseki_crypto::keys::disable_core_dumps().map_err(|e| e.to_string());
     if dumps.is_ok() {
         tracing::info!("core dumps disabled (RLIMIT_CORE=0)");
     }

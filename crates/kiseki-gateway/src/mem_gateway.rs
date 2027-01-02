@@ -6305,7 +6305,7 @@ impl InMemoryGateway {
                 comp_id = %comp_id.0,
                 shard_id = %shard_id.0,
                 new_chunks = new_chunks.len(),
-                "gateway write: emit_chunk_and_delta start",
+                "gateway write: append start",
             );
 
             // I-L5: the chunks first, and nothing goes to the log before they
@@ -6472,7 +6472,7 @@ impl InMemoryGateway {
                         comp_id = %comp_id.0,
                         shard_id = %shard_id.0,
                         seq = ?seq,
-                        "gateway write: emit_chunk_and_delta committed",
+                        "gateway write: append committed",
                     );
                     keep_whole().await?;
                     if let Some((next, sent_as)) = sent_as {
@@ -6550,7 +6550,7 @@ impl InMemoryGateway {
                         comp_id = %comp_id.0,
                         shard_id = %shard_id.0,
                         error = %e,
-                        "gateway write: emit_chunk_and_delta failed — rolling back composition",
+                        "gateway write: append failed — rolling back composition",
                     );
                     return Err(append_error("delta emission failed", &e));
                 }

@@ -1,139 +1,99 @@
-"""E2E: control plane — create organization via gRPC ControlService."""
+"""E2E: organizations, over gRPC ControlService. Three nodes keep them; one alone keeps none."""
 
 from __future__ import annotations
 
 import sys
+import time
 from pathlib import Path
+from typing import Generator
 
 import grpc
 import pytest
 
 sys.path.insert(0, str(Path(__file__).parent / "proto"))
 
-from helpers.cluster import ServerInfo
+from helpers.cluster import ClusterInfo, ServerInfo, start_cluster, stop_cluster
 from kiseki.v1 import common_pb2, control_pb2, control_pb2_grpc
 
+HIPAA, GDPR = 1, 2
 
+
+@pytest.fixture(scope="module")
+def cluster() -> Generator[ClusterInfo, None, None]:
+    info = start_cluster()
+    yield info
+    stop_cluster(info)
+
+
+def _create(
+    cluster: ClusterInfo, ask: control_pb2.CreateOrganizationRequest
+) -> control_pb2.CreateOrganizationResponse:
+    """Ask the node that leads the control plane. The others refuse."""
+    deadline = time.monotonic() + 60
+    while True:
+        for node in cluster.nodes:
+            with grpc.insecure_channel(node.data_addr) as channel:
+                stub = control_pb2_grpc.ControlServiceStub(channel)
+                try:
+                    return stub.CreateOrganization(ask, timeout=30)
+                except grpc.RpcError as refused:
+                    last = refused
+                    if refused.code() not in (
+                        grpc.StatusCode.FAILED_PRECONDITION,
+                        grpc.StatusCode.UNAVAILABLE,
+                    ):
+                        raise
+        assert time.monotonic() < deadline, f"no node made it: {last}"
+        time.sleep(1)
+
+
+# First: `cluster` takes the ports of the one node, and gives them back at the end.
 @pytest.mark.e2e
-def test_create_and_list_organization(kiseki_server: ServerInfo) -> None:
-    """Create an organization via ControlService, then list it."""
-    channel = grpc.insecure_channel(kiseki_server.data_addr)
-    stub = control_pb2_grpc.ControlServiceStub(channel)
-    resp = stub.CreateOrganization(
-        control_pb2.CreateOrganizationRequest(name="org-e2e-test")
-    )
-    assert resp.org_id.value != ""
-    list_resp = stub.ListOrganizations(control_pb2.ListOrganizationsRequest())
-    assert "org-e2e-test" in [o.name for o in list_resp.organizations]
-    channel.close()
-
-
-@pytest.mark.e2e
-def test_one_node_keeps_no_compliance_tags(kiseki_server: ServerInfo) -> None:
-    """A node by itself has no control plane, so it says so and creates nothing."""
-    channel = grpc.insecure_channel(kiseki_server.data_addr)
-    stub = control_pb2_grpc.ControlServiceStub(channel)
-    with pytest.raises(grpc.RpcError) as refused:
-        stub.CreateOrganization(
-            control_pb2.CreateOrganizationRequest(
-                name="org-with-tags", compliance_tags=[1, 2]
+def test_one_node_alone_keeps_none(kiseki_server: ServerInfo) -> None:
+    with grpc.insecure_channel(kiseki_server.data_addr) as channel:
+        stub = control_pb2_grpc.ControlServiceStub(channel)
+        with pytest.raises(grpc.RpcError) as refused:
+            stub.CreateOrganization(
+                control_pb2.CreateOrganizationRequest(name="org-alone")
             )
-        )
     assert refused.value.code() == grpc.StatusCode.FAILED_PRECONDITION
-    list_resp = stub.ListOrganizations(control_pb2.ListOrganizationsRequest())
-    assert "org-with-tags" not in [o.name for o in list_resp.organizations]
-    channel.close()
+    assert "keeps no organizations" in refused.value.details()
 
 
 @pytest.mark.e2e
-def test_quota_at_creation_is_refused(kiseki_server: ServerInfo) -> None:
-    """A tenant's quota is set with SetQuota."""
-    channel = grpc.insecure_channel(kiseki_server.data_addr)
-    stub = control_pb2_grpc.ControlServiceStub(channel)
-    with pytest.raises(grpc.RpcError) as refused:
-        stub.CreateOrganization(
-            control_pb2.CreateOrganizationRequest(
-                name="org-quota-test", quota=common_pb2.Quota(iops=1)
+def test_an_organization_is_on_every_node(cluster: ClusterInfo) -> None:
+    ask = control_pb2.CreateOrganizationRequest(
+        name="org-e2e-test", compliance_tags=[HIPAA, GDPR]
+    )
+    tenant = _create(cluster, ask).org_id.value
+    for node in cluster.nodes:
+        with grpc.insecure_channel(node.data_addr) as channel:
+            stub = control_pb2_grpc.ControlServiceStub(channel)
+            listed = stub.ListOrganizations(control_pb2.ListOrganizationsRequest())
+            named = [o for o in listed.organizations if o.name == "org-e2e-test"]
+            assert [o.org_id.value for o in named] == [tenant], node.data_addr
+            one = stub.GetOrganization(
+                control_pb2.GetOrganizationRequest(
+                    org_id=common_pb2.OrgId(value=tenant)
+                )
             )
-        )
-    assert refused.value.code() == grpc.StatusCode.UNIMPLEMENTED
-    channel.close()
+            assert one.name == "org-e2e-test"
+            assert sorted(one.compliance_tags) == [HIPAA, GDPR]
+
+    with pytest.raises(grpc.RpcError) as refused:
+        _create(cluster, ask)
+    assert refused.value.code() == grpc.StatusCode.ALREADY_EXISTS
 
 
 @pytest.mark.e2e
-def test_get_organization(kiseki_server: ServerInfo) -> None:
-    """Create and retrieve an organization by ID."""
-    channel = grpc.insecure_channel(kiseki_server.data_addr)
-    stub = control_pb2_grpc.ControlServiceStub(channel)
-
-    # Create.
-    create_resp = stub.CreateOrganization(
-        control_pb2.CreateOrganizationRequest(
-            name="org-get-test",
-        )
-    )
-    org_id = create_resp.org_id.value
-
-    # Get.
-    org = stub.GetOrganization(
-        control_pb2.GetOrganizationRequest(
-            org_id=common_pb2.OrgId(value=org_id),
-        )
-    )
-    assert org.name == "org-get-test"
-    assert org.org_id.value == org_id
-
-    channel.close()
-
-
-@pytest.mark.e2e
-@pytest.mark.skip(
-    reason="ListProjects RPC + ListProjectsRequest/Response messages "
-    "are not yet defined in control.proto. The test exercises a "
-    "verification path that depends on that RPC; un-skip once it ships "
-    "(see control.proto §Project RPCs)."
+@pytest.mark.parametrize(
+    "what", [{"quota": common_pb2.Quota(iops=1)}, {"dedup_policy": 1}]
 )
-def test_create_project_within_org(kiseki_server: ServerInfo) -> None:
-    """Create a project within an organization, verify persistence
-    via ListProjects (org-scoped). Pre-fix the test asserted only that
-    `project_id is not None` — a tautological check on any decoded
-    proto; the project could have failed to bind to the org and the
-    test still passed.
-    """
-    channel = grpc.insecure_channel(kiseki_server.data_addr)
-    stub = control_pb2_grpc.ControlServiceStub(channel)
-
-    org_resp = stub.CreateOrganization(
-        control_pb2.CreateOrganizationRequest(
-            name="org-project-test",
-        )
-    )
-    org_id = org_resp.org_id.value
-
-    proj_resp = stub.CreateProject(
-        control_pb2.CreateProjectRequest(
-            org_id=common_pb2.OrgId(value=org_id),
-            name="proj-clinical",
-        )
-    )
-    proj_id = proj_resp.project_id.value
-    assert proj_id, "CreateProject returned an empty project_id"
-
-    # Post-condition: the project must be visible inside the org's
-    # project list. Without this, a regression that returned a stale
-    # project_id without persisting the binding would slip through.
-    list_resp = stub.ListProjects(
-        control_pb2.ListProjectsRequest(org_id=common_pb2.OrgId(value=org_id))
-    )
-    project_names = [p.name for p in list_resp.projects]
-    assert "proj-clinical" in project_names, (
-        f"created project not visible in ListProjects(org={org_id}); "
-        f"got names={project_names}"
-    )
-    matched = next(p for p in list_resp.projects if p.name == "proj-clinical")
-    assert matched.project_id.value == proj_id, (
-        "ListProjects returned a different project_id than CreateProject: "
-        f"create={proj_id}, list={matched.project_id.value}"
-    )
-
-    channel.close()
+def test_what_nothing_would_follow_is_refused(
+    cluster: ClusterInfo, what: dict[str, object]
+) -> None:
+    """A tenant's quota is set with SetQuota. It has no dedup policy to choose."""
+    ask = control_pb2.CreateOrganizationRequest(name="org-more", **what)
+    with pytest.raises(grpc.RpcError) as refused:
+        _create(cluster, ask)
+    assert refused.value.code() == grpc.StatusCode.UNIMPLEMENTED

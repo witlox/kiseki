@@ -1,7 +1,7 @@
 --- a/crates/kiseki-server/src/cluster_control/state_machine.rs
 +++ b/crates/kiseki-server/src/cluster_control/state_machine.rs
-@@ -2081,7 +2081,7 @@
-         {
+@@ -2114,7 +2114,7 @@
+         if let Some(ns) = by_name.or_else(|| old().map(|(_, ns)| ns)) {
              return Some(ns.tenant_id);
          }
 -        (id == bootstrap_namespace().0).then_some(BOOTSTRAP_NAMESPACE.1)

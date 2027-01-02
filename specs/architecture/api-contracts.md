@@ -18,7 +18,6 @@ ADR-027). gRPC is used for inter-process and network boundaries.
 | Service | Provider | Consumer | Transport |
 |---|---|---|---|
 | `ControlService` | Rust control plane (kiseki-control) | Rust server, CLI | Management network |
-| `AuditExportService` | Rust control plane | Tenant SIEM | Tenant VLAN |
 | `KeyManagerService` | Rust keyserver (kiseki-keymanager) | Rust server | Internal network |
 | `DiscoveryService` | Rust server | Rust client | Data fabric |
 | `WorkflowAdvisoryService` | Rust server (kiseki-advisory) | Rust client (and any tenant-authorized caller) | Data fabric (separate listener, ADR-021 §1) |
@@ -94,11 +93,11 @@ that carries them is `LogCommandSet` in `data-models/log.rs`.
 | Local | `DeriveSystemDek(chunk_id, epoch) → dek` | kiseki-server (local HKDF, no RPC) | ADR-003, ADV-ARCH-01 |
 | Command | `RotateSystemKey() → new_epoch` | Admin | key-management.feature#SystemKEKRotation |
 | Command | `RetireSystemKeys(up_to, reason) → id`, `CancelRetirement(id, reason)` | Admin | key-management.feature, the scenarios on a retired system key (#365) |
-| Command | `RotateTenantKey(tenant) → new_epoch` | Tenant Admin | key-management.feature#EpochRotation |
+| Command | `RotateTenantKey(tenant) → new_epoch`: no RPC, not built | Tenant Admin | key-management.feature#EpochRotation |
 | Command | `CryptoShred(tenant) → result` | Tenant Admin | key-management.feature#CryptoShred |
-| Command | `FullReEncrypt(tenant, reason)` | Tenant Admin | key-management.feature#FullReEncrypt |
+| Command | `FullReEncrypt(tenant, reason)`: no RPC, not built | Tenant Admin | key-management.feature#FullReEncrypt |
 | Query | `FetchTenantKek(tenant, epoch) → kek` | Gateway, Client, View | key-management.feature#TenantKEKWrap |
-| Query | `CheckKmsHealth(tenant) → bool` | Monitor | key-management.feature#KMSConnectivity |
+| Query | `CheckKmsHealth(tenant) → bool`: no RPC, not built | Monitor | key-management.feature#KMSConnectivity |
 | Query | `KeyManagerHealth() → state` | Admin | key-management.feature |
 | Event | `KeyRotated(scope, old, new)` | → Audit | key-management.feature#AllEventsAudited |
 | Event | `CryptoShredComplete(tenant, result)` | → Audit, Chunk, View | key-management.feature#CryptoShred |
@@ -170,10 +169,16 @@ hooks, and key rotation.
 
 | Type | Operation | Caller | Spec reference |
 |---|---|---|---|
-| Command | `CreateOrg / CreateProject / CreateWorkload` | Admin | control-plane.feature#TenantLifecycle |
+| Command | `CreateOrganization(name, tags)` | Cluster Admin | control-plane.feature "Organizations", ADR-025 (2027-01-02) |
+| Query | `ListOrganizations`, `GetOrganization(tenant)` | Cluster Admin; a tenant admin its own only | ADR-025 |
+| Command | `CreateProject / CreateWorkload` | as above, then `UNIMPLEMENTED` | not built: nothing names one (G53, G62) |
 | Command | `SetComplianceTags / SetQuota` | Admin | control-plane.feature#ComplianceTags |
-| Command | `RequestAccess / ApproveAccess / DenyAccess` | Admin | control-plane.feature#IAM |
-| Command | `CreateNamespace(ns, initial_shards?)` | Tenant Admin | control-plane.feature#NamespaceMgmt, ADR-033 |
+| Command | `RequestAccess` | Cluster Admin | control-plane.feature "Organizations", I-T4 |
+| Command | `ApproveAccess / DenyAccess` | the Tenant Admin who is asked | I-T4 |
+| Query | `ListAccessRequests` | Cluster Admin: its own; Tenant Admin: those to its tenant | I-T4 |
+| Query | `ListRetentionHolds` | Cluster Admin | I-C2b |
+| Query | `ListNamespaces(tenant, access_request?)` | Tenant Admin; Cluster Admin with its own approved request, recorded first | multi-node-raft.feature, I-T4, I-A7 |
+| Command | `MakeBucket(name, bounds)`, or a first touch | Tenant Admin | ADR-033 |
 | Query | `GetNamespaceShardMap(ns) → NamespaceShardMap` | Gateway, Client (tenant-authorized — ADV-033-9) | ADR-033 (I-L15) |
 | Command | `DrainNode(node_id)` | Cluster Admin | multi-node-raft.feature#DrainNode, ADR-035 |
 | Command | `CancelDrain(node_id)` | Cluster Admin | multi-node-raft.feature#DrainCancel, ADR-035 |
@@ -193,7 +198,8 @@ hooks, and key rotation.
 `RecordSplit` and `AbandonSplit` (exactly what is prepared; ADR-033 §3a),
 `PrepareMerge` (two adjacent shards), `RecordMerge` and `AbandonMerge`
 (exactly what is prepared; ADR-034 §2a),
-`UpsertNodeInventory`, `SetPlacementPolicy`, `SetWorkloadParams`. Apply
+`UpsertNodeInventory`, `SetPlacementPolicy`, `SetWorkloadParams`,
+`CreateOrganization` (at the leader only, never forwarded). Apply
 reads no clock: any timestamp is carried in the command.
 
 ### Storage Admin context (Rust server, gRPC — ADR-025)

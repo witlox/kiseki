@@ -1,10 +1,20 @@
 //! `kiseki-keyserver` — a member of the system key manager's Raft group
 //! (ADR-007). See [`kiseki_keymanager::keyserver`] for configuration.
 
+use kiseki_common::profile::Profile;
 use kiseki_keymanager::keyserver::{run, KeyserverConfig};
 
+fn main() -> std::process::ExitCode {
+    // I-O7, before anything else: a file on this process's memory that is opened now can be read
+    // later on. If this fails, the watch says so.
+    if Profile::from_env().is_ok_and(|profile| profile != Profile::Dev) {
+        let _ = kiseki_crypto::onlookers::shut_out();
+    }
+    serve()
+}
+
 #[tokio::main]
-async fn main() -> std::process::ExitCode {
+async fn serve() -> std::process::ExitCode {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()

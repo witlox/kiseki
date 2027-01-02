@@ -5,7 +5,6 @@
 use std::sync::Arc;
 
 use kiseki_common::ids::{CompositionId, NamespaceId};
-use kiseki_common::tenancy::{ComplianceTag, DedupPolicy, Quota};
 use kiseki_proto::v1::control_service_server::ControlService;
 use kiseki_proto::v1::{self as pb};
 use tonic::{Request, Response, Status};
@@ -16,23 +15,22 @@ use crate::federation::{FederationRegistry, Peer};
 use crate::flavor;
 use crate::iam;
 use crate::maintenance::ClusterMaintenance;
-use crate::namespace::{Namespace, NamespaceStore};
 use crate::retention::RetentionStore;
-use crate::tenant::{Organization, Project, TenantStore, Workload};
+
+/// How long the id of a retention hold may be.
+const MAX_HOLD_ID_BYTES: usize = 128;
 
 /// gRPC handler wrapping the control-plane stores.
 pub struct ControlGrpc {
-    tenants: Arc<TenantStore>,
-    namespaces: Arc<NamespaceStore>,
     retention: RetentionStore,
     federation: Arc<FederationRegistry>,
     maintenance: Option<Arc<dyn ClusterMaintenance>>,
     /// I-T4: cluster-wide where the node has a control plane.
-    access_requests: Arc<dyn iam::AccessRequestRegistry>,
+    pub(super) access_requests: Arc<dyn iam::AccessRequestRegistry>,
     /// D28e: where holds are recorded durably. `None` refuses holds.
     hold_registry: Option<Arc<dyn crate::retention::RetentionHoldRegistry>>,
-    /// I-K9: where an organisation's tags bind every node. `None` refuses them.
-    tenant_tags: Option<Arc<dyn crate::tenant::TenantTagRegistry>>,
+    /// ADR-025: where organizations are kept. `None` refuses to make or show one.
+    pub(super) organizations: Option<Arc<dyn crate::organizations::Organizations>>,
     /// ADR-058: where S3 access keys are recorded. `None` refuses them.
     access_keys: Option<Arc<dyn crate::access_keys::AccessKeyRegistry>>,
     /// ADR-059 D1: the objects that no name leads to. `None` refuses.
@@ -67,28 +65,16 @@ pub struct ControlGrpc {
 }
 
 impl ControlGrpc {
-    /// Create a new gRPC handler with a freshly-constructed namespace store.
+    /// One that keeps nothing in the control plane, until it is told where.
     #[must_use]
-    pub fn new(tenants: Arc<TenantStore>) -> Self {
-        Self::with_namespaces(tenants, Arc::new(NamespaceStore::new()))
-    }
-
-    /// Create a new gRPC handler sharing an existing namespace store.
-    ///
-    /// The admin web UI clones the same `Arc<NamespaceStore>` so the
-    /// Tenants dashboard tab and `kiseki-client namespaces list` see
-    /// the same data that `CreateNamespace` writes go to.
-    #[must_use]
-    pub fn with_namespaces(tenants: Arc<TenantStore>, namespaces: Arc<NamespaceStore>) -> Self {
+    pub fn new() -> Self {
         Self {
-            tenants,
-            namespaces,
             retention: RetentionStore::new(),
             federation: Arc::new(FederationRegistry::new()),
             maintenance: None,
             access_requests: Arc::new(iam::LocalAccessRequests::default()),
             hold_registry: None,
-            tenant_tags: None,
+            organizations: None,
             access_keys: None,
             unnamed: None,
             rights: None,
@@ -119,10 +105,13 @@ impl ControlGrpc {
         self
     }
 
-    /// I-K9: record organisations' tags in `registry` (the control-plane Raft).
+    /// ADR-025: keep organizations in `kept` (the control-plane Raft).
     #[must_use]
-    pub fn with_tenant_tags(mut self, registry: Arc<dyn crate::tenant::TenantTagRegistry>) -> Self {
-        self.tenant_tags = Some(registry);
+    pub fn with_organizations(
+        mut self,
+        kept: Arc<dyn crate::organizations::Organizations>,
+    ) -> Self {
+        self.organizations = Some(kept);
         self
     }
 
@@ -296,6 +285,12 @@ impl ControlGrpc {
     }
 }
 
+impl Default for ControlGrpc {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl ControlGrpc {
     /// The recorder an audited action needs, or `FAILED_PRECONDITION`: an
     /// action that could not be recorded is not taken (ADR-057 §3).
@@ -351,19 +346,19 @@ impl ControlGrpc {
     /// answered, is refused unrecorded: nothing is attempted.
     async fn answer_access(
         &self,
-        role: super::authz::CallerRole,
+        tenant: kiseki_common::ids::OrgId,
         actor: String,
         request_id: String,
         approve: bool,
         reason: String,
     ) -> Result<(), Status> {
-        let ar = self
-            .access_requests
-            .get(&request_id)
-            .await
-            .ok_or_else(|| Status::not_found("access request not found"))?;
-        // I-T4: only the target tenant answers; never the cluster admin.
-        super::authz::check_tenant(role, &ar.tenant_id)?;
+        // It may have been asked at another node a moment ago.
+        self.access_requests.caught_up().await?;
+        let known = self.access_requests.get(&request_id).await;
+        // Whether another tenant has been asked is not said (I-T1).
+        let ar = known
+            .filter(|ar| org_id_of(&ar.tenant_id) == Some(tenant))
+            .ok_or_else(|| Status::not_found("the tenant has no such access request"))?;
         // The same answer again goes ahead and is recorded: the first reply may
         // have been lost, and its record left unconfirmed.
         if ar.status != iam::RequestStatus::Pending && !ar.answered(approve) {
@@ -375,7 +370,7 @@ impl ControlGrpc {
         let recorder = Arc::clone(self.require_audit("access answer")?);
         let action = ControlAuditAction::AnswerAccess {
             request_id: request_id.clone(),
-            tenant: org_id_of(&ar.tenant_id),
+            tenant: Some(tenant),
             requester: ar.requester_id,
             approve,
             reason,
@@ -385,28 +380,6 @@ impl ControlGrpc {
             requests.answer(&request_id, approve).await
         })
         .await
-    }
-}
-
-/// The organization an id names, for attributing a record; `None` if it is
-/// not one.
-impl ControlGrpc {
-    /// The tenant whose data a hold's scope is, in whose trail its record
-    /// goes: as the shard map says, else as this node's own namespaces do.
-    async fn hold_owner(
-        &self,
-        registry: &dyn crate::retention::RetentionHoldRegistry,
-        scope: &crate::retention::DurableHoldScope,
-    ) -> Option<kiseki_common::ids::OrgId> {
-        if let Some(tenant) = registry.hold_tenant(scope).await {
-            return Some(tenant);
-        }
-        match scope {
-            crate::retention::DurableHoldScope::Namespace(ns) => {
-                org_id_of(&self.namespaces.get(ns).ok()?.org_id)
-            }
-            crate::retention::DurableHoldScope::Org(org) => Some(*org),
-        }
     }
 }
 
@@ -434,6 +407,15 @@ pub(super) fn org_id_of(id: &str) -> Option<kiseki_common::ids::OrgId> {
         .map(kiseki_common::ids::OrgId)
 }
 
+/// The id of the namespace that a cluster admin names. What a tenant calls its bucket is not for
+/// the audit trail, nor for the cluster's other admins (`I-L7`).
+fn id_of(named: &str) -> Result<String, Status> {
+    if named.is_empty() {
+        return Err(Status::invalid_argument("namespace_id required"));
+    }
+    Ok(NamespaceId::named(named).0.to_string())
+}
+
 /// What an access request asks for, checked. The tenant is the one that is
 /// asked and whose trail records it, so the scope must be its own.
 fn asked_access(
@@ -445,7 +427,7 @@ fn asked_access(
     };
     let (scope, target) = match &req.scope {
         Some(pb::access_request::Scope::Namespace(ns)) => {
-            (iam::AccessScope::Namespace, ns.value.clone())
+            (iam::AccessScope::Namespace, id_of(&ns.value)?)
         }
         Some(pb::access_request::Scope::Org(org)) if org_id_of(&org.value) != Some(tenant) => {
             return Err(Status::invalid_argument(
@@ -457,8 +439,13 @@ fn asked_access(
     };
     // Unstated: read-only, for a day.
     let level = match req.access_level() {
-        pb::AccessLevel::ReadWrite => iam::AccessLevel::ReadWrite,
         pb::AccessLevel::ReadOnly | pb::AccessLevel::Unspecified => iam::AccessLevel::ReadOnly,
+        // The tenant would approve what does not exist, and later it might.
+        pb::AccessLevel::ReadWrite => {
+            return Err(Status::unimplemented(
+                "an approval opens reading only; nothing was asked",
+            ));
+        }
     };
     let hours = match req.duration_hours {
         0 => 24,
@@ -470,16 +457,8 @@ fn asked_access(
         }
         h => h,
     };
-    // As `check_tenant` compares it.
+    // In the one spelling by which it is compared.
     Ok((tenant.0.to_string(), scope, target, level, hours))
-}
-
-/// The policy something is created with, in words.
-fn policy_text(tags: &[ComplianceTag], q: &Quota) -> String {
-    format!(
-        "compliance tags {tags:?}, quota {} bytes / {} iops / {} metadata ops",
-        q.capacity_bytes, q.iops, q.metadata_ops_per_sec
-    )
 }
 
 /// Who asked: the certificate identity the TLS interceptor read, or a
@@ -494,57 +473,9 @@ fn to_status(e: &ControlError) -> Status {
     match e {
         ControlError::AlreadyExists(msg) => Status::already_exists(msg.clone()),
         ControlError::NotFound(msg) => Status::not_found(msg.clone()),
-        ControlError::QuotaExceeded(msg) | ControlError::Rejected(msg) => {
-            Status::failed_precondition(msg.clone())
-        }
+        ControlError::Rejected(msg) => Status::failed_precondition(msg.clone()),
         ControlError::NotPermitted(msg) => Status::permission_denied(msg.clone()),
     }
-}
-
-fn proto_tags(tags: &[i32]) -> Result<Vec<ComplianceTag>, Status> {
-    tags.iter()
-        .map(|&t| match t {
-            1 => Ok(ComplianceTag::Hipaa),
-            2 => Ok(ComplianceTag::Gdpr),
-            3 => Ok(ComplianceTag::RevFadp),
-            4 => Ok(ComplianceTag::SwissResidency),
-            // Dropped, it would leave the caller believing that it applies.
-            _ => Err(Status::invalid_argument(format!(
-                "unknown compliance tag {t}; nothing was created"
-            ))),
-        })
-        .collect()
-}
-
-/// The inverse of [`proto_tags`].
-fn tag_numbers(tags: &[ComplianceTag]) -> Vec<i32> {
-    let known = tags.iter().filter_map(|tag| match tag {
-        ComplianceTag::Hipaa => Some(1),
-        ComplianceTag::Gdpr => Some(2),
-        ComplianceTag::RevFadp => Some(3),
-        ComplianceTag::SwissResidency => Some(4),
-        // The API takes none of these.
-        ComplianceTag::Custom(_) => None,
-    });
-    known.collect()
-}
-
-/// None but an empty one: nothing enforces a quota that a project or workload is created with
-/// (`theorem-gaps.md` G62), and a tenant's is set with `SetQuota`. One that is taken here would
-/// be believed.
-#[allow(clippy::result_large_err)] // As every answer here.
-fn proto_quota(q: Option<&pb::Quota>) -> Result<Quota, Status> {
-    let limits = |q: &pb::Quota| [q.capacity_bytes, q.iops, q.metadata_ops_per_sec];
-    if q.is_some_and(|q| limits(q).into_iter().flatten().any(|limit| limit != 0)) {
-        return Err(Status::unimplemented(
-            "nothing is created with a quota; a tenant's is set with SetQuota",
-        ));
-    }
-    Ok(Quota {
-        capacity_bytes: 0,
-        iops: 0,
-        metadata_ops_per_sec: 0,
-    })
 }
 
 #[tonic::async_trait]
@@ -554,43 +485,7 @@ impl ControlService for ControlGrpc {
         request: Request<pb::CreateOrganizationRequest>,
     ) -> Result<Response<pb::CreateOrganizationResponse>, Status> {
         let _s = kiseki_tracing::span("ControlService.CreateOrganization");
-        super::authz::require_admin(&request)?;
-        let actor = control_actor(&request);
-        let req = request.into_inner();
-        let id = uuid::Uuid::new_v4().to_string();
-        let org = Organization {
-            id: id.clone(),
-            name: req.name,
-            compliance_tags: proto_tags(&req.compliance_tags)?,
-            dedup_policy: DedupPolicy::CrossTenant,
-            quota: proto_quota(req.quota.as_ref())?,
-        };
-        let action = ControlAuditAction::CreateTenancy {
-            rpc: "CreateOrganization",
-            id: id.clone(),
-            tenant: org_id_of(&id),
-            policy: policy_text(&org.compliance_tags, &org.quota),
-        };
-        let tenants = Arc::clone(&self.tenants);
-        let recorder = Arc::clone(self.require_audit("organization")?);
-        let registry = self.tenant_tags.clone();
-        audited(recorder, actor, action, move || async move {
-            // First, so that no organisation exists without its tags.
-            if !org.compliance_tags.is_empty() {
-                let (Some(registry), Some(id)) = (registry, org_id_of(&org.id)) else {
-                    return Err(Status::failed_precondition(
-                        "CreateOrganization: this node has no control plane to keep \
-                         compliance tags in; nothing was created",
-                    ));
-                };
-                registry.record_tags(id, &org.compliance_tags).await?;
-            }
-            tenants.create_org(org).map_err(|e| to_status(&e))
-        })
-        .await?;
-        Ok(Response::new(pb::CreateOrganizationResponse {
-            org_id: Some(pb::OrgId { value: id }),
-        }))
+        self.make_organization(request).await
     }
 
     async fn create_project(
@@ -598,48 +493,7 @@ impl ControlService for ControlGrpc {
         request: Request<pb::CreateProjectRequest>,
     ) -> Result<Response<pb::CreateProjectResponse>, Status> {
         let _s = kiseki_tracing::span("ControlService.CreateProject");
-        let org = request
-            .get_ref()
-            .org_id
-            .as_ref()
-            .map_or("", |o| o.value.as_str());
-        super::authz::require_admin_or_tenant(&request, org)?;
-        let actor = control_actor(&request);
-        let req = request.into_inner();
-        // No request names a project yet, so its tags would bind nothing.
-        if !req.compliance_tags.is_empty() {
-            return Err(Status::unimplemented(
-                "CreateProject: compliance tags of a project are not enforced yet; tag the \
-                 organisation or the namespace. Nothing was created",
-            ));
-        }
-        let org_id = req
-            .org_id
-            .as_ref()
-            .map(|o| o.value.clone())
-            .unwrap_or_default();
-        let id = uuid::Uuid::new_v4().to_string();
-        let proj = Project {
-            id: id.clone(),
-            org_id,
-            name: req.name,
-            compliance_tags: Vec::new(),
-            quota: proto_quota(req.quota.as_ref())?,
-        };
-        let action = ControlAuditAction::CreateTenancy {
-            rpc: "CreateProject",
-            id: id.clone(),
-            tenant: org_id_of(&proj.org_id),
-            policy: policy_text(&proj.compliance_tags, &proj.quota),
-        };
-        let tenants = Arc::clone(&self.tenants);
-        self.recorded("project", actor, action, move || {
-            tenants.create_project(proj)
-        })
-        .await?;
-        Ok(Response::new(pb::CreateProjectResponse {
-            project_id: Some(pb::ProjectId { value: id }),
-        }))
+        Err(Self::not_built(&request, request.get_ref().org_id.as_ref()))
     }
 
     async fn create_workload(
@@ -647,46 +501,7 @@ impl ControlService for ControlGrpc {
         request: Request<pb::CreateWorkloadRequest>,
     ) -> Result<Response<pb::CreateWorkloadResponse>, Status> {
         let _s = kiseki_tracing::span("ControlService.CreateWorkload");
-        let org = request
-            .get_ref()
-            .org_id
-            .as_ref()
-            .map_or("", |o| o.value.as_str());
-        super::authz::require_admin_or_tenant(&request, org)?;
-        let actor = control_actor(&request);
-        let req = request.into_inner();
-        let org_id = req
-            .org_id
-            .as_ref()
-            .map(|o| o.value.clone())
-            .unwrap_or_default();
-        let project_id = req
-            .project_id
-            .as_ref()
-            .map(|p| p.value.clone())
-            .unwrap_or_default();
-        let id = uuid::Uuid::new_v4().to_string();
-        let wl = Workload {
-            id: id.clone(),
-            org_id,
-            project_id,
-            name: req.name,
-            quota: proto_quota(req.quota.as_ref())?,
-        };
-        let action = ControlAuditAction::CreateTenancy {
-            rpc: "CreateWorkload",
-            id: id.clone(),
-            tenant: org_id_of(&wl.org_id),
-            policy: policy_text(&[], &wl.quota),
-        };
-        let tenants = Arc::clone(&self.tenants);
-        self.recorded("workload", actor, action, move || {
-            tenants.create_workload(wl)
-        })
-        .await?;
-        Ok(Response::new(pb::CreateWorkloadResponse {
-            workload_id: Some(pb::WorkloadId { value: id }),
-        }))
+        Err(Self::not_built(&request, request.get_ref().org_id.as_ref()))
     }
 
     async fn get_organization(
@@ -694,95 +509,31 @@ impl ControlService for ControlGrpc {
         request: Request<pb::GetOrganizationRequest>,
     ) -> Result<Response<pb::Organization>, Status> {
         let _s = kiseki_tracing::span("ControlService.GetOrganization");
-        let org = request
-            .get_ref()
-            .org_id
-            .as_ref()
-            .map_or("", |o| o.value.as_str());
-        super::authz::require_admin_or_tenant(&request, org)?;
-        let req = request.into_inner();
-        let org_id = req.org_id.as_ref().map_or("", |o| o.value.as_str());
-        let org = self.tenants.get_org(org_id).map_err(|e| to_status(&e))?;
-        Ok(Response::new(pb::Organization {
-            org_id: Some(pb::OrgId { value: org.id }),
-            name: org.name,
-            compliance_tags: tag_numbers(&org.compliance_tags),
-            quota: None,
-            usage: None,
-            created_at: None,
-            dedup_policy: 0,
-        }))
+        self.organization(request).await
     }
 
     async fn list_organizations(
         &self,
-        _request: Request<pb::ListOrganizationsRequest>,
+        request: Request<pb::ListOrganizationsRequest>,
     ) -> Result<Response<pb::ListOrganizationsResponse>, Status> {
         let _s = kiseki_tracing::span("ControlService.ListOrganizations");
-        super::authz::require_admin(&_request)?;
-        let orgs = self.tenants.list_orgs();
-        let proto_orgs: Vec<pb::Organization> = orgs
-            .into_iter()
-            .map(|o| pb::Organization {
-                org_id: Some(pb::OrgId { value: o.id }),
-                name: o.name,
-                compliance_tags: tag_numbers(&o.compliance_tags),
-                dedup_policy: 0,
-                quota: None,
-                usage: None,
-                created_at: None,
-            })
-            .collect();
-        Ok(Response::new(pb::ListOrganizationsResponse {
-            organizations: proto_orgs,
-        }))
+        self.organizations(&request).await
     }
 
-    async fn create_namespace(
+    async fn list_namespaces(
         &self,
-        request: Request<pb::CreateNamespaceRequest>,
-    ) -> Result<Response<pb::CreateNamespaceResponse>, Status> {
-        let _s = kiseki_tracing::span("ControlService.CreateNamespace");
-        let org = request
-            .get_ref()
-            .org_id
-            .as_ref()
-            .map_or("", |o| o.value.as_str());
-        super::authz::require_admin_or_tenant(&request, org)?;
-        let actor = control_actor(&request);
-        let req = request.into_inner();
-        let org_id = req
-            .org_id
-            .as_ref()
-            .map(|o| o.value.clone())
-            .unwrap_or_default();
-        let id = uuid::Uuid::new_v4().to_string();
-        let action = ControlAuditAction::CreateTenancy {
-            rpc: "CreateNamespace",
-            id: id.clone(),
-            tenant: org_id_of(&org_id),
-            policy: "no compliance tags".into(),
-        };
-        let ns = Namespace {
-            id: id.clone(),
-            org_id,
-            project_id: String::new(),
-            shard_id: String::new(),
-            compliance_tags: vec![],
-            read_only: false,
-        };
-        // Maintenance mode refuses here: the refusal is the recorded outcome.
-        let namespaces = Arc::clone(&self.namespaces);
-        self.recorded("namespace", actor, action, move || namespaces.create(ns))
-            .await?;
-        // Retrieve to get auto-assigned shard_id.
-        let created = self.namespaces.get(&id).map_err(|e| to_status(&e))?;
-        Ok(Response::new(pb::CreateNamespaceResponse {
-            namespace_id: Some(pb::NamespaceId { value: id }),
-            shard_id: Some(pb::ShardId {
-                value: created.shard_id,
-            }),
-        }))
+        request: Request<pb::ListNamespacesRequest>,
+    ) -> Result<Response<pb::ListNamespacesResponse>, Status> {
+        let _s = kiseki_tracing::span("ControlService.ListNamespaces");
+        self.namespaces_of(request).await
+    }
+
+    async fn list_access_requests(
+        &self,
+        request: Request<pb::ListAccessRequestsRequest>,
+    ) -> Result<Response<pb::ListAccessRequestsResponse>, Status> {
+        let _s = kiseki_tracing::span("ControlService.ListAccessRequests");
+        self.known_access_requests(&request).await
     }
 
     async fn request_access(
@@ -835,10 +586,11 @@ impl ControlService for ControlGrpc {
         request: Request<pb::ApproveAccessRequest>,
     ) -> Result<Response<pb::ApproveAccessResponse>, Status> {
         let _s = kiseki_tracing::span("ControlService.ApproveAccess");
-        let role = super::authz::extract_role(&request);
+        // I-T4: only the tenant that is asked answers, never the cluster admin.
+        let tenant = super::authz::require_tenant_admin(&request)?;
         let actor = control_actor(&request);
         self.answer_access(
-            role,
+            tenant,
             actor,
             request.into_inner().request_id,
             true,
@@ -853,10 +605,10 @@ impl ControlService for ControlGrpc {
         request: Request<pb::DenyAccessRequest>,
     ) -> Result<Response<pb::DenyAccessResponse>, Status> {
         let _s = kiseki_tracing::span("ControlService.DenyAccess");
-        let role = super::authz::extract_role(&request);
+        let tenant = super::authz::require_tenant_admin(&request)?;
         let actor = control_actor(&request);
         let req = request.into_inner();
-        self.answer_access(role, actor, req.request_id, false, req.reason)
+        self.answer_access(tenant, actor, req.request_id, false, req.reason)
             .await?;
         Ok(Response::new(pb::DenyAccessResponse {}))
     }
@@ -910,6 +662,12 @@ impl ControlService for ControlGrpc {
         if req.hold_id.is_empty() {
             return Err(Status::invalid_argument("hold_id required"));
         }
+        // All of them have to fit into one answer.
+        if req.hold_id.len() > MAX_HOLD_ID_BYTES {
+            return Err(Status::invalid_argument(format!(
+                "hold_id has {MAX_HOLD_ID_BYTES} bytes at most"
+            )));
+        }
         let scope = match req.scope {
             None => return Err(Status::invalid_argument("scope required")),
             Some(pb::set_retention_hold_request::Scope::OrgId(o)) => {
@@ -918,10 +676,7 @@ impl ControlService for ControlGrpc {
                 crate::retention::DurableHoldScope::Org(kiseki_common::ids::OrgId(id))
             }
             Some(pb::set_retention_hold_request::Scope::NamespaceId(n)) => {
-                if n.value.is_empty() {
-                    return Err(Status::invalid_argument("namespace_id required"));
-                }
-                crate::retention::DurableHoldScope::Namespace(n.value)
+                crate::retention::DurableHoldScope::Namespace(id_of(&n.value)?)
             }
         };
         // ADR-009 §4: the audit log's segments are freed whatever holds there are, so one on
@@ -952,7 +707,7 @@ impl ControlService for ControlGrpc {
         };
         // I-A7, route (a): recorded before the hold is set.
         let action = ControlAuditAction::SetRetentionHold {
-            tenant: self.hold_owner(&**registry, &hold.scope).await,
+            tenant: registry.hold_tenant(&hold.scope).await,
             hold: hold.clone(),
         };
         let registry = Arc::clone(registry);
@@ -976,7 +731,7 @@ impl ControlService for ControlGrpc {
             // I-A7, route (a): recorded before the hold is released.
             let scope = registry.hold_scope(&req.hold_id).await;
             let tenant = match &scope {
-                Some(s) => self.hold_owner(&**registry, s).await,
+                Some(s) => registry.hold_tenant(s).await,
                 None => None,
             };
             let action = ControlAuditAction::ReleaseRetentionHold {
@@ -995,6 +750,38 @@ impl ControlService for ControlGrpc {
                 .map_err(|e| to_status(&e))?;
         }
         Ok(Response::new(pb::ReleaseRetentionHoldResponse {}))
+    }
+
+    async fn list_retention_holds(
+        &self,
+        request: Request<pb::ListRetentionHoldsRequest>,
+    ) -> Result<Response<pb::ListRetentionHoldsResponse>, Status> {
+        let _s = kiseki_tracing::span("ControlService.ListRetentionHolds");
+        super::authz::require_admin(&request)?;
+        let Some(registry) = self.hold_registry.as_ref() else {
+            return Err(Status::failed_precondition(
+                "a server without a control-plane group keeps no retention holds",
+            ));
+        };
+        let holds = registry.holds().await?.into_iter().map(|hold| {
+            use crate::retention::DurableHoldScope;
+            use pb::known_retention_hold::Scope;
+            let (hold_id, set_ms) = hold.set.unwrap_or_default();
+            let scope = match hold.scope {
+                DurableHoldScope::Org(org) => Scope::OrgId(pb::OrgId {
+                    value: org.0.to_string(),
+                }),
+                DurableHoldScope::Namespace(named) => Scope::Namespace(named),
+            };
+            pb::KnownRetentionHold {
+                hold_id,
+                scope: Some(scope),
+                set_ms,
+            }
+        });
+        Ok(Response::new(pb::ListRetentionHoldsResponse {
+            holds: holds.collect(),
+        }))
     }
 
     async fn create_access_key(
@@ -1675,6 +1462,20 @@ mod retention_hold_tests {
             self.released.lock().unwrap().push(hold_id.to_owned());
             Ok(())
         }
+        async fn holds(&self) -> Result<Vec<crate::retention::KnownHold>, Status> {
+            use crate::retention::{DurableHoldScope, KnownHold};
+            let org = DurableHoldScope::Org(kiseki_common::ids::OrgId(uuid::Uuid::from_u128(7)));
+            Ok(vec![
+                KnownHold {
+                    set: Some(("litigation-1".into(), 5)),
+                    scope: DurableHoldScope::Namespace("trials".into()),
+                },
+                KnownHold {
+                    set: None,
+                    scope: org,
+                },
+            ])
+        }
     }
 
     pub(super) struct NoAudit;
@@ -1697,7 +1498,7 @@ mod retention_hold_tests {
     async fn a_retention_hold_is_recorded_in_the_durable_registry() {
         let rec = Arc::new(Recorder::default());
         let svc =
-            ControlGrpc::new(Arc::new(TenantStore::new()))
+            ControlGrpc::new()
                 .with_hold_registry(
                     Arc::clone(&rec) as Arc<dyn crate::retention::RetentionHoldRegistry>
                 )
@@ -1718,7 +1519,9 @@ mod retention_hold_tests {
             *rec.set.lock().unwrap(),
             vec![crate::retention::DurableHold {
                 hold_id: "litigation-1".to_owned(),
-                scope: crate::retention::DurableHoldScope::Namespace("trials".to_owned()),
+                scope: crate::retention::DurableHoldScope::Namespace(
+                    NamespaceId::named("trials").0.to_string()
+                ),
                 ttl_seconds: 30,
                 reason: "case 7".to_owned(),
             }]
@@ -1734,6 +1537,47 @@ mod retention_hold_tests {
         );
     }
 
+    /// A cluster admin sees which were set, and which a tag makes. Nobody else sees any.
+    #[tokio::test]
+    async fn a_cluster_admin_sees_what_is_held() {
+        use super::super::authz::{AuthenticatedRole, CallerRole};
+        use pb::known_retention_hold::Scope;
+        let ask = || Request::new(pb::ListRetentionHoldsRequest {});
+        let alone = ControlGrpc::new().list_retention_holds(admin(ask())).await;
+        assert_eq!(
+            alone.unwrap_err().code(),
+            tonic::Code::FailedPrecondition,
+            "no list is not an empty one"
+        );
+        let svc = ControlGrpc::new().with_hold_registry(Arc::new(Recorder::default()));
+        let shown = svc.list_retention_holds(admin(ask())).await.unwrap();
+        let shown: Vec<_> = shown.into_inner().holds;
+        let value = uuid::Uuid::from_u128(7).to_string();
+        let org = pb::OrgId { value };
+        let want = [
+            ("litigation-1", 5, Scope::Namespace("trials".into())),
+            ("", 0, Scope::OrgId(org)),
+        ];
+        let want = want.map(|(id, set_ms, scope)| pb::KnownRetentionHold {
+            hold_id: id.into(),
+            scope: Some(scope),
+            set_ms,
+        });
+        assert_eq!(shown, want);
+        let tenant = kiseki_common::ids::OrgId(uuid::Uuid::from_u128(7));
+        for role in [
+            CallerRole::Tenant(tenant),
+            CallerRole::AuditReceiver(tenant),
+            CallerRole::Sre,
+            CallerRole::Unknown,
+        ] {
+            let mut ask = ask();
+            ask.extensions_mut().insert(AuthenticatedRole(role));
+            let refused = svc.list_retention_holds(ask).await.unwrap_err();
+            assert_eq!(refused.code(), tonic::Code::PermissionDenied, "{role:?}");
+        }
+    }
+
     /// @lemma I-C2b. The segments of the audit log are freed under any hold (ADR-009 §4), so
     /// nobody may believe that one keeps them.
     #[tokio::test]
@@ -1741,7 +1585,7 @@ mod retention_hold_tests {
         use pb::set_retention_hold_request::Scope;
         let rec = Arc::new(Recorder::default());
         let registry = Arc::clone(&rec) as Arc<dyn crate::retention::RetentionHoldRegistry>;
-        let svc = ControlGrpc::new(Arc::new(TenantStore::new()))
+        let svc = ControlGrpc::new()
             .with_hold_registry(registry)
             .with_audit_recorder(Arc::new(NoAudit));
         let own = uuid::Uuid::max();
@@ -1753,9 +1597,12 @@ mod retention_hold_tests {
             namespace(own.to_string()),
             namespace(own.simple().to_string().to_uppercase()),
         ];
-        for scope in scopes {
+        let cases = scopes.map(|scope| ("h".to_owned(), scope)).into_iter();
+        let other = uuid::Uuid::from_u128(7).to_string();
+        let too_long = ("h".repeat(MAX_HOLD_ID_BYTES + 1), namespace(other));
+        for (hold_id, scope) in cases.chain([too_long]) {
             let hold = admin(Request::new(pb::SetRetentionHoldRequest {
-                hold_id: "h".to_owned(),
+                hold_id,
                 scope: Some(scope),
                 ttl_seconds: 0,
                 reason: String::new(),
@@ -1769,7 +1616,7 @@ mod retention_hold_tests {
     /// D28e: a hold the cluster cannot honour is refused, not accepted.
     #[tokio::test]
     async fn a_retention_hold_is_refused_without_a_durable_registry() {
-        let svc = ControlGrpc::new(Arc::new(TenantStore::new()));
+        let svc = ControlGrpc::new();
         let mut req = Request::new(pb::SetRetentionHoldRequest {
             hold_id: "litigation-1".to_owned(),
             scope: Some(pb::set_retention_hold_request::Scope::NamespaceId(
@@ -1871,16 +1718,22 @@ mod hold_audit_tests {
                 .push(format!("effect release {hold_id}"));
             Ok(())
         }
+        async fn holds(&self) -> Result<Vec<crate::retention::KnownHold>, Status> {
+            panic!("nobody asks here")
+        }
         async fn hold_scope(&self, hold_id: &str) -> Option<DurableHoldScope> {
             (hold_id == "lit-1").then(|| DurableHoldScope::Namespace("trials".into()))
         }
         async fn hold_tenant(&self, scope: &DurableHoldScope) -> Option<OrgId> {
-            matches!(scope, DurableHoldScope::Namespace(n) if n == "trials").then_some(TRIALS_OWNER)
+            // A hold from before may have its bucket.
+            let trials = NamespaceId::named("trials").0.to_string();
+            matches!(scope, DurableHoldScope::Namespace(n) if *n == trials || n == "trials")
+                .then_some(TRIALS_OWNER)
         }
     }
 
     fn svc(trail: &Arc<Trail>) -> ControlGrpc {
-        ControlGrpc::new(Arc::new(TenantStore::new()))
+        ControlGrpc::new()
             .with_hold_registry(Arc::clone(trail) as Arc<dyn RetentionHoldRegistry>)
             .with_audit_recorder(Arc::clone(trail) as Arc<dyn ControlAuditRecorder>)
     }
@@ -1943,48 +1796,6 @@ mod hold_audit_tests {
             .await
             .expect_err("no role");
         assert_ne!(err.code(), tonic::Code::Unimplemented, "{err:?}");
-    }
-
-    /// Nothing enforces the quota of a project or a workload (G62), so nothing is created with a quota that would be believed.
-    #[tokio::test]
-    async fn nothing_is_created_with_a_quota() {
-        let trail = Arc::new(Trail::default());
-        let s = svc(&trail);
-        let quota = |iops| {
-            Some(pb::Quota {
-                iops: Some(iops),
-                ..Default::default()
-            })
-        };
-        let of = pb::CreateOrganizationRequest {
-            quota: quota(1),
-            ..Default::default()
-        };
-        let org = s.create_organization(as_alice(Request::new(of))).await;
-        let of = pb::CreateProjectRequest {
-            quota: quota(1),
-            ..Default::default()
-        };
-        let project = s.create_project(as_alice(Request::new(of))).await;
-        let of = pb::CreateWorkloadRequest {
-            quota: quota(1),
-            ..Default::default()
-        };
-        let workload = s.create_workload(as_alice(Request::new(of))).await;
-        for refused in [org.err(), project.err(), workload.err()] {
-            let refused = refused.expect("taken");
-            assert_eq!(refused.code(), tonic::Code::Unimplemented, "{refused:?}");
-            assert!(refused.message().contains("quota"), "{refused:?}");
-        }
-        assert!(trail.log.lock().unwrap().is_empty());
-
-        let of = pb::CreateOrganizationRequest {
-            name: "none".into(),
-            quota: quota(0),
-            ..Default::default()
-        };
-        let org = s.create_organization(as_alice(Request::new(of))).await;
-        org.expect("an empty quota promises nothing");
     }
 
     #[tokio::test]
@@ -2082,38 +1893,12 @@ mod hold_audit_tests {
         );
     }
 
-    /// A namespace this service created is its org's, though no shard map
-    /// has it.
-    #[tokio::test]
-    async fn a_hold_on_a_control_service_namespace_is_its_orgs() {
-        let s = svc(&Arc::new(Trail::default()));
-        let org = OrgId(uuid::Uuid::from_u128(8));
-        s.namespaces
-            .create(crate::namespace::Namespace {
-                id: "lab".into(),
-                org_id: org.0.to_string(),
-                project_id: String::new(),
-                shard_id: String::new(),
-                compliance_tags: Vec::new(),
-                read_only: false,
-            })
-            .unwrap();
-        let owner = |ns: &str| DurableHoldScope::Namespace(ns.to_owned());
-        let registry = Trail::default();
-        assert_eq!(s.hold_owner(&registry, &owner("lab")).await, Some(org));
-        assert_eq!(
-            s.hold_owner(&registry, &owner("trials")).await,
-            Some(TRIALS_OWNER)
-        );
-        assert_eq!(s.hold_owner(&registry, &owner("nowhere")).await, None);
-    }
-
     /// ADR-057 §3: a hold that could not be recorded is not set, so a
     /// registry without a recorder refuses.
     #[tokio::test]
     async fn a_retention_hold_without_an_audit_recorder_is_refused() {
         let trail = Arc::new(Trail::default());
-        let s = ControlGrpc::new(Arc::new(TenantStore::new()))
+        let s = ControlGrpc::new()
             .with_hold_registry(Arc::clone(&trail) as Arc<dyn RetentionHoldRegistry>);
         let err = s.set_retention_hold(set_req()).await.expect_err("set");
         assert_eq!(err.code(), tonic::Code::FailedPrecondition, "{err}");
@@ -2137,8 +1922,7 @@ mod role_tests {
 
     /// Every action that must be recorded can be.
     fn recording() -> ControlGrpc {
-        ControlGrpc::new(Arc::new(TenantStore::new()))
-            .with_audit_recorder(Arc::new(super::retention_hold_tests::NoAudit))
+        ControlGrpc::new().with_audit_recorder(Arc::new(super::retention_hold_tests::NoAudit))
     }
 
     fn as_role<T>(role: CallerRole, body: T) -> Request<T> {
@@ -2151,95 +1935,63 @@ mod role_tests {
         matches!(r, Err(ref s) if s.code() == Code::PermissionDenied)
     }
 
-    /// Only the cluster admin creates a tenant or asks for access to one.
-    /// Each tenant provisions inside its own org only. Only the target
-    /// tenant answers an access request, never the cluster admin (I-T4).
-    /// An SRE does none of these.
+    /// Only the cluster admin asks for access to a tenant, and only that tenant answers,
+    /// never the cluster admin (I-T4). An SRE does neither.
     #[tokio::test]
     async fn each_control_method_admits_only_its_callers() {
         let svc = recording();
         let admin = CallerRole::ClusterAdmin;
-        let org_req = || pb::CreateOrganizationRequest {
-            name: "acme".to_owned(),
-            ..Default::default()
-        };
-
-        // Creating a tenant: the cluster admin only.
+        let org = uuid::Uuid::from_u128(7);
+        let tenant = CallerRole::Tenant(OrgId(org));
         let stranger = CallerRole::Tenant(OrgId(uuid::Uuid::from_u128(9)));
-        assert!(denied(
-            svc.create_organization(as_role(stranger, org_req())).await
-        ));
-        assert!(denied(
-            svc.create_organization(as_role(CallerRole::Sre, org_req()))
-                .await
-        ));
-        let org = svc
-            .create_organization(as_role(admin, org_req()))
-            .await
-            .expect("admin creates an org")
-            .into_inner()
-            .org_id
-            .unwrap()
-            .value;
-        let tenant = CallerRole::Tenant(OrgId(uuid::Uuid::parse_str(&org).unwrap()));
-        assert!(denied(
-            svc.list_organizations(as_role(tenant, pb::ListOrganizationsRequest::default()))
-                .await
-        ));
-
-        // Provisioning inside the org: that tenant or the admin, nobody else.
-        let proj = || pb::CreateProjectRequest {
-            org_id: Some(pb::OrgId { value: org.clone() }),
-            name: "p".to_owned(),
-            ..Default::default()
-        };
-        assert!(svc.create_project(as_role(tenant, proj())).await.is_ok());
-        assert!(svc.create_project(as_role(admin, proj())).await.is_ok());
-        assert!(denied(svc.create_project(as_role(stranger, proj())).await));
-        assert!(denied(
-            svc.create_project(as_role(CallerRole::Sre, proj())).await
-        ));
-        let get = || pb::GetOrganizationRequest {
-            org_id: Some(pb::OrgId { value: org.clone() }),
-        };
-        assert!(svc.get_organization(as_role(tenant, get())).await.is_ok());
-        assert!(denied(svc.get_organization(as_role(stranger, get())).await));
-
-        // Access: the admin asks, only the tenant answers.
         let ask = || pb::AccessRequest {
             requester: "ops".to_owned(),
-            tenant_id: Some(pb::OrgId { value: org.clone() }),
+            tenant_id: Some(pb::OrgId {
+                value: org.to_string(),
+            }),
             ..Default::default()
         };
         assert!(denied(svc.request_access(as_role(tenant, ask())).await));
+        let sre = CallerRole::Sre;
+        assert!(denied(svc.request_access(as_role(sre, ask())).await));
         let id = svc
             .request_access(as_role(admin, ask()))
             .await
             .expect("admin asks")
             .into_inner()
             .request_id;
-        let approve = || pb::ApproveAccessRequest {
-            request_id: id.clone(),
+        // Who it says that it is decides nothing.
+        let approve = |id: &str| pb::ApproveAccessRequest {
+            request_id: id.to_owned(),
+            approved_by: org.to_string(),
+        };
+        let deny = |id: &str| pb::DenyAccessRequest {
+            request_id: id.to_owned(),
+            denied_by: org.to_string(),
             ..Default::default()
         };
-        assert!(
-            denied(svc.approve_access(as_role(admin, approve())).await),
-            "the cluster admin approved its own access"
-        );
-        assert!(denied(
-            svc.approve_access(as_role(stranger, approve())).await
-        ));
-        assert!(denied(
-            svc.deny_access(as_role(
-                stranger,
-                pb::DenyAccessRequest {
-                    request_id: id.clone(),
-                    ..Default::default()
-                }
-            ))
-            .await
-        ));
-        svc.approve_access(as_role(tenant, approve()))
+        for other in [
+            admin,
+            CallerRole::Sre,
+            CallerRole::AuditReceiver(OrgId(org)),
+            CallerRole::Unknown,
+        ] {
+            let approved = svc.approve_access(as_role(other, approve(&id))).await;
+            assert!(denied(approved), "{other:?} approved");
+            assert!(denied(svc.deny_access(as_role(other, deny(&id))).await));
+        }
+        // I-T1: another tenant does not learn that there is such a request.
+        let said = |refused: Status| (refused.code(), refused.message().to_owned());
+        for id_of in [approve(&id), approve("none")] {
+            let refused = svc.approve_access(as_role(stranger, id_of)).await;
+            let none = Code::NotFound;
+            let want = (none, "the tenant has no such access request".to_owned());
+            assert_eq!(said(refused.unwrap_err()), want);
+        }
+        let theirs = svc.deny_access(as_role(stranger, deny(&id))).await;
+        let none = svc.deny_access(as_role(stranger, deny("none"))).await;
+        assert_eq!(said(theirs.unwrap_err()), said(none.unwrap_err()));
+        svc.approve_access(as_role(tenant, approve(&id)))
             .await
             .expect("the tenant approves");
     }
@@ -2308,9 +2060,13 @@ pub(super) mod action_audit_tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Mutex;
 
+    type Meanwhile = Box<dyn FnOnce() + Send>;
+
     #[derive(Default)]
     pub(in crate::grpc) struct Trail {
         pub(in crate::grpc) down: AtomicBool,
+        /// Done once, while a record is written.
+        pub(in crate::grpc) meanwhile: Mutex<Option<Meanwhile>>,
         pub(in crate::grpc) seen: Mutex<Vec<(String, ControlAuditAction, AuditPhase)>>,
     }
 
@@ -2324,6 +2080,9 @@ pub(super) mod action_audit_tests {
         ) -> Result<(), Status> {
             if self.down.load(Ordering::SeqCst) {
                 return Err(Status::unavailable("no quorum"));
+            }
+            if let Some(meanwhile) = self.meanwhile.lock().unwrap().take() {
+                meanwhile();
             }
             self.seen
                 .lock()
@@ -2363,7 +2122,7 @@ pub(super) mod action_audit_tests {
 
     pub(in crate::grpc) fn fixture() -> (ControlGrpc, Arc<Trail>) {
         let trail = Arc::new(Trail::default());
-        let svc = ControlGrpc::new(Arc::new(TenantStore::new()))
+        let svc = ControlGrpc::new()
             .with_audit_recorder(Arc::clone(&trail) as Arc<dyn ControlAuditRecorder>);
         (svc, trail)
     }
@@ -2471,14 +2230,21 @@ pub(super) mod action_audit_tests {
             })
         };
         let t = TENANT.0.to_string();
-        let ns = Scope::Namespace(pb::NamespaceId { value: "ns".into() });
+        let named = |value: &str| {
+            let value = value.to_owned();
+            Scope::Namespace(pb::NamespaceId { value })
+        };
+        let ns = named("oncology-trial-7");
+        // Its bucket's name is the tenant's.
+        let id = NamespaceId::named("oncology-trial-7").0;
+        let of_ns = format!("Namespace \"{id}\" (ReadOnly, 2 h)");
         for (scope, level, hours, text, stored) in [
             (
                 Some(ns),
-                pb::AccessLevel::ReadWrite,
+                pb::AccessLevel::ReadOnly,
                 2,
-                "Namespace \"ns\" (ReadWrite, 2 h)",
-                (iam::AccessLevel::ReadWrite, 2),
+                of_ns.as_str(),
+                (iam::AccessLevel::ReadOnly, 2),
             ),
             (
                 None,
@@ -2512,6 +2278,13 @@ pub(super) mod action_audit_tests {
             let err = svc.request_access(bad).await.unwrap_err();
             assert_eq!(err.code(), tonic::Code::InvalidArgument);
         }
+        let nowhere = asks(&t, Some(named("")), pb::AccessLevel::ReadOnly, 1);
+        let refused = svc.request_access(nowhere).await.unwrap_err();
+        assert_eq!(refused.code(), tonic::Code::InvalidArgument);
+        // The tenant is not asked for what an approval would not open.
+        let write = asks(&t, None, pb::AccessLevel::ReadWrite, 1);
+        let refused = svc.request_access(write).await.unwrap_err();
+        assert_eq!(refused.code(), tonic::Code::Unimplemented);
         assert_eq!(kept.count(), 2);
         assert!(trail.seen.lock().unwrap().is_empty());
     }
@@ -2589,7 +2362,7 @@ pub(super) mod action_audit_tests {
     }
 
     #[tokio::test]
-    async fn peers_maintenance_and_tenancy_policy_are_recorded() {
+    async fn peers_and_maintenance_are_recorded() {
         let (svc, trail) = fixture();
         let kept = Arc::new(Turned::default());
         let svc = svc.with_maintenance(Arc::clone(&kept) as _);
@@ -2624,175 +2397,6 @@ pub(super) mod action_audit_tests {
         .await
         .expect("left");
         let _ = trail.one("CN=alice");
-
-        let svc = svc.with_tenant_tags(Arc::new(Tags::default()));
-        let org = svc
-            .create_organization(alice(pb::CreateOrganizationRequest {
-                name: "acme".into(),
-                compliance_tags: vec![1],
-                ..Default::default()
-            }))
-            .await
-            .expect("created")
-            .into_inner()
-            .org_id
-            .unwrap();
-        let ControlAuditAction::CreateTenancy {
-            rpc,
-            tenant,
-            policy,
-            ..
-        } = trail.one("CN=alice")
-        else {
-            panic!("not a creation")
-        };
-        assert_eq!(rpc, "CreateOrganization");
-        assert_eq!(tenant, org_id_of(&org.value));
-        assert!(policy.contains("Hipaa"), "{policy}");
-
-        let project = svc
-            .create_project(alice(pb::CreateProjectRequest {
-                org_id: Some(org.clone()),
-                name: "p".into(),
-                ..Default::default()
-            }))
-            .await
-            .expect("created")
-            .into_inner()
-            .project_id;
-        let ControlAuditAction::CreateTenancy { rpc, .. } = trail.one("CN=alice") else {
-            panic!("not a creation")
-        };
-        assert_eq!(rpc, "CreateProject");
-        svc.create_workload(alice(pb::CreateWorkloadRequest {
-            org_id: Some(org),
-            project_id: project,
-            name: "w".into(),
-            ..Default::default()
-        }))
-        .await
-        .expect("created");
-        let _ = trail.one("CN=alice");
-    }
-
-    /// Tags as they were recorded; refuses while `down`.
-    #[derive(Default)]
-    struct Tags {
-        kept: std::sync::Mutex<Vec<(kiseki_common::ids::OrgId, Vec<ComplianceTag>)>>,
-        down: bool,
-    }
-
-    #[tonic::async_trait]
-    impl crate::tenant::TenantTagRegistry for Tags {
-        async fn record_tags(
-            &self,
-            org: kiseki_common::ids::OrgId,
-            tags: &[ComplianceTag],
-        ) -> Result<(), Status> {
-            if self.down {
-                return Err(Status::unavailable("down"));
-            }
-            self.kept.lock().unwrap().push((org, tags.to_vec()));
-            Ok(())
-        }
-    }
-
-    /// I-K9: an organisation exists only once its tags are kept where every
-    /// node reads them; a tag that nothing would follow is refused.
-    #[tokio::test]
-    async fn no_organisation_is_created_without_its_tags() {
-        use tonic::Code;
-        let ask = |tags: &[i32]| {
-            alice(pb::CreateOrganizationRequest {
-                name: "acme".into(),
-                compliance_tags: tags.to_vec(),
-                ..Default::default()
-            })
-        };
-        let refused = |svc: ControlGrpc, tags: Vec<i32>| async move {
-            let code = svc
-                .create_organization(ask(&tags))
-                .await
-                .unwrap_err()
-                .code();
-            assert!(svc.tenants.list_orgs().is_empty());
-            code
-        };
-        let down = Tags {
-            down: true,
-            ..Tags::default()
-        };
-        let with = |tags: Tags| fixture().0.with_tenant_tags(Arc::new(tags));
-        assert_eq!(
-            refused(fixture().0, vec![1]).await,
-            Code::FailedPrecondition
-        );
-        assert_eq!(refused(with(down), vec![1]).await, Code::Unavailable);
-        assert_eq!(
-            refused(with(Tags::default()), vec![1, 9]).await,
-            Code::InvalidArgument
-        );
-
-        let tags = Arc::new(Tags::default());
-        let svc = fixture().0.with_tenant_tags(Arc::clone(&tags) as _);
-        let org = svc.create_organization(ask(&[1])).await.expect("created");
-        let id = org.into_inner().org_id.unwrap();
-        let kept = tags.kept.lock().unwrap().clone();
-        assert_eq!(
-            kept,
-            [(org_id_of(&id.value).unwrap(), vec![ComplianceTag::Hipaa])]
-        );
-
-        let shown = svc
-            .get_organization(alice(pb::GetOrganizationRequest {
-                org_id: Some(id.clone()),
-            }))
-            .await
-            .expect("known");
-        assert_eq!(shown.into_inner().compliance_tags, [1]);
-
-        let project = alice(pb::CreateProjectRequest {
-            org_id: Some(id),
-            name: "p".into(),
-            compliance_tags: vec![2],
-            ..Default::default()
-        });
-        let refused = svc.create_project(project).await.unwrap_err();
-        assert_eq!(refused.code(), Code::Unimplemented);
-    }
-
-    /// Maintenance mode refuses new namespaces. The refusal is recorded, as a
-    /// creation is (I-A7, a policy-enforcement denial).
-    #[tokio::test]
-    async fn a_namespace_refused_in_maintenance_is_recorded() {
-        let (svc, trail) = fixture();
-        let ask = || {
-            alice(pb::CreateNamespaceRequest {
-                org_id: Some(pb::OrgId {
-                    value: TENANT.0.to_string(),
-                }),
-                ..Default::default()
-            })
-        };
-        svc.create_namespace(ask()).await.expect("created");
-        let ControlAuditAction::CreateTenancy { rpc, tenant, .. } = trail.one("CN=alice") else {
-            panic!("not a creation")
-        };
-        assert_eq!((rpc, tenant), ("CreateNamespace", Some(TENANT)));
-
-        svc.namespaces.set_read_only(true);
-        svc.create_namespace(ask()).await.expect_err("read-only");
-        let seen = std::mem::take(&mut *trail.seen.lock().unwrap());
-        assert_eq!(seen.len(), 2, "{seen:?}");
-        assert_eq!(seen[0].2, AuditPhase::Requested);
-        assert!(matches!(seen[1].2, AuditPhase::Refused(_)), "{seen:?}");
-
-        svc.namespaces.set_read_only(false);
-        trail.down.store(true, Ordering::SeqCst);
-        let before = svc.namespaces.list().len();
-        let e = svc.create_namespace(ask()).await.expect_err("unrecorded");
-        assert_eq!(e.code(), tonic::Code::Unavailable);
-        assert_eq!(svc.namespaces.list().len(), before);
     }
 
     /// Route (a): what the audit log cannot record does not happen.
@@ -2831,15 +2435,6 @@ pub(super) mod action_audit_tests {
             .unwrap_err(),
         );
         assert_eq!(maintenance.turned(), [false; 0]);
-        refused(
-            svc.create_organization(alice(pb::CreateOrganizationRequest {
-                name: "acme".into(),
-                ..Default::default()
-            }))
-            .await
-            .unwrap_err(),
-        );
-        assert!(svc.tenants.list_orgs().is_empty());
     }
     const SECRET: &str = "the secret";
 

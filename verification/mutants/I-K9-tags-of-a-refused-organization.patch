@@ -1,0 +1,10 @@
+--- a/crates/kiseki-server/src/cluster_control/organizations.rs
++++ b/crates/kiseki-server/src/cluster_control/organizations.rs
+@@ -76,6 +76,7 @@
+             None => {}
+         }
+         if self.organizations.values().any(|there| there.name == *name) {
++            self.staleness.tenant_tags.entry(tenant.0).or_default().extend(tags.iter().cloned());
+             return ControlResponse::OrganizationExists;
+         }
+         if self.organizations.len() >= MAX_ORGANIZATIONS {

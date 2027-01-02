@@ -6,6 +6,7 @@
 //!
 //! Spec: `ubiquitous-language.md#Authentication`, I-T4, I-Auth4.
 
+use kiseki_common::ids::{NamespaceId, OrgId};
 use kiseki_common::locks::LockOrDie as _;
 use serde::{Deserialize, Serialize};
 
@@ -220,12 +221,36 @@ impl AccessRequest {
         self.active(self.tenant_id == tenant_id, now_ms)
     }
 
-    /// Whether the scope reaches `namespace`. Says nothing about approval.
+    /// Whether this is an approval, still open, that reaches what `tenant` has in `namespace`.
+    /// `None`: what it has beside its namespaces, which an approval for one of them does not
+    /// reach.
     #[must_use]
-    pub fn covers_namespace(&self, namespace: &str) -> bool {
-        match self.scope {
-            AccessScope::Tenant => true,
-            AccessScope::Namespace => self.scope_target == namespace,
+    pub fn reaches(&self, tenant: OrgId, namespace: Option<NamespaceId>) -> bool {
+        self.covers(namespace) && self.can_access(&tenant.0.to_string())
+    }
+
+    /// Whether `namespace` of its tenant is in what it asks for. That says nothing of an approval:
+    /// [`Self::can_access`].
+    #[must_use]
+    pub fn covers(&self, namespace: Option<NamespaceId>) -> bool {
+        // One from before may name a namespace by its bucket.
+        self.scope == AccessScope::Tenant
+            || namespace.is_some_and(|ns| ns == NamespaceId::named(&self.scope_target))
+    }
+
+    /// When the window closes or closed. `None`: it was not approved.
+    #[must_use]
+    pub fn until_ms(&self) -> Option<u64> {
+        let long = u64::from(self.duration_hours) * 3_600_000;
+        self.approved_at_ms.map(|at| at.saturating_add(long))
+    }
+
+    /// The state as of `now_ms`. What is stored stays `Approved` when the window closes.
+    #[must_use]
+    pub fn status_at(&self, now_ms: u64) -> RequestStatus {
+        match self.until_ms() {
+            Some(until) if until <= now_ms => RequestStatus::Expired,
+            _ => self.status.clone(),
         }
     }
 
@@ -287,6 +312,15 @@ pub trait AccessRequestRegistry: Send + Sync {
 
     /// The request, as this node knows it. A follower may lag.
     async fn get(&self, request_id: &str) -> Option<AccessRequest>;
+
+    /// All of them, as this node knows them.
+    async fn all(&self) -> Vec<AccessRequest>;
+
+    /// Wait until this node knows all that was there when this was called.
+    ///
+    /// # Errors
+    /// `UNAVAILABLE`: it cannot tell now.
+    async fn caught_up(&self) -> Result<(), tonic::Status>;
 }
 
 /// The requests of a cluster, or of one node that has no control plane.
@@ -346,6 +380,11 @@ impl AccessRequests {
     pub fn get(&self, id: &str) -> Option<&AccessRequest> {
         self.0.get(id)
     }
+
+    /// All of them.
+    pub fn all(&self) -> impl Iterator<Item = &AccessRequest> {
+        self.0.values()
+    }
 }
 
 /// [`AccessRequestRegistry`] of a node without a control plane: in memory,
@@ -357,6 +396,12 @@ pub struct LocalAccessRequests(std::sync::Mutex<AccessRequests>);
 impl LocalAccessRequests {
     pub(crate) fn count(&self) -> usize {
         self.0.lock().unwrap().0.len()
+    }
+
+    /// The window of `id` is over now.
+    pub(crate) fn end(&self, id: &str) {
+        let mut all = self.0.lock().unwrap();
+        all.0.get_mut(id).unwrap().duration_hours = 0;
     }
 }
 
@@ -387,6 +432,15 @@ impl AccessRequestRegistry for LocalAccessRequests {
             .lock_or_die("iam.access_requests")
             .get(request_id)
             .cloned()
+    }
+
+    async fn all(&self) -> Vec<AccessRequest> {
+        let kept = self.0.lock().lock_or_die("iam.access_requests");
+        kept.all().cloned().collect()
+    }
+
+    async fn caught_up(&self) -> Result<(), tonic::Status> {
+        Ok(())
     }
 }
 
@@ -508,7 +562,45 @@ mod tests {
         }
         assert!(!req.spent_at(at + 4 * HOUR - 1));
         assert!(req.spent_at(at + 4 * HOUR));
-        assert!(req.covers_namespace("trials") && !req.covers_namespace("other"));
+        for (now, state) in [
+            (at + 4 * HOUR - 1, RequestStatus::Approved),
+            (at + 4 * HOUR, RequestStatus::Expired),
+        ] {
+            assert_eq!(req.status_at(now), state);
+        }
+        assert_eq!(req.until_ms(), Some(at + 4 * HOUR));
+    }
+
+    /// `I-T4`: an approval for one namespace, named by its id or its bucket, reaches that one. One
+    /// for the tenant reaches all that the tenant has, and nothing of another's.
+    #[test]
+    fn an_approval_reaches_what_it_was_given_for() {
+        let (tenant, other) = (
+            OrgId(uuid::Uuid::from_u128(7)),
+            OrgId(uuid::Uuid::from_u128(8)),
+        );
+        let trials = NamespaceId::named("trials");
+        let id = trials.0.to_string();
+        let ask = |scope, target: &str, hours| {
+            let of = tenant.0.to_string();
+            AccessRequest::new("r", "a", &of, scope, target, AccessLevel::ReadOnly, hours)
+        };
+        let whole = || ask(AccessScope::Tenant, "", 1);
+        let one = |named: &str| ask(AccessScope::Namespace, named, 1);
+        for (mut request, whole_tenant) in
+            [(whole(), true), (one("trials"), false), (one(&id), false)]
+        {
+            assert!(!request.reaches(tenant, Some(trials)), "before the answer");
+            request.approve().unwrap();
+            assert!(request.reaches(tenant, Some(trials)));
+            let elsewhere = NamespaceId::named("other");
+            assert_eq!(request.reaches(tenant, Some(elsewhere)), whole_tenant);
+            assert_eq!(request.reaches(tenant, None), whole_tenant);
+            assert!(!request.reaches(other, Some(trials)) && !request.reaches(other, None));
+        }
+        let mut over = ask(AccessScope::Tenant, "", 0);
+        over.approve().unwrap();
+        assert!(!over.reaches(tenant, Some(trials)));
     }
 
     /// The first answer stands, a request cannot arrive already approved,

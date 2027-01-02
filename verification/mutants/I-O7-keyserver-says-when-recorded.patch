@@ -1,0 +1,11 @@
+--- a/crates/kiseki-keymanager/src/keyserver.rs
++++ b/crates/kiseki-keymanager/src/keyserver.rs
+@@ -569,7 +569,7 @@
+     while let Some((now, there)) = looks.recv().await {
+         for sign in told.news(now, &there) {
+             tracing::error!(sign = sign.label(), "keyserver: {} (I-O7)", sign.text());
+-            owed.insert(sign, now_ms());
++            owed.insert(sign, 0);
+         }
+         // What cannot be recorded now is tried again at the next look.
+         while let Some((sign, at_ms)) = owed.first_key_value().map(|(s, at)| (*s, *at)) {

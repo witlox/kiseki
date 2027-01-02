@@ -105,6 +105,8 @@ pub mod op {
     pub const SET_COMPRESSION: &str = "set_compression";
     /// `SetCryptoBoundary` (`I-NG6c`).
     pub const SET_CRYPTO_BOUNDARY: &str = "set_crypto_boundary";
+    /// `CreateOrganization` (ADR-025).
+    pub const CREATE_ORGANIZATION: &str = "create_organization";
     /// `RecordKeyCount` (ADR-003 Rev 3).
     pub const RECORD_KEY_COUNT: &str = "record_key_count";
     /// `MakeNamespace` (ADR-059).
@@ -287,6 +289,7 @@ impl ClusterControlMetrics {
             super::ControlCommand::SetCompression { .. } => op::SET_COMPRESSION,
             super::ControlCommand::SetCryptoBoundary { .. } => op::SET_CRYPTO_BOUNDARY,
             super::ControlCommand::SetQuota { .. } => op::SET_QUOTA,
+            super::ControlCommand::CreateOrganization { .. } => op::CREATE_ORGANIZATION,
             super::ControlCommand::SetSplitsByItself { .. } => op::SET_SPLITS_BY_ITSELF,
             super::ControlCommand::CloseMerged { .. } => op::CLOSE_MERGED,
             super::ControlCommand::SetMaintenance { .. } => op::SET_MAINTENANCE,

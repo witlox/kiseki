@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/integrity.rs
++++ b/crates/kiseki-server/src/integrity.rs
+@@ -88,7 +88,7 @@
+         }
+         // Which node it is says nothing to a tenant, and is not theirs to know.
+         for tenant in (self.residents)() {
+-            let news = told.entry(Some(tenant.0)).or_default().news(now, there);
++            let news = told.entry(None).or_default().news(now, there);
+             for sign in news {
+                 let what = audit_text![
+                     "a storage node that holds your key: ",

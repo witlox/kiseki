@@ -1,0 +1,10 @@
+--- a/crates/kiseki-control/src/grpc/control_service.rs
++++ b/crates/kiseki-control/src/grpc/control_service.rs
+@@ -350,7 +350,6 @@
+         reason: String,
+     ) -> Result<(), Status> {
+         // It may have been asked at another node a moment ago.
+-        self.access_requests.caught_up().await?;
+         let known = self.access_requests.get(&request_id).await;
+         // Whether another tenant has been asked is not said (I-T1).
+         let ar = known

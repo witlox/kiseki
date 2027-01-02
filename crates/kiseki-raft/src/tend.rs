@@ -1,5 +1,5 @@
-//! A group whose voters are fixed: it begins once, and takes a member that
-//! lost its disk in again.
+//! A group whose voters are fixed: it begins once, takes a member that lost its
+//! disk in again, and takes the vote of one that has left the cluster.
 //!
 //! A shard's leader does the same for its shard, with more to look after
 //! (`kiseki-server`'s drain driver).
@@ -7,8 +7,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Cursor};
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, PoisonError, RwLock};
+use std::time::{Duration, Instant};
 
 use kiseki_common::ids::ShardId;
 use openraft::rt::WatchReceiver;
@@ -37,12 +37,34 @@ pub struct Tended {
     pub seats: Option<PathBuf>,
     /// For calls to the others, if not the one that is installed.
     pub tls: Option<Arc<rustls::ClientConfig>>,
+    /// Who has left the cluster for good.
+    pub left: Left,
+}
+
+/// The nodes that have left the cluster for good (ADR-035: they are evicted), as this node knows.
+/// Whoever finds out notes it here, and every group that shares it acts on it.
+#[derive(Clone, Debug, Default)]
+pub struct Left(Arc<RwLock<BTreeSet<u64>>>);
+
+impl Left {
+    /// All of them.
+    pub fn note(&self, nodes: BTreeSet<u64>) {
+        *self.0.write().unwrap_or_else(PoisonError::into_inner) = nodes;
+    }
+
+    /// As last noted.
+    #[must_use]
+    pub fn nodes(&self) -> BTreeSet<u64> {
+        let nodes = self.0.read().unwrap_or_else(PoisonError::into_inner);
+        nodes.clone()
+    }
 }
 
 /// Every voter that this node has seen in the group, durably. A group with
-/// fixed voters loses one only by its disk, so one that is missing is to come
-/// back, whoever leads by then. A node that is configured and was never a
-/// voter is not among them: a cluster that grows does not change these groups.
+/// fixed voters loses one only by its disk or with its node ([`Left`]), so any
+/// other one that is missing is to come back, whoever leads by then. A node that
+/// is configured and was never a voter is not among them: a cluster that grows
+/// does not change these groups.
 struct Seats {
     path: Option<PathBuf>,
     voters: BTreeSet<u64>,
@@ -85,7 +107,7 @@ pub fn seats(path: PathBuf) -> io::Result<BTreeSet<u64>> {
 /// One change of a group's members.
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum Change {
-    /// It lost its disk, and goes.
+    /// It lost its disk or has left the cluster, and goes.
     Remove(u64),
     /// It is no member, and becomes a learner.
     Add(u64),
@@ -104,15 +126,75 @@ struct Seen {
     caught_up: BTreeSet<u64>,
     /// Nodes whose disk is known now.
     answered: BTreeSet<u64>,
+    /// Who has left the cluster, the leader not among them.
+    left: BTreeSet<u64>,
+    /// Those of them that have ended.
+    ended: BTreeSet<u64>,
+    /// Those of them that have had the time to end.
+    overdue: BTreeSet<u64>,
+}
+
+/// An evicted node that did not answer for so long has ended. It gives itself ten seconds, and
+/// one question that is not answered says nothing.
+const ENDED_AFTER: Duration = Duration::from_secs(15);
+
+/// How long an evicted node votes at most. One that is started again and again never stays away
+/// for [`ENDED_AFTER`].
+const VOTES_ON_FOR: Duration = Duration::from_secs(60);
+
+/// Since when the leader knows of each node that has left, and when that answered last.
+#[derive(Default)]
+struct Leaving(BTreeMap<u64, (Instant, Instant)>);
+
+impl Leaving {
+    fn look(&mut self, now: Instant, left: &BTreeSet<u64>, answered: &BTreeSet<u64>) {
+        self.0.retain(|node, _| left.contains(node));
+        for node in left {
+            let (_, last) = self.0.entry(*node).or_insert((now, now));
+            if answered.contains(node) {
+                *last = now;
+            }
+        }
+    }
+
+    fn ended(&self, now: Instant) -> BTreeSet<u64> {
+        let silent = |(_, last): &(Instant, Instant)| now.duration_since(*last) >= ENDED_AFTER;
+        let them = self.0.iter().filter(|(_, at)| silent(at));
+        them.map(|(node, _)| *node).collect()
+    }
+
+    fn overdue(&self, now: Instant) -> BTreeSet<u64> {
+        let long = |(since, _): &(Instant, Instant)| now.duration_since(*since) >= VOTES_ON_FOR;
+        let them = self.0.iter().filter(|(_, at)| long(at));
+        them.map(|(node, _)| *node).collect()
+    }
 }
 
 /// The next change, so that `seats` are the voters again. One at a time: a
 /// second member goes only when the first one is back.
+///
+/// A node that has left keeps its seat until it has ended: until then it hands over its last
+/// audit records, which only a voter may (D32a). One that lost its seat while it was cut off
+/// becomes a learner: it hears here that it was evicted.
 fn next(seen: &Seen, seats: &BTreeSet<u64>) -> Option<Change> {
     if let Some(node) = seen.learners.intersection(&seen.lost).next() {
         return Some(Change::Remove(*node));
     }
-    let missing = || seats.difference(&seen.voters);
+    for node in &seen.left {
+        let (votes, learns) = (seen.voters.contains(node), seen.learners.contains(node));
+        let ended = seen.ended.contains(node);
+        if (votes && (ended || seen.overdue.contains(node))) || (learns && ended) {
+            return Some(Change::Remove(*node));
+        }
+        if !votes && !learns && seen.answered.contains(node) {
+            return Some(Change::Add(*node));
+        }
+    }
+    let missing = || {
+        seats
+            .difference(&seen.voters)
+            .filter(|n| !seen.left.contains(n))
+    };
     let add = missing().find(|n| !seen.learners.contains(n) && seen.answered.contains(n));
     // One whose disk is not known now may have lost it: it would vote as the member it was.
     let may_vote = |n: &u64| seen.caught_up.contains(n) && seen.answered.contains(n);
@@ -168,6 +250,7 @@ impl Tended {
         let mut others = self.voters.clone();
         others.remove(&self.node);
         let disks = PeerDisks::default();
+        let mut leaving = Leaving::default();
         while raft.is_initialized().await.is_ok() {
             tokio::time::sleep(EVERY).await;
             let voters = raft.metrics().borrow_watched().membership_config.clone();
@@ -176,21 +259,64 @@ impl Tended {
                 continue;
             }
             if !raft.is_leader() {
+                leaving = Leaving::default();
                 continue;
             }
             disks.ask(&others, self.group, self.tls.as_ref()).await;
+            leaving.look(Instant::now(), &self.left.nodes(), &disks.answered());
             let finished = tokio::time::timeout(CHANGE_WITHIN, finish_change(&raft)).await;
             if !matches!(finished, Ok(Ok(false))) {
                 tracing::warn!(group = %self.group.0, ?finished, "group: finishing a change of its members");
                 continue;
             }
-            let Some(change) = look(&raft, &disks, &seats) else {
+            let Some(change) = self.look(&raft, &disks, &seats, &leaving) else {
                 continue;
             };
             let changed = tokio::time::timeout(CHANGE_WITHIN, self.make(&raft, &disks, &change));
             let changed = changed.await.unwrap_or(Err("not committed in time".into()));
-            tracing::warn!(group = %self.group.0, ?change, ?changed, "group: a member lost its disk");
+            tracing::warn!(group = %self.group.0, ?change, ?changed, "group: a member lost its disk or has left");
         }
+    }
+
+    fn look<C, SM>(
+        &self,
+        raft: &Raft<C, SM>,
+        disks: &PeerDisks,
+        seats: &Seats,
+        leaving: &Leaving,
+    ) -> Option<Change>
+    where
+        C: RaftTypeConfig<NodeId = u64, Node = KisekiNode, SnapshotData = Cursor<Vec<u8>>>,
+        SM: RaftStateMachine<C>,
+    {
+        let mut left = self.left.nodes();
+        // It ends by itself, and another one leads.
+        left.remove(&self.node);
+        let now = raft.metrics().borrow_watched().clone();
+        let membership = now.membership_config.membership();
+        if membership.get_joint_config().len() > 1 {
+            return None;
+        }
+        let applied = now.last_applied.as_ref().map(openraft::LogId::index);
+        let matched = now.replication.iter().flatten();
+        let caught_up =
+            matched.filter(|(_, at)| at.as_ref().map(openraft::LogId::index) >= applied);
+        let voters: BTreeSet<u64> = membership.voter_ids().collect();
+        let nodes = membership.nodes();
+        let seen = Seen {
+            learners: nodes
+                .map(|(id, _)| *id)
+                .filter(|id| !voters.contains(id))
+                .collect(),
+            lost: disks.lost(membership.nodes()),
+            caught_up: caught_up.map(|(id, _)| *id).collect(),
+            answered: disks.answered(),
+            ended: leaving.ended(Instant::now()),
+            overdue: leaving.overdue(Instant::now()),
+            left,
+            voters,
+        };
+        next(&seen, &seats.voters)
     }
 
     fn beginner(&self) -> Beginner<'_> {
@@ -288,34 +414,6 @@ where
     made.map(|_| true).map_err(|e| e.to_string())
 }
 
-fn look<C, SM>(raft: &Raft<C, SM>, disks: &PeerDisks, seats: &Seats) -> Option<Change>
-where
-    C: RaftTypeConfig<NodeId = u64, Node = KisekiNode, SnapshotData = Cursor<Vec<u8>>>,
-    SM: RaftStateMachine<C>,
-{
-    let now = raft.metrics().borrow_watched().clone();
-    let membership = now.membership_config.membership();
-    if membership.get_joint_config().len() > 1 {
-        return None;
-    }
-    let applied = now.last_applied.as_ref().map(openraft::LogId::index);
-    let matched = now.replication.iter().flatten();
-    let caught_up = matched.filter(|(_, at)| at.as_ref().map(openraft::LogId::index) >= applied);
-    let voters: BTreeSet<u64> = membership.voter_ids().collect();
-    let nodes = membership.nodes();
-    let seen = Seen {
-        learners: nodes
-            .map(|(id, _)| *id)
-            .filter(|id| !voters.contains(id))
-            .collect(),
-        lost: disks.lost(membership.nodes()),
-        caught_up: caught_up.map(|(id, _)| *id).collect(),
-        answered: disks.answered(),
-        voters,
-    };
-    next(&seen, &seats.voters)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -378,6 +476,70 @@ mod tests {
             ..Seen::default()
         };
         assert_eq!(next(&seen, &seats.voters), None);
+    }
+
+    /// A node that was evicted keeps its vote until it ends, and is no member from then on. The
+    /// others keep their seats.
+    #[test]
+    fn a_node_that_has_left_gives_up_its_seat() {
+        let seats = set(&[1, 2, 3, 4]);
+        let mut seen = Seen {
+            voters: set(&[1, 2, 3, 4]),
+            answered: set(&[2, 3, 4]),
+            left: set(&[4]),
+            ..Seen::default()
+        };
+        assert_eq!(next(&seen, &seats), None, "it still answers");
+        seen.answered = set(&[2, 3]);
+        assert_eq!(next(&seen, &seats), None, "one answer that is missing");
+        seen.ended = set(&[4]);
+        assert_eq!(next(&seen, &seats), Some(Change::Remove(4)));
+        seen.voters = set(&[1, 2, 3]);
+        assert_eq!(next(&seen, &seats), None);
+        // It was cut off, and does not know yet. It gets no vote again.
+        seen.answered = set(&[2, 3, 4]);
+        seen.ended = set(&[]);
+        assert_eq!(next(&seen, &seats), Some(Change::Add(4)));
+        seen.learners = set(&[4]);
+        seen.overdue = set(&[4]);
+        seen.caught_up = set(&[2, 3, 4]);
+        assert_eq!(next(&seen, &seats), None);
+        seen.answered = set(&[2, 3]);
+        seen.ended = set(&[4]);
+        assert_eq!(next(&seen, &seats), Some(Change::Remove(4)));
+        seen.learners = set(&[]);
+        // Another one that lost its disk comes back beside it.
+        seen.voters = set(&[1, 2]);
+        seen.answered = set(&[2, 3]);
+        assert_eq!(next(&seen, &seats), Some(Change::Add(3)));
+    }
+
+    /// One question without an answer is not the end of a node, and one that is started again and
+    /// again does not vote for ever.
+    #[test]
+    fn who_has_left_ends_by_silence_or_by_time() {
+        let (left, start) = (set(&[4, 5]), Instant::now());
+        let at = |secs| start + Duration::from_secs(secs);
+        let mut leaving = Leaving::default();
+        leaving.look(start, &left, &set(&[4, 5]));
+        leaving.look(at(14), &left, &set(&[]));
+        assert_eq!(leaving.ended(at(14)), set(&[]));
+        leaving.look(at(14), &left, &set(&[5]));
+        assert_eq!(leaving.ended(at(15)), set(&[4]));
+        for secs in (20..=60).step_by(10) {
+            assert_eq!(leaving.overdue(at(secs - 1)), set(&[]), "{secs}");
+            leaving.look(at(secs), &left, &set(&[5]));
+        }
+        assert_eq!(leaving.ended(at(60)), set(&[4]));
+        assert_eq!(leaving.overdue(at(60)), set(&[4, 5]));
+        let seen = Seen {
+            voters: set(&[1, 2, 3, 5]),
+            answered: set(&[2, 3, 5]),
+            overdue: leaving.overdue(at(60)),
+            left,
+            ..Seen::default()
+        };
+        assert_eq!(next(&seen, &set(&[1, 2, 3])), Some(Change::Remove(5)));
     }
 
     /// One member is out and down. Another one that loses its disk does not

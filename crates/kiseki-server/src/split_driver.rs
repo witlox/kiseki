@@ -865,7 +865,12 @@ mod tests {
         first.control.submit(drain).await.unwrap();
         for n in nodes {
             let audit = Arc::new(kiseki_audit::store::AuditLog::new());
-            crate::drain_driver::spawn_evictor(Arc::clone(&n.store), Arc::clone(&n.control), audit);
+            crate::drain_driver::spawn_evictor(
+                Arc::clone(&n.store),
+                Arc::clone(&n.control),
+                audit,
+                std::collections::BTreeSet::new,
+            );
         }
         eventually("another node leads the control plane", || async {
             let leader = first.control.raft().current_leader().await;

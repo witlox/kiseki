@@ -76,10 +76,17 @@ def put(s3: str, key: str, data: bytes) -> requests.Response:
     return requests.put(f"{s3}/default/{key}", data=data, timeout=S3_TIMEOUT)
 
 
+def get(s3: str, key: str) -> requests.Response:
+    return requests.get(f"{s3}/default/{key}", timeout=S3_TIMEOUT)
+
+
 def put_and_find(addr: str, s3: str, key: str, data: bytes) -> log_pb2.Delta:
     """Stores an object at the node `s3`, and gives the delta that the shard's
     leader at `addr` has of it since. A cluster answers a PUT once enough nodes have
-    it on disk, which is a moment before it is in the log (ADR-047)."""
+    it on disk, which is a moment before it is in the log (ADR-047).
+
+    The delta can be gone again before this looks, if every node has worked it off
+    by then (`I-L4`): then the object is stored once more."""
     before = health(addr).tip
     answer = put(s3, key, data)
     assert answer.status_code == 200, f"PUT {key}: {answer.status_code} {answer.text}"
@@ -89,6 +96,9 @@ def put_and_find(addr: str, s3: str, key: str, data: bytes) -> log_pb2.Delta:
         after = health(addr).tip
         found = read(addr, before + 1, after) if after > before else []
         new = [d for d in found if d.header.operation == CREATE]
+        if after > before and not found:
+            before = after
+            assert put(s3, key, data).status_code == 200, f"PUT {key} once more"
         time.sleep(0 if new else 0.1)
     assert len(new) == 1, f"one object, {len(new)} Create deltas"
     return new[0]

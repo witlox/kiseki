@@ -1,0 +1,10 @@
+--- a/crates/kiseki-server/src/integrity.rs
++++ b/crates/kiseki-server/src/integrity.rs
+@@ -115,6 +115,7 @@
+         while let Some(next) = owed.first_entry() {
+             if let Err(e) = self.audit.append_committed(next.get().clone()).await {
+                 tracing::error!(error = %e, left = owed.len(), "I-O7: not in the audit log yet");
++                owed.clear();
+                 return;
+             }
+             next.remove();

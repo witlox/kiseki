@@ -179,14 +179,13 @@ kiseki-client mount \
 ```bash
 kiseki-client --version
 kiseki-client whoami                       # scrapes /admin/whoami, falls back to /cluster/info
-kiseki-client namespaces list --access-request ID   # /admin/tenants/namespaces, with the tenant's approval
 kiseki-client quota                        # scrapes /metrics (gateway-counter usage proxy)
 kiseki-client topology                     # scrapes /admin/topology/shards
 ```
 
 Each takes an optional `--endpoint URL`. The default is `KISEKI_ENDPOINT`,
-or `http://localhost:9090`. The client sends no Bearer token. `whoami`,
-`namespaces` and `topology` hit admin-tier routes, so they fail unless the
+or `http://localhost:9090`. The client sends no Bearer token. `whoami`
+and `topology` hit admin-tier routes, so they fail unless the
 server runs with `KISEKI_ADMIN_AUTH_DISABLED=true` (see
 [REST API](../api/rest.md)).
 

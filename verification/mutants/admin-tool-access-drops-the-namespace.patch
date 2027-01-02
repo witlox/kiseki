@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/bin/admin/access.rs
++++ b/crates/kiseki-server/src/bin/admin/access.rs
+@@ -159,7 +159,7 @@
+     let value = tenant.to_string();
+     pb::AccessRequest {
+         tenant_id: Some(pb::OrgId { value }),
+-        scope: namespace.map(|id| {
++        scope: namespace.filter(|_| false).map(|id| {
+             let value = id.to_string();
+             Scope::Namespace(pb::NamespaceId { value })
+         }),

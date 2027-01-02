@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/bin/admin/access.rs
++++ b/crates/kiseki-server/src/bin/admin/access.rs
+@@ -86,7 +86,7 @@
+         ["list"] => Step::List,
+         _ => return Err(TAKES.into()),
+     };
+-    if let Some(left) = options.keys().next() {
++    if let Some(left) = options.keys().next().filter(|_| false) {
+         return Err(format!("{left} does not go with `{}`; {TAKES}", words[0]));
+     }
+     Ok((step, flags.target("access")?))

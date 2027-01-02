@@ -1,0 +1,13 @@
+--- a/crates/kiseki-control/src/grpc/control_service.rs
++++ b/crates/kiseki-control/src/grpc/control_service.rs
+@@ -442,9 +442,7 @@
+         pb::AccessLevel::ReadOnly | pb::AccessLevel::Unspecified => iam::AccessLevel::ReadOnly,
+         // The tenant would approve what does not exist, and later it might.
+         pb::AccessLevel::ReadWrite => {
+-            return Err(Status::unimplemented(
+-                "an approval opens reading only; nothing was asked",
+-            ));
++            iam::AccessLevel::ReadWrite
+         }
+     };
+     let hours = match req.duration_hours {

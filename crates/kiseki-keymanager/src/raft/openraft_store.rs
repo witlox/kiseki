@@ -412,6 +412,8 @@ impl OpenRaftKeyStore {
             voters,
             seats: raft_dir.map(|dir| dir.join(format!("{}.voters", kind.log_dir()))),
             tls: tls.map(|tls| tls.client),
+            // A keyserver is no node of the cluster.
+            left: kiseki_raft::Left::default(),
         };
         tended.start(raft.clone()).await.map_err(|e| {
             tracing::error!(node_id, error = %e, "key group: not begun");

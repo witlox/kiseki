@@ -369,18 +369,19 @@ pub enum ControlAuditAction {
         /// The change, in words.
         change: String,
     },
-    /// An organization, project, workload or namespace created with the policy
-    /// (compliance tags, quota) it starts with. Nothing sets either later.
+    /// `CreateOrganization`: with the compliance tags that it starts with.
     CreateTenancy {
-        /// `CreateOrganization`, `CreateProject`, `CreateWorkload` or
-        /// `CreateNamespace`.
-        rpc: &'static str,
-        /// Its id.
-        id: String,
-        /// The organization it is, or belongs to.
-        tenant: Option<OrgId>,
-        /// The policy, in words.
+        /// The tenant that it is. Its name is in no record.
+        tenant: OrgId,
+        /// The tags, in words.
         policy: String,
+    },
+    /// `ListNamespaces`, by a cluster admin.
+    ReadNamespaces {
+        /// Whose they are.
+        tenant: OrgId,
+        /// The access request that this tenant approved.
+        request_id: String,
     },
 }
 

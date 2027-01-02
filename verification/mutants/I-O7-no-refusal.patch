@@ -1,0 +1,11 @@
+--- a/crates/kiseki-crypto/src/onlookers.rs
++++ b/crates/kiseki-crypto/src/onlookers.rs
+@@ -86,7 +86,7 @@
+ /// # Errors
+ /// The kernel refuses, or the platform has no such call.
+ pub fn shut_out() -> std::io::Result<()> {
+-    crate::mem_protect::set_readable(false)
++    crate::mem_protect::set_readable(true)
+ }
+ 
+ /// What is to be seen now.

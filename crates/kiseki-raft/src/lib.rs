@@ -49,7 +49,7 @@ pub use membership::{
 };
 pub use peer_disks::PeerDisks;
 pub use stand::{open, voters_change, votes};
-pub use tend::{finish_change, seats, Tended};
+pub use tend::{finish_change, seats, Left, Tended};
 pub use voter_changes::VoterChanges;
 #[allow(
     missing_docs,

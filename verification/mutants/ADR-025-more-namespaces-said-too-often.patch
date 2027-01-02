@@ -1,0 +1,11 @@
+--- a/crates/kiseki-control/src/grpc/organizations.rs
++++ b/crates/kiseki-control/src/grpc/organizations.rs
+@@ -206,7 +206,7 @@
+         let mut listed = kept.namespaces(tenant, after).await?;
+         // Before it is cut, or one that is approved might never be in what is left.
+         listed.retain(|n| approval.as_ref().is_none_or(|a| covered(a, n.id)));
+-        let more = listed.len() > LISTED_AT_ONCE;
++        let more = listed.len() >= LISTED_AT_ONCE;
+         listed.truncate(LISTED_AT_ONCE);
+         let mut names = if approval.is_none() {
+             kept.names(tenant).await

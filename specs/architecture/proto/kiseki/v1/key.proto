@@ -117,20 +117,6 @@ service TenantKeyStoreService {
 
 // --- Tenant KMS integration (called by server processes, not keyserver) ---
 
-service TenantKeyService {
-  // Rotate tenant key via tenant KMS.
-  rpc RotateTenantKey(RotateTenantKeyRequest) returns (RotateTenantKeyResponse);
-
-  // Execute crypto-shred — destroy tenant KEK.
-  rpc CryptoShred(CryptoShredRequest) returns (CryptoShredResponse);
-
-  // Trigger full re-encryption (key compromise).
-  rpc FullReEncrypt(FullReEncryptRequest) returns (FullReEncryptResponse);
-
-  // Check tenant KMS reachability.
-  rpc CheckKmsHealth(CheckKmsHealthRequest) returns (CheckKmsHealthResponse);
-}
-
 // --- Messages ---
 
 message FetchMasterKeyRequest {
@@ -230,47 +216,6 @@ message KeyManagerHealthResponse {
   repeated uint64 raft_members = 2;
   uint64 leader = 3;
   bool healthy = 4;
-}
-
-message RotateTenantKeyRequest {
-  OrgId tenant_id = 1;
-  string triggered_by = 2;
-}
-
-message RotateTenantKeyResponse {
-  KeyEpoch new_epoch = 1;
-}
-
-message CryptoShredRequest {
-  OrgId tenant_id = 1;
-  bool force_without_hold_check = 2; // ADR-010
-}
-
-message CryptoShredResponse {
-  bool kek_destroyed = 1;
-  uint64 compositions_affected = 2;
-  uint64 chunks_refcount_decremented = 3;
-  uint64 chunks_gc_eligible = 4;
-  uint64 chunks_held_by_retention = 5;
-  DeltaTimestamp timestamp = 6;
-}
-
-message FullReEncryptRequest {
-  OrgId tenant_id = 1;
-  string reason = 2;
-}
-
-message FullReEncryptResponse {
-  string job_id = 1; // background job tracking
-}
-
-message CheckKmsHealthRequest {
-  OrgId tenant_id = 1;
-}
-
-message CheckKmsHealthResponse {
-  bool reachable = 1;
-  uint64 latency_ms = 2;
 }
 
 message TenantKeysRequest {

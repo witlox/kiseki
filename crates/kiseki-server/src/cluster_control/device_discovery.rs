@@ -62,6 +62,10 @@ const EXCLUDED_FSTYPES: &[&str] = &[
     "vfat", // EFI/boot — adversary may flag if a real workload mounts vfat for data
 ];
 
+/// Mounts whose files are deleted without asking: by the system, and by systemd for a service with
+/// `PrivateTmp=yes`.
+const EMPTIED: &[&str] = &["/tmp", "/var/tmp"];
+
 /// Mount points that are always excluded even when their fstype is
 /// real-storage. These are kernel + container-runtime overlays that
 /// look like real disks but are not durable storage.
@@ -205,6 +209,7 @@ fn parse_mounts(content: &str) -> Vec<ParsedMount> {
 ///   - mount point is an actual directory (drops bind-mounted *files*
 ///     like docker's `/etc/resolv.conf` on `/dev/sdX` — fjall opens
 ///     directories, so a file-mount is unusable)
+///   - mount point not one that is emptied ([`EMPTIED`]), if it is not tagged
 ///   - mount point not under [`EXCLUDED_PATH_PREFIXES`] (no exception:
 ///     even an operator-tagged `/proc/...` is a config error)
 ///
@@ -245,6 +250,10 @@ fn filter_real_storage(mounts: Vec<ParsedMount>, tags: &DeviceTagMap) -> Vec<Par
             // which is the right behaviour: a stale /proc/mounts entry
             // for a removed mount point is not a viable storage device.
             m.mount_point.is_dir()
+        })
+        .filter(|m| {
+            let emptied = EMPTIED.iter().any(|p| m.mount_point == Path::new(p));
+            tags.tag_for(&m.mount_point).is_some() || !emptied
         })
         .filter(|m| {
             let p = m.mount_point.to_string_lossy();
@@ -634,6 +643,18 @@ tmpfs {} tmpfs rw 0 0
         let tagged = filter_real_storage(mounts, &DeviceTagMap::parse(&tag_input));
         assert_eq!(tagged.len(), 1);
         assert_eq!(tagged[0].mount_point, fast_small);
+    }
+
+    /// With `PrivateTmp=yes` systemd gives a service a mount of its own there, on the disk of the
+    /// system, and deletes what is in it when the service stops.
+    #[test]
+    fn what_is_emptied_keeps_no_data() {
+        let content = "/dev/nvme0n1p2 /var/tmp ext4 rw 0 0\n/dev/nvme0n1p2 /tmp ext4 rw 0 0\n";
+        let kept = |tags| filter_real_storage(parse_mounts(content), &DeviceTagMap::parse(tags));
+        assert_eq!(kept("").len(), 0);
+        let tagged = kept("/var/tmp=fast-small");
+        assert_eq!(tagged.len(), 1);
+        assert_eq!(tagged[0].mount_point, Path::new("/var/tmp"));
     }
 
     #[test]

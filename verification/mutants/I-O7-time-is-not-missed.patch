@@ -1,0 +1,11 @@
+--- a/crates/kiseki-crypto/src/onlookers.rs
++++ b/crates/kiseki-crypto/src/onlookers.rs
+@@ -159,7 +159,7 @@
+             let now = Instant::now();
+             let mut there = signs();
+             if now.saturating_duration_since(last) >= stood_still {
+-                there.insert(Sign::StoodStill);
++                there.remove(&Sign::StoodStill);
+             }
+             last = now;
+             if !each(now, there) {

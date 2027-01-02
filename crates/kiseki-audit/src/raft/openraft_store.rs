@@ -122,6 +122,8 @@ pub struct OpenRaftAuditStore {
     node_id: u64,
     /// Where the voters that the group had are kept.
     seats: Option<std::path::PathBuf>,
+    /// Who has left the cluster.
+    left: kiseki_raft::Left,
     /// How full the nodes said their disks are, if this one leads.
     fills: std::sync::Mutex<Fills>,
     /// What it said, as the group's leader, to those that hand over files.
@@ -227,6 +229,7 @@ impl OpenRaftAuditStore {
         let voters = initial_members(node_id, peers);
         let configured = voters.clone();
         let seats = data_dir.map(|dir| dir.join("raft").join("audit.voters"));
+        let left = kiseki_raft::Left::default();
         let tended = kiseki_raft::Tended {
             group: AUDIT_RAFT_GROUP_ID,
             node: node_id,
@@ -235,6 +238,7 @@ impl OpenRaftAuditStore {
             voters,
             seats: seats.clone(),
             tls: None,
+            left: left.clone(),
         };
         tended.start(raft.clone()).await.map_err(|e| {
             tracing::warn!(error = %e, "audit raft: not begun");
@@ -248,6 +252,7 @@ impl OpenRaftAuditStore {
             configured,
             node_id,
             seats,
+            left,
             fills: std::sync::Mutex::default(),
             heard: std::sync::Mutex::default(),
         })
@@ -307,6 +312,12 @@ impl OpenRaftAuditStore {
         if let Err(error) = self.raft.shutdown().await {
             tracing::warn!(%error, "audit raft: did not stop in order");
         }
+    }
+
+    /// Where this node notes which nodes have left the cluster: they lose their votes here.
+    #[must_use]
+    pub fn left(&self) -> &kiseki_raft::Left {
+        &self.left
     }
 
     /// The audit group's current leader, if one is known.

@@ -130,14 +130,14 @@ ACCEPTED: dict[str, dict[str, int]] = {
         # A tenancy's id, and an access key's: the server makes the latter, and
         # one of a request is recorded only if it has that form (20 letters). So is a pass's.
         # A Kerberos ticket's is a digest.
-        "Named(id)": 5,
+        "Named(id)": 4,
         "Named(namespace_id)": 2,
         "Named(ns)": 2,
         "Named(policy)": 1,
         # Who vouched for a session or a pass, in the tenant's own log: the tenant's admin
         # entered both, and I-Acc10 wants them named. They say nothing of whom.
         "Named(provider)": 3,
-        "Named(request_id)": 2,
+        "Named(request_id)": 3,
         "Named(scope)": 1,
         "Named(signing_key)": 2,
         "Named(tags)": 1,
@@ -191,7 +191,6 @@ ACCEPTED: dict[str, dict[str, int]] = {
     },
     "crates/kiseki-server/src/web/tenant_reads.rs": {
         "Named(&r.id)": 1,
-        "Typed(&id)": 1,
         "Typed(&r.requester_id)": 1,
     },
 }

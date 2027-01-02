@@ -6,13 +6,6 @@
 //! `specs/architecture/api-contracts.md:38`, and
 //! `tests/pipeline_integration.rs::composition_does_not_emit_deltas_to_log`
 //! asserts it.
-//!
-//! This doc previously said composition mutations "emit deltas to the log
-//! shard … per api-contracts.md", citing as authority the one file that
-//! says the opposite. Five of the seven helpers here are live and called
-//! from the gateway; `emit_delta` and `emit_chunk_and_delta_with_forwarding`
-//! are left over from the superseded Composition → Log design and have no
-//! callers.
 
 use kiseki_common::ids::{ChunkId, ChunkRef, NodeId, OrgId, SequenceNumber, ShardId};
 use kiseki_common::time::{ClockQuality, DeltaTimestamp, HybridLogicalClock, WallTime};
@@ -25,16 +18,11 @@ use kiseki_log::traits::{
     AppendChunkAndDeltaRequest, AppendDeltaRequest, AppendForwarder, LogOps, Placed,
 };
 
-/// Emit a delta to the log for a composition mutation.
-///
-/// **No callers.** Left over from the superseded Composition → Log design;
-/// `CompositionStore` does not call this and must not — see the module doc.
-/// The payload is the composition ID serialized as bytes (opaque to
-/// the log per I-L7).
+/// Append a delta that has no chunks of its own. The payload is opaque to the log (`I-L7`).
 ///
 /// Returns the assigned `SequenceNumber` on success, or the `LogError`
 /// on failure (e.g., `KeyOutOfRange` for stale shard map routing).
-pub async fn emit_delta<L: LogOps + ?Sized>(
+async fn emit_delta<L: LogOps + ?Sized>(
     log: &L,
     shard_id: ShardId,
     tenant_id: OrgId,
@@ -122,83 +110,6 @@ pub async fn emit_namespace_create<L: LogOps + ?Sized>(
         payload,
     )
     .await
-}
-
-/// Phase 16b D-4: emit a `ChunkAndDelta` proposal so the
-/// `cluster_chunk_state` rows for the new chunks land in the per-shard
-/// Raft state machine atomically with the delta itself. Falls back to
-/// plain `append_delta` when `new_chunks` is empty.
-#[allow(clippy::too_many_arguments)]
-pub async fn emit_chunk_and_delta<L: LogOps + ?Sized>(
-    log: &L,
-    shard_id: ShardId,
-    tenant_id: OrgId,
-    operation: OperationType,
-    hashed_key: [u8; 32],
-    chunk_refs: Vec<ChunkRef>,
-    payload: Vec<u8>,
-    new_chunks: Vec<NewChunkMeta>,
-) -> Result<SequenceNumber, LogError> {
-    let timestamp = now_timestamp();
-    let delta = AppendDeltaRequest {
-        shard_id,
-        tenant_id,
-        operation,
-        timestamp,
-        hashed_key,
-        chunk_refs,
-        payload,
-        has_inline_data: false,
-    };
-    if new_chunks.is_empty() {
-        log.append_delta(delta).await
-    } else {
-        log.append_chunk_and_delta(AppendChunkAndDeltaRequest {
-            delta,
-            new_chunks,
-            inline_payloads: vec![],
-        })
-        .await
-    }
-}
-
-/// ADR-042 §4 forwarding-aware sibling of [`emit_chunk_and_delta`].
-/// Routes through the `*_with_forwarding` `LogOps` methods so an
-/// openraft `ForwardToLeader` hint reaches the caller as
-/// [`LogError::ForwardToLeader { leader_node_id, .. }`] instead of
-/// being collapsed onto `LeaderUnavailable`.
-#[allow(clippy::too_many_arguments)]
-pub async fn emit_chunk_and_delta_with_forwarding<L: LogOps + ?Sized>(
-    log: &L,
-    shard_id: ShardId,
-    tenant_id: OrgId,
-    operation: OperationType,
-    hashed_key: [u8; 32],
-    chunk_refs: Vec<ChunkRef>,
-    payload: Vec<u8>,
-    new_chunks: Vec<NewChunkMeta>,
-) -> Result<SequenceNumber, LogError> {
-    let timestamp = now_timestamp();
-    let delta = AppendDeltaRequest {
-        shard_id,
-        tenant_id,
-        operation,
-        timestamp,
-        hashed_key,
-        chunk_refs,
-        payload,
-        has_inline_data: false,
-    };
-    if new_chunks.is_empty() {
-        log.append_delta_with_forwarding(delta).await
-    } else {
-        log.append_chunk_and_delta_with_forwarding(AppendChunkAndDeltaRequest {
-            delta,
-            new_chunks,
-            inline_payloads: vec![],
-        })
-        .await
-    }
 }
 
 /// Build the exact [`AppendChunkAndDeltaRequest`] that
@@ -463,6 +374,13 @@ mod tests {
             Ok(SequenceNumber(1))
         }
 
+        async fn append_chunk_and_delta_with_forwarding(
+            &self,
+            req: AppendChunkAndDeltaRequest,
+        ) -> Result<SequenceNumber, LogError> {
+            self.append_chunk_and_delta(req).await
+        }
+
         async fn read_deltas(
             &self,
             _req: ReadDeltasRequest,
@@ -545,14 +463,16 @@ mod tests {
     #[tokio::test]
     async fn empty_new_chunks_takes_plain_append_delta_path() {
         let log = RecordingLog::default();
-        emit_chunk_and_delta(
+        emit_chunk_and_delta_forwarding_to(
             &log,
+            None,
             shard(),
             tenant(),
             OperationType::Create,
             [0xAA; 32],
             vec![],
             b"payload".to_vec(),
+            vec![],
             vec![],
         )
         .await
@@ -590,8 +510,9 @@ mod tests {
             },
         ];
 
-        emit_chunk_and_delta(
+        emit_chunk_and_delta_forwarding_to(
             &log,
+            None,
             shard(),
             tenant(),
             OperationType::Create,
@@ -602,6 +523,7 @@ mod tests {
             ],
             b"payload".to_vec(),
             new_chunks.clone(),
+            vec![],
         )
         .await
         .expect("ok");

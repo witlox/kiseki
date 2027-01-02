@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/runtime.rs
++++ b/crates/kiseki-server/src/runtime.rs
+@@ -5326,7 +5326,7 @@
+ /// A timer of no length ends the process, so 0 is as soon as it can be.
+ fn flush_interval_of(set: Option<&str>) -> std::time::Duration {
+     let ms: u64 = set.and_then(|s| s.parse().ok()).unwrap_or(100);
+-    std::time::Duration::from_millis(ms.max(1))
++    std::time::Duration::from_millis(ms)
+ }
+ 
+ /// Put the tenant of the caller's workload certificate into the request

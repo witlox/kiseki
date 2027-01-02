@@ -1,8 +1,7 @@
-diff --git a/crates/kiseki-server/src/cluster_control/state_machine.rs b/crates/kiseki-server/src/cluster_control/state_machine.rs
 --- a/crates/kiseki-server/src/cluster_control/state_machine.rs
 +++ b/crates/kiseki-server/src/cluster_control/state_machine.rs
-@@ -2339,7 +2339,6 @@
-             inner.crypto_boundaries = snap.crypto_boundaries;
+@@ -2378,7 +2378,6 @@
+             inner.organizations = snap.organizations;
              inner.shard_bounds = snap.shard_bounds;
              inner.cache = snap.cache;
 -            inner.capacity_kept.get_mut().clear();

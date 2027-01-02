@@ -1017,18 +1017,20 @@ Feature: Multi-node Raft — replication, failover, and consistency (ADR-026)
     Then every node takes writes again
     And with the shard of one bucket in maintenance, every node refuses writes to it only
 
-  # I-A7 / I-T4: an approval permits the read, on every node. The three
-  # nodes each do one part, so an approval kept on the node that took it
-  # fails here. The request named decides even though the cluster has opted
-  # in to unapproved reads, which it has only so that the steps can read a
-  # tenant's trail; the refusal without a request is in the I-A3 scenario.
+  # I-A7 / I-T4: an approval permits the read, on every node, to who asked for it and to nobody
+  # else. The three nodes each do one part, so an approval kept on the node that took it fails here.
+  # The request named decides even though the cluster has opted in to unapproved reads, which it has
+  # only so that the steps can read a tenant's trail; the refusal without a request is in the I-A3
+  # scenario. Both reads that an approval opens are made: the list of the tenant's namespaces with
+  # kiseki-admin, and the record of an object over HTTP.
   @integration @multi-node @cross-node @lemma:I-A7
-  Scenario: A cluster admin reads a tenant's projects only under that tenant's approval
+  Scenario: A cluster admin sees a tenant's namespaces only under that tenant's approval
     Given a 3-node mTLS kiseki cluster with cross-tenant audit reads enabled
-    And two tenants with a project each on node-3
+    And two tenants with a bucket and an object each
     When a cluster admin asks on node-1 for access to both, and on node-2 the first tenant grants one request and denies another and the second tenant grants its own
-    Then node-3 shows the first tenant's project, and only that, under the first tenant's approval
-    And node-3 refuses the denied request and answers the first tenant's project as missing under the second tenant's approval
+    Then node-3 lists the first tenant's namespace, and only that, under the first tenant's approval
+    And node-3 refuses the same to another cluster admin, under the denied request and under the second tenant's approval
+    And node-3 shows the record of the first tenant's object under that approval, and as missing under the second tenant's
     And every node's audit log holds the one permitted list and the one permitted read in the first tenant's trail
     And after a restart node-3 still accepts the approval and refuses the denied request
 
@@ -1266,6 +1268,18 @@ Feature: Multi-node Raft — replication, failover, and consistency (ADR-026)
     When node-4 is back
     Then within 120 seconds node-5 is evicted
     And within 120 seconds the audit log says from when on the records of node-5 are missing
+
+  # ADR-035, 2027-01-02: a node that is gone for good gives up its votes in the control plane and the audit
+  # log too. Of four voters two can be down if one of them was evicted, and the cluster goes on.
+  @integration @multi-node @cross-node
+  Scenario: A node that was evicted no longer counts for the majority of the control plane (F-O8)
+    Given a 4-node mTLS kiseki cluster of its own
+    When the operator drains node-4
+    Then within 120 seconds node-4 is evicted
+    And node-4's server process exits on its own
+    And within 60 seconds nodes 1, 2 and 3 alone vote in the control plane and the audit log
+    When node-3 is killed for good
+    Then within 60 seconds a cluster admin can change the cluster's settings, and it is on record
 
   # ADR-033 §4 (Phase B): the control-plane Raft group's apply hook
   # creates the new shard's per-shard Raft group locally on every

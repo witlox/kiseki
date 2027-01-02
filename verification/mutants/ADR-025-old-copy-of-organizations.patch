@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/organizations.rs
++++ b/crates/kiseki-server/src/cluster_control/organizations.rs
+@@ -158,8 +158,6 @@
+ impl OrganizationsAdmin {
+     /// This node's copy, with all that was committed when this was called.
+     async fn current(&self) -> Result<ControlStateMachine, Status> {
+-        let current = self.store.catch_up(CATCH_UP_WAIT).await;
+-        current.map_err(|e| Status::unavailable(e.to_string()))?;
+         Ok(self.store.state())
+     }
+ }

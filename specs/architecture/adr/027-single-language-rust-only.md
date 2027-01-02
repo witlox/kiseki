@@ -32,7 +32,7 @@ Concretely:
    - `kiseki-cli` — admin CLI
    - The `control/pkg/audit` half is absorbed into `kiseki-audit`
    - The `control/pkg/advisory` half is absorbed into `kiseki-advisory`
-2. **gRPC/protobuf stays as the wire boundary.** `kiseki-control` serves `ControlService`, `AuditExportService`, and policy endpoints over gRPC. `kiseki-server` consumes them as a client. No in-process shortcut across the boundary, even though both sides are now Rust.
+2. **gRPC/protobuf stays as the wire boundary.** `kiseki-control` serves `ControlService`, `AuditExportService`, and policy endpoints over gRPC. `kiseki-server` consumes them as a client. No in-process shortcut across the boundary, even though both sides are now Rust. (2027-01-02: nobody ever served `AuditExportService`; it is removed. A tenant's receiver fetches its records from `ControlService`, ADR-009.)
 3. **Architectural firewall is enforced by crate dependencies, not by language.** `kiseki-control` and `kiseki-cli` depend only on `kiseki-common` and `kiseki-proto`. They MUST NOT depend on any data-path crate (`kiseki-log`, `kiseki-chunk`, `kiseki-composition`, `kiseki-view`, `kiseki-gateway-*`, `kiseki-client`, `kiseki-keymanager`). Enforced by a `cargo-deny` or workspace-level architectural lint at CI.
 4. **Control plane binaries live alongside data-plane binaries** in `crates/bin/`:
    - `bin/kiseki-control/` (new)

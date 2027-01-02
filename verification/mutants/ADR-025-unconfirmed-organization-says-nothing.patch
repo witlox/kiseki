@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/hold_registry.rs
++++ b/crates/kiseki-server/src/cluster_control/hold_registry.rs
+@@ -312,7 +312,7 @@
+             "not confirmed",
+             "Look at the list of requests before you try again",
+         ),
+-        Reach::Majority if op == "CreateOrganization" => (
++        Reach::Majority if op == "CreateOrg" => (
+             "not confirmed",
+             "Look at `tenant list`: if the name is there, it was made",
+         ),

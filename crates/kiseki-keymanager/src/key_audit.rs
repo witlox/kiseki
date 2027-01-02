@@ -39,6 +39,8 @@ pub enum KeyEventKind {
     Destruction,
     /// A step towards a key of a tenant's own, at its external provider (ADR-028).
     Provider,
+    /// Somebody may get at the keys in this keyserver's memory (I-O7).
+    Exposed,
 }
 
 /// One record.
@@ -52,6 +54,8 @@ pub struct KeyRecord {
     pub actor: AuditText,
     /// What, with the phase first so a clipped record still shows it.
     pub description: AuditText,
+    /// When, by this keyserver's clock ([`now_ms`]). It may be recorded much later.
+    pub at_ms: u64,
 }
 
 /// Where key-lifecycle records are committed.
@@ -128,6 +132,7 @@ impl KeyAction {
             tenant: self.tenant,
             actor: clip(self.actor.clone(), MAX_ACTOR_BYTES),
             description: clip(audit_text![phase, ": ", self.what], MAX_DESCRIPTION_BYTES),
+            at_ms: now_ms(),
         }
     }
 }
@@ -315,6 +320,7 @@ impl ForwardedKeyAudit {
                 KeyEventKind::Rotation => pb::ForwardedAuditEventType::KeyRotation,
                 KeyEventKind::Destruction => pb::ForwardedAuditEventType::KeyDestruction,
                 KeyEventKind::Provider => pb::ForwardedAuditEventType::PolicyChange,
+                KeyEventKind::Exposed => pb::ForwardedAuditEventType::SecurityDowngradeEnabled,
             }
             .into(),
             tenant_id: record
@@ -323,7 +329,7 @@ impl ForwardedKeyAudit {
                 .unwrap_or_default(),
             actor: record.actor.as_str().to_owned(),
             description: record.description.as_str().to_owned(),
-            timestamp: Some(now()),
+            timestamp: Some(at(record.at_ms)),
             declared_origin: String::new(),
         };
         loop {
@@ -366,12 +372,17 @@ impl KeyAudit for ForwardedKeyAudit {
     }
 }
 
-/// This keyserver's clock. It does not measure its own synchronisation, so
-/// the quality is `Unsync`; the audit log's sequence is what orders records.
-fn now() -> pb::DeltaTimestamp {
-    let ms = std::time::SystemTime::now()
+/// This keyserver's clock.
+#[must_use]
+pub fn now_ms() -> u64 {
+    std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+/// It does not measure its own synchronisation, so the quality is `Unsync`; the audit log's
+/// sequence is what orders records.
+fn at(ms: u64) -> pb::DeltaTimestamp {
     pb::DeltaTimestamp {
         hlc: Some(pb::HybridLogicalClock {
             physical_ms: ms,

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/config.rs
++++ b/crates/kiseki-server/src/config.rs
+@@ -425,7 +425,7 @@
+ /// stops the node: taken for none, a misspelt node id made a cluster of its own.
+ fn given<T: std::str::FromStr>(name: &str) -> Option<T> {
+     let raw = std::env::var(name).unwrap_or_default();
+-    parse_given(name, &raw).unwrap_or_else(|e| panic!("{e}"))
++    parse_given(name, &raw).unwrap_or_default()
+ }
+ 
+ fn parse_given<T: std::str::FromStr>(name: &str, raw: &str) -> Result<Option<T>, String> {

@@ -142,7 +142,6 @@ are not documented here.
   - `/admin/keys/status`
   - `/admin/pools`, `/admin/probe`
   - `/admin/storage/compactor`, `/admin/storage/cluster-capacity`
-  - `/admin/tenants/orgs|projects|workloads|namespaces|describe`
   - `/admin/topology/shards`, `/admin/topology/forwarding`
   - `/admin/topology/namespaces` (with `compliance_tags`), `/admin/topology/namespaces/{ns}/read-staleness` (`max_age_ms`: 2000 to 10000, or `null`)
 - Test-only knobs under `/admin/test/*`, active only with
@@ -150,20 +149,19 @@ are not documented here.
 
 ### Reads of a tenant's data
 
-`GET` on `/admin/tenants/projects`, `/workloads`, `/namespaces`, on
-`/admin/tenants/describe` for anything but an organization, and on
-`/admin/composition/{id}` returns a tenant's data. Each needs
-`?access_request=<id>`: a request made with `ControlService.RequestAccess`
-that the tenant's admin approved and whose window is still open.
+`GET /admin/composition/{id}` returns a tenant's data. It needs
+`?access_request=<id>`: a request made with [`kiseki-admin access request`](cli.md#access)
+that the tenant's admin approved and whose window is still open. A tenant's
+namespaces are not shown over HTTP: see
+[`kiseki-admin tenant namespaces`](cli.md#tenant).
 
+- The node sees a token and not who has it, so it does not check that it was this admin who asked.
 - Without one the answer is `403`. An approval taken on another node may need a
   moment to reach this one.
-- Lists hold the approving tenant's rows only. Another tenant's object is
-  answered `404`, as a missing one is.
+- Another tenant's object is answered `404`, as a missing one is.
 - An approval for one namespace reaches that namespace and its objects.
 - The read is recorded in the tenant's audit trail before it is answered. If it
   cannot be recorded the answer is `503`.
 
 On a server with `KISEKI_AUDIT_CROSS_TENANT_READ=true`, a development opt-in,
-the request may be left out. Lists then need `?tenant=<org id>`. The read is
-still recorded.
+the request may be left out. The read is still recorded.

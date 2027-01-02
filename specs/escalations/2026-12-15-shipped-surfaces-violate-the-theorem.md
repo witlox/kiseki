@@ -1,8 +1,8 @@
 # Shipped behaviour that violates the theorem, hidden by the docs
 
-**Status** (2027-01-02): **partly open.** Row 8 is settled: the backup that held no data
-was taken out, with its route and its button (#708). Left: row 9, `check_integrity` and
-`lock_memory_pages` have no caller in the server.
+**Status** (2027-01-02): **§1 is settled; of §2 three reports were looked at again, and the rest was not.** Row 8: the backup that held no data was taken out, with
+its route and its button (#708). Row 9, the last one: a server refuses other programs of its user,
+and watches for what would let one look anyway (ADR-018, amendment of 2027-01-02).
 
 **Earlier status** (2026-12-26): **open for some rows of §1.** Fixed: 2, 3, 4, 5
 (GH #109), 6 (GH #363: `kiseki-admin keys shred` reaches the keyserver;
@@ -42,7 +42,7 @@ Defects already tracked elsewhere are listed in §3, not duplicated.
 | 6 | **Crypto-shred has no production caller.** *Fixed: `ShredTenantKeys` ships since 2026-12-26 (#363), and asks for retention holds first since 2026-12-29 (ADR-010).* | (N)'s shred line; C2 | `shred_tenant` and `check_shred_allowed` (`kiseki-crypto/src/shred.rs:21`, `:56`) are called only from that file's tests |
 | 7 | **Certificate revocation is not applied.** `KISEKI_CRL_PATH` is parsed and ignored | (N): a revoked principal keeps access | `server_config_with_crl` has no caller outside its own module (only test comments mention it). **Partly fixed 2026-12-16 (GH #339):** the S3, NFS, pNFS DS and fabric TCP-framed listeners now apply the CRL, and an unreadable CRL stops the node; the data-path and advisory gRPC listeners followed the same day; the keyserver's gRPC listener still does not |
 | 8 | **Backups capture no shards** on either path | not a clause — operator expectation; Π | `admin_grpc.rs:62` `EmptyShardProvider`; `web/admin_extra.rs:3308` `create_snapshot(&[])` |
-| 9 | **The runtime integrity monitor is unwired** | Π (`I-O7`) | `check_integrity`, `disable_core_dumps`, `lock_memory_pages` have no caller outside `integrity.rs` and acceptance steps |
+| 9 | **The runtime integrity monitor is unwired.** *Fixed 2027-01-02: built anew, see the amendment of ADR-018.* | Π (`I-O7`) | `check_integrity`, `disable_core_dumps`, `lock_memory_pages` have no caller outside `integrity.rs` and acceptance steps |
 | 10 | **ControlService admin check is bypassable.** *Fixed 2026-12-18: `extract_role` reads only the role that the server put into the request.* `extract_role` trusts the caller-supplied metadata key `x-kiseki-role` and, when it is absent, returns `ClusterAdmin` ("dev mode, assume admin"). Nothing sets the key from the certificate, though the doc comment says an interceptor does. ControlService is served on the data-path port | (N), and `I-T4` (cluster-admin access requires tenant approval) | `kiseki-control/src/grpc/authz.rs:39-55`; no other occurrence of `x-kiseki-role` in `crates/`; mounted at `runtime.rs:3276` |
 | 11 | **Fixed 2026-12-26: it sends the token in `KISEKI_ADMIN_TOKEN`.** Before: **`kiseki-admin` cannot authenticate.** It sends no `Authorization` header and reads no token, while every route it calls requires one (401 without a header, 503 if `KISEKI_ADMIN_TOKEN` is unset). The operator CLI works only with `KISEKI_ADMIN_AUTH_DISABLED=true` — which is how operators are pushed to open the admin tier | (N) once auth is disabled to make the CLI work | `kiseki_admin.rs:97-140` send no header (the only matches for `authorization` are an error comment at `:54` and tests at `:2844`, `:2851`); gate at `web/auth.rs:195-215` |
 | 12 | **StorageAdminService had no authorization check** (found 2026-12-17). It was served on the data-path port with no interceptor, so any certificate the cluster CA signed, a tenant's included, could drain nodes, split shards or change tuning; ADR-025 restricts it to admin-OU certificates. **Fixed 2026-12-17 when TLS is configured** (`storage_admin::admin_interceptor`); without TLS there is no check. SRE roles unbuilt (D29f) | (N), `I-T4` | `runtime.rs` router (`add_service(storage_admin_svc)`, no layer) |
@@ -65,17 +65,17 @@ COMMIT reaches `gateway.fsync_pending()`; its only call site is
 | The FUSE client ships plaintext over a plaintext native transport; client-side encryption (`domain-model.md` §6) is unbuilt. Two auditors independently. *The transport: fixed 2026-12-26, the mount takes a certificate (ADR-042 §2.2). Client-side encryption is still unbuilt* | (N) against the A-E4 network observer | `kiseki_client.rs:394`; `remote_http.rs:31-34` |
 | Remote `fsync_pending` is the trait default `Ok(())`; no override in `native_remote.rs`, `remote_http.rs` or `remote_nfs/v4.rs` (re-verified by the admin auditor; the only override is `mem_gateway.rs:1689`) | (R)'s POSIX floor; (D) | `kiseki-gateway/src/ops.rs:257-259` |
 | NFSv3 COMMIT flushes the gateway write buffer but never calls `fsync_pending()`, so neither NFS version drains the group-commit windows on fsync. Two auditors independently. *Fixed 2026-12-23 for both versions; the pNFS data server not checked* | (D), (R)'s POSIX floor | `nfs3_server.rs:999-1008`; the only production `fsync_pending()` caller is `native/server.rs:956` |
-| No shipped client calls the native `GatewayDataService` `Fsync` RPC, so that one production fsync path has no caller | (D) | found while editing `docs/guide`; not traced |
+| No shipped client calls the native `GatewayDataService` `Fsync` RPC, so that one production fsync path has no caller. *Fixed (read 2027-01-02): the FUSE mount does* | (D) | found while editing `docs/guide`; not traced |
 | NFSv3 SETATTR applies mode only; chown, truncate and utimes are dropped with an OK reply. *Truncate fixed 2026-12-23* | (D)/(R) | `nfs3_server.rs:585-627` |
 | `/ui/api/ops/{maintenance,backup,scrub}` log an event and return ok. Two auditors independently. *Maintenance fixed 2026-12-31:* the endpoint is gone, and `kiseki-admin maintenance` sets it on every node (ADR-025) | operator safety; maintenance does not freeze writes | `web/api.rs:471-504` |
 | Device evacuation records progress and moves no data; SMART auto-evacuation has no caller | (D) once a device is removed | `storage_admin.rs:668-711`; `kiseki-chunk/src/device.rs:180` |
 | Every `TenantKmsProvider`, `InternalProvider` included, is constructed only in tests; KMIP/PKCS#11 do not exist. *2027-01-01: `InternalProvider` wraps what the tenant key group keeps, and a tenant can have a key of its own in a Vault (ADR-028 rev 3); the clients that nothing called are gone* | — | provider `::new` call sites |
-| NFS can silently drop TLS: the TLS config is built with `.ok()?` after the posture gate has passed on `cfg.tls.is_some()`, so an unreadable bundle yields `nfs_tls = None`. What `nfs_server` then does was **not traced** | (N) | `runtime.rs:2823`, `:2872-2881` |
+| NFS can silently drop TLS: the TLS config is built with `.ok()?` after the posture gate has passed on `cfg.tls.is_some()`, so an unreadable bundle yields `nfs_tls = None`. What `nfs_server` then does was **not traced**. *Fixed (read 2027-01-02): the server does not start* | (N) | `runtime.rs:2823`, `:2872-2881` |
 | No RPCSEC_GSS (Kerberos) | — | `kiseki-gateway/tests/rpcsec_gss.rs:6-11` |
 | Capacity and Raft metrics registered but never updated, so the documented alerts cannot fire | Π | per-field grep of `ServerMetrics` |
 | `kiseki-client cache --wipe` wipes a fresh empty pool, never existing ones. *Fixed 2026-12-31:* the option is gone; a mount wipes its own pool, and `cache --scrub` removes what killed mounts left (ADR-031 §12) | (N) via `I-CC12` if relied on | `kiseki_client.rs:646-675` |
 | `cluster_max_files` estimator sums across nodes with no replication divisor: overstates N× under RF=N | Π | `web/admin_extra.rs:1731` |
-| `KISEKI_CHUNK_FLUSH_INTERVAL_MS=0` reaches `tokio::time::interval(0)`, which panics | (P) | `runtime.rs:1332-1338` (not run) |
+| `KISEKI_CHUNK_FLUSH_INTERVAL_MS=0` reaches `tokio::time::interval(0)`, which panics. *Fixed 2027-01-02: 0 counts as 1* | (P) | `runtime.rs:1332-1338` (not run) |
 
 ## 3. Already tracked elsewhere (not duplicated)
 

@@ -1,0 +1,10 @@
+--- a/crates/kiseki-keymanager/src/keyserver.rs
++++ b/crates/kiseki-keymanager/src/keyserver.rs
+@@ -582,7 +582,6 @@
+             };
+             if let Err(e) = audit.commit(&record).await {
+                 tracing::error!(error = %e, "keyserver: I-O7: not in the audit log yet");
+-                break;
+             }
+             owed.remove(&sign);
+         }

@@ -55,10 +55,6 @@ pub struct UiState {
     pub master_keys: kiseki_gateway::master_keys::MasterKeySlot,
     /// How far it is with old system keys that are being retired. For the same command.
     pub(crate) key_status: Arc<crate::reseal::count::KeyStatus>,
-    /// Tenant store — orgs, projects, workloads.
-    pub tenants: Option<super::admin_extra::TenantHandle>,
-    /// Namespace store — exposed for the Tenants tab's namespace list.
-    pub namespaces: Option<super::admin_extra::NamespaceHandle>,
     /// I-T4: cluster admins' access requests, for the tenant reads. The
     /// same registry as the gRPC `ControlService`.
     pub access_requests: Option<Arc<dyn kiseki_control::iam::AccessRequestRegistry>>,
@@ -892,12 +888,7 @@ async fn admin_inspect_composition(
         Err(refused) => return refused.into_response(),
     };
     // Another tenant's object is answered as a missing one (I-T1).
-    let reached = comp.filter(|c| {
-        permit.reaches(
-            &c.tenant_id.0.to_string(),
-            Some(&c.namespace_id.0.to_string()),
-        )
-    });
+    let reached = comp.filter(|c| permit.reaches(c.tenant_id, c.namespace_id));
     let Some(comp) = reached else {
         return composition_not_found(&state, &comp_id_str).into_response();
     };
@@ -1199,10 +1190,12 @@ async fn admin_test_control_leader(State(state): State<UiState>) -> impl IntoRes
         }
         None => (None, Vec::new(), false),
     };
+    let audit_voters = state.audit.map(|audit| audit.voters());
     (
         axum::http::StatusCode::OK,
         axum::Json(serde_json::json!({
             "leader_id": leader, "voters": voters, "voters_change": change,
+            "audit_voters": audit_voters,
         })),
     )
 }
@@ -1377,8 +1370,6 @@ mod cluster_info_rev2_tests {
             audit: None,
             master_keys: kiseki_gateway::master_keys::MasterKeySlot::default(),
             key_status: Arc::default(),
-            tenants: None,
-            namespaces: None,
             access_requests: None,
             drain: None,
             auth: AuthConfig::default(),
@@ -1470,8 +1461,6 @@ mod cluster_info_rev2_tests {
             audit: None,
             master_keys: kiseki_gateway::master_keys::MasterKeySlot::default(),
             key_status: Arc::default(),
-            tenants: None,
-            namespaces: None,
             access_requests: None,
             drain: None,
             auth: AuthConfig::default(),
@@ -1563,8 +1552,6 @@ mod ui_router_auth_tests {
             audit: None,
             master_keys: kiseki_gateway::master_keys::MasterKeySlot::default(),
             key_status: Arc::default(),
-            tenants: None,
-            namespaces: None,
             access_requests: None,
             drain: None,
             auth: AuthConfig::default(),
@@ -1671,6 +1658,11 @@ mod ui_router_auth_tests {
             ("/admin/storage/pools/thresholds", StatusCode::NOT_FOUND),
             ("/admin/storage/devices/add", StatusCode::NOT_FOUND),
             ("/admin/tenants/delete", StatusCode::NOT_FOUND),
+            ("/admin/tenants/orgs", StatusCode::NOT_FOUND),
+            ("/admin/tenants/projects", StatusCode::NOT_FOUND),
+            ("/admin/tenants/workloads", StatusCode::NOT_FOUND),
+            ("/admin/tenants/namespaces", StatusCode::NOT_FOUND),
+            ("/admin/tenants/describe", StatusCode::NOT_FOUND),
             ("/admin/snapshots", StatusCode::NOT_FOUND),
             ("/admin/snapshots/restore", StatusCode::NOT_FOUND),
             ("/admin/keys/rotate", StatusCode::NOT_FOUND),
@@ -1942,8 +1934,6 @@ mod admin_inspect_composition_tests {
             audit: None,
             master_keys: kiseki_gateway::master_keys::MasterKeySlot::default(),
             key_status: Arc::default(),
-            tenants: None,
-            namespaces: None,
             access_requests: None,
             drain: None,
             auth: AuthConfig::default(),

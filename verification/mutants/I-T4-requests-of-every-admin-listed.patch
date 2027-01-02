@@ -1,0 +1,11 @@
+--- a/crates/kiseki-control/src/grpc/access_requests.rs
++++ b/crates/kiseki-control/src/grpc/access_requests.rs
+@@ -68,7 +68,7 @@
+         };
+         self.access_requests.caught_up().await?;
+         let mut all = self.access_requests.all().await;
+-        all.retain(|r| by.is_none_or(|by| r.requester_id == by));
++        let _ = by;
+         all.retain(|r| of.as_ref().is_none_or(|of| r.tenant_id == *of));
+         all.sort_by(|a, b| (b.requested_at_ms, &b.id).cmp(&(a.requested_at_ms, &a.id)));
+         let now_ms = wall_clock_ms();

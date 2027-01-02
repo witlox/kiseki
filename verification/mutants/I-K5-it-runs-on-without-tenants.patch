@@ -1,10 +1,10 @@
 --- a/crates/kiseki-keymanager/src/keyserver.rs
 +++ b/crates/kiseki-keymanager/src/keyserver.rs
-@@ -515,7 +515,6 @@
+@@ -528,7 +528,6 @@
      let result = tokio::select! {
          served = serving => served.map_err(|e| KeyserverError::Serve(e.to_string())),
          why = store.has_ended() => Err(KeyserverError::Ended("system", why)),
 -        why = tenants.has_ended() => Err(KeyserverError::Ended("tenant", why)),
          never = tells_of_its_votes(&store, &tenants) => match never {},
+         never = onlookers => match never {},
      };
- 

@@ -142,20 +142,36 @@ def _find_leader_with_retry(nodes: list, exclude_id: int | None = None) -> tuple
 #   * test_leader_elected
 
 
-def _wait_for_delta(node_id: int, seq: int, sealed: bytes) -> None:
-    """Until the log of a node has the delta, with the same bytes."""
+def _wait_for_delta(node_id: int, leader_id: int, seq: int, sealed: bytes) -> None:
+    """Until the log of a node has come to the delta, and has it with the same bytes.
+
+    A delta leaves the log of every node once all of them have worked it off
+    (`I-L4`), and that may be before this looks. Then the leader no longer has it
+    either; a node that lacks what the leader has is at fault."""
     deadline = time.monotonic() + scaled(10)
-    found: list[bytes] = []
+    tip, found = 0, []
     while time.monotonic() < deadline:
         try:
-            deltas = log.read(NODE_ADDRS[node_id], seq, seq)
-            found = [d.payload.ciphertext for d in deltas]
+            tip = log.health(NODE_ADDRS[node_id]).tip
+            found = [d.payload.ciphertext for d in log.read(NODE_ADDRS[node_id], seq, seq)]
+            if found or (tip >= seq and not log.read(NODE_ADDRS[leader_id], seq, seq)):
+                break
         except grpc.RpcError:
             pass
-        if found:
-            break
         time.sleep(0.2)
-    assert found == [sealed], f"delta {seq} at node {node_id}"
+    else:
+        pytest.fail(f"node {node_id} is at {tip} and has no delta {seq}, which its leader has")
+    assert found in ([sealed], []), f"delta {seq} at node {node_id}"
+
+
+def _wait_for_object(node_id: int, key: str, data: bytes) -> None:
+    """Until a node answers a GET with what was stored."""
+    deadline = time.monotonic() + scaled(10)
+    answer = log.get(NODE_S3[node_id], key)
+    while answer.status_code != 200 and time.monotonic() < deadline:
+        time.sleep(0.2)
+        answer = log.get(NODE_S3[node_id], key)
+    assert (answer.status_code, answer.content) == (200, data), f"{key} at node {node_id}"
 
 
 @pytest.mark.e2e
@@ -164,7 +180,7 @@ def test_cross_node_replication(cluster: ClusterInfo) -> None:
     leader_id, leader_addr = _find_leader(cluster.nodes)
     delta = log.put_and_find(leader_addr, NODE_S3[leader_id], "replicated", b"to all")
     for node_id in NODE_ADDRS:
-        _wait_for_delta(node_id, delta.header.sequence, delta.payload.ciphertext)
+        _wait_for_delta(node_id, leader_id, delta.header.sequence, delta.payload.ciphertext)
 
 
 @pytest.mark.e2e
@@ -204,11 +220,15 @@ def test_leader_failover(cluster: ClusterInfo) -> None:
     after = log.put_and_find(
         new_leader_addr, NODE_S3[new_leader_id], "after", b"after"
     )
-    _wait_for_delta(new_leader_id, before.header.sequence, before.payload.ciphertext)
+    _wait_for_object(new_leader_id, "before", b"before")
 
     # Restart the old leader.
     start_node(COMPOSE_FILE, leader_service)
     _wait_for_ready(leader_addr)
 
     for delta in (before, after):
-        _wait_for_delta(leader_id, delta.header.sequence, delta.payload.ciphertext)
+        _wait_for_delta(
+            leader_id, new_leader_id, delta.header.sequence, delta.payload.ciphertext
+        )
+    _wait_for_object(leader_id, "before", b"before")
+    _wait_for_object(leader_id, "after", b"after")

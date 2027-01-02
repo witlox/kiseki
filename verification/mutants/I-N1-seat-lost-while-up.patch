@@ -1,0 +1,11 @@
+--- a/crates/kiseki-raft/src/tend.rs
++++ b/crates/kiseki-raft/src/tend.rs
+@@ -182,7 +182,7 @@
+     }
+     for node in &seen.left {
+         let (votes, learns) = (seen.voters.contains(node), seen.learners.contains(node));
+-        let ended = seen.ended.contains(node);
++        let ended = !seen.answered.contains(node);
+         if (votes && (ended || seen.overdue.contains(node))) || (learns && ended) {
+             return Some(Change::Remove(*node));
+         }

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/organizations.rs
++++ b/crates/kiseki-server/src/cluster_control/organizations.rs
+@@ -110,7 +110,7 @@
+     pub(crate) async fn organizations(&self) -> Vec<Organization> {
+         let inner = self.inner.read().await;
+         let tagged = inner.staleness.tenant_tags.keys();
+-        let ids: BTreeSet<_> = inner.organizations.keys().chain(tagged).collect();
++        let ids: BTreeSet<_> = inner.organizations.keys().chain(tagged.take(0)).collect();
+         let all = ids.into_iter().filter_map(|id| inner.organization(*id));
+         all.collect()
+     }

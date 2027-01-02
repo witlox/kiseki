@@ -359,7 +359,7 @@ or fails. Make room and start it again.
 
 Tenant key rotation creates a new epoch for the tenant's KEK:
 
-1. Tenant admin initiates rotation via `RotateTenantKey(tenant)`.
+1. The tenant admin asks for it.
 2. The tenant KMS generates or rotates the key (provider-specific).
 3. New envelope wrappings use the new epoch.
 4. Old wrapped material remains valid until background re-wrapping
@@ -747,14 +747,21 @@ What ships:
   `MADV_DONTDUMP` when created (`kiseki-crypto/src/keys.rs`,
   `mem_protect.rs`; `MADV_DONTDUMP` is Linux-only).
 - Keys are zeroized on drop.
-- Disable core dumps yourself with `LimitCORE=0` in the systemd unit
-  (the shipped unit in [Deployment](deployment.md) does).
+- The server and the keyserver write no core file, and let no other program of their user attach
+  to them or read their memory (not under the `dev` profile). Only root can.
+- Both look every second for a debugger, for a guard that was taken away, and for a library from
+  outside (`LD_PRELOAD`). A debugger that holds the process stops this look as well. Then the sign is
+  that the process stood still for five seconds or more (`stood_still`), which a stopped or starved
+  server shows too. What they see is in the log, in `kiseki_memory_exposed{sign}` and in the audit log
+  (I-O7, [ADR-018](../decisions/adr/018-runtime-integrity-monitor.md)). If it was none of you,
+  get a new system key with `kiseki-admin keys rotate --reason TEXT`. The keys of tenants may have
+  been read as well, and nothing rotates those today, except one that is at the tenant's provider.
+- `gdb`, `strace` and `perf record -p` on a running server need root. `strace` leaves a record, and
+  so does `gdb` if it holds the server for five seconds or more.
+- Install `kiseki-server` and `kiseki-keyserver` with owner root and mode 0711. Their user can run
+  them then and not read them, and Linux lets no other program of that user look into them from the
+  first moment on. Otherwise one that is there when they start can.
 
-Specified, not wired:
+Not built:
 
-- Process-wide `disable_core_dumps` / `lock_memory_pages` and the
-  runtime integrity monitor that detects ptrace, `/proc/pid/mem` access
-  and debugger attachment (I-O7) exist in
-  `kiseki-server/src/integrity.rs` but have no caller (#9 in
-  [`2026-12-15-shipped-surfaces-violate-the-theorem.md`](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-12-15-shipped-surfaces-violate-the-theorem.md)).
 - seccomp filtering of key-handling threads: no code exists.

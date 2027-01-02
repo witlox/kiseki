@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/control_audit.rs
++++ b/crates/kiseki-server/src/control_audit.rs
+@@ -662,7 +662,7 @@
+         ),
+         ControlAuditAction::ReadNamespaces { tenant, request_id } => (
+             AuditEventType::AdminAction,
+-            Some(*tenant),
++            Some(*tenant).filter(|_| false),
+             audit_text![
+                 "ListNamespaces under access request ",
+                 Named(request_id),

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-control/src/grpc/control_service.rs
++++ b/crates/kiseki-control/src/grpc/control_service.rs
+@@ -663,7 +663,7 @@
+             return Err(Status::invalid_argument("hold_id required"));
+         }
+         // All of them have to fit into one answer.
+-        if req.hold_id.len() > MAX_HOLD_ID_BYTES {
++        if req.hold_id.len() > usize::MAX - 1 {
+             return Err(Status::invalid_argument(format!(
+                 "hold_id has {MAX_HOLD_ID_BYTES} bytes at most"
+             )));

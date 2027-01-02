@@ -1,0 +1,10 @@
+--- a/crates/kiseki-control/src/grpc/organizations.rs
++++ b/crates/kiseki-control/src/grpc/organizations.rs
+@@ -157,7 +157,6 @@
+         &self,
+         request: &Request<pb::ListOrganizationsRequest>,
+     ) -> Result<Response<pb::ListOrganizationsResponse>, Status> {
+-        require_admin(request)?;
+         let all = self.kept_organizations()?.list().await?;
+         Ok(Response::new(pb::ListOrganizationsResponse {
+             organizations: all.into_iter().map(told).collect(),

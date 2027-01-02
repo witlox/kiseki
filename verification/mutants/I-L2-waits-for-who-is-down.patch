@@ -1,9 +1,9 @@
 --- a/crates/kiseki-raft/src/tend.rs
 +++ b/crates/kiseki-raft/src/tend.rs
-@@ -113,7 +113,7 @@
-         return Some(Change::Remove(*node));
-     }
-     let missing = || seats.difference(&seen.voters);
+@@ -195,7 +195,7 @@
+             .difference(&seen.voters)
+             .filter(|n| !seen.left.contains(n))
+     };
 -    let add = missing().find(|n| !seen.learners.contains(n) && seen.answered.contains(n));
 +    let add = missing().find(|n| !seen.learners.contains(n));
      // One whose disk is not known now may have lost it: it would vote as the member it was.

@@ -43,7 +43,13 @@ fn tokens(head: &[String]) -> Vec<&str> {
 fn a_read_and_a_change_present_the_token() {
     for args in [
         &["--json", "nodes"][..],
-        &["--json", "tenant", "create-org", "acme"],
+        &[
+            "--json",
+            "topology",
+            "namespace-set-read-staleness",
+            "trials",
+            "5000",
+        ],
     ] {
         let (_, head) = ask(Some("a-token"), args);
         assert_eq!(tokens(&head), ["Authorization: Bearer a-token"], "{head:?}");

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/drain_driver.rs
++++ b/crates/kiseki-server/src/drain_driver.rs
+@@ -237,7 +237,7 @@
+ /// first: two seats at once may be the majority.
+ fn may_lose(node: u64, voters: &BTreeSet<u64>, here: &BTreeSet<u64>, gone: &BTreeSet<u64>) -> bool {
+     let stay = voters.iter().filter(|v| **v != node && here.contains(v));
+-    !voters.contains(&node) || (voters.is_disjoint(gone) && stay.count() * 2 > voters.len())
++    !voters.contains(&node) || (stay.count() * 2 > voters.len())
+ }
+ 
+ /// To whom a draining leader of the control plane hands it. A drained node

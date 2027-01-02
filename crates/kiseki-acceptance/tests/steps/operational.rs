@@ -19,16 +19,6 @@ async fn given_key_manager_epoch(_w: &mut KisekiWorld, _epoch: u64) {
     // Key manager epoch is exercised in kiseki-keymanager integration tests.
 }
 
-// Integrity-monitor (ADR-018) step impls were removed 2026-05-16.
-// The scenarios they served moved to crate-level unit tests:
-//   ptrace_detection_status_variant
-//   core_dumps_blocked_status_variant
-//   dev_mode_integrity_monitor_disabled
-// — all in `kiseki-server/src/integrity.rs`. The BDD-level Then-steps
-// were tautological by then (asserting `let prod = true; let allowed =
-// false; assert!(prod && !allowed)`); leaving them would surface in
-// future audits as "tests that pass regardless of code state".
-
 // === Scenario: Crypto-shred blocked when compliance implies retention ===
 
 // === Scenario: Tenant configures shorter crypto-shred TTL ===

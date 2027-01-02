@@ -1,0 +1,11 @@
+--- a/crates/kiseki-control/src/grpc/control_service.rs
++++ b/crates/kiseki-control/src/grpc/control_service.rs
+@@ -676,7 +676,7 @@
+                 crate::retention::DurableHoldScope::Org(kiseki_common::ids::OrgId(id))
+             }
+             Some(pb::set_retention_hold_request::Scope::NamespaceId(n)) => {
+-                crate::retention::DurableHoldScope::Namespace(id_of(&n.value)?)
++                crate::retention::DurableHoldScope::Namespace({ id_of(&n.value)?; n.value })
+             }
+         };
+         // ADR-009 §4: the audit log's segments are freed whatever holds there are, so one on

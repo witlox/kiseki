@@ -40,12 +40,8 @@ use axum::Router;
 use crate::cluster_control::state_machine::namespace_uuid;
 use kiseki_audit::store::AuditOps;
 use kiseki_audit::AuditQuery;
-use kiseki_control::tenant::TenantStore;
 
 use super::api::UiState;
-use super::tenant_reads::{
-    api_list_namespaces, api_list_projects, api_list_workloads, api_tenant_describe,
-};
 
 // ---------------------------------------------------------------------------
 // Router
@@ -102,15 +98,6 @@ pub fn admin_extra_routes() -> Router<UiState> {
         // backlog per pool; gateway gates async-ack on this.
         .route("/admin/storage/compactor", get(api_compactor_backlog))
         // --- Tenants tab ---
-        .route("/admin/tenants/orgs", get(api_list_orgs))
-        .route("/admin/tenants/orgs", post(api_create_org))
-        .route("/admin/tenants/projects", get(api_list_projects))
-        .route("/admin/tenants/projects", post(api_create_project))
-        .route("/admin/tenants/workloads", get(api_list_workloads))
-        .route("/admin/tenants/workloads", post(api_create_workload))
-        .route("/admin/tenants/namespaces", get(api_list_namespaces))
-        .route("/admin/tenants/namespaces", post(api_create_namespace))
-        .route("/admin/tenants/describe", get(api_tenant_describe))
         .route("/ui/fragment/tenants-table", get(fragment_tenants_table))
         // --- Audit tab ---
         .route("/admin/audit/query", get(api_audit_query))
@@ -737,24 +724,6 @@ async fn change_namespace_policy(
         Ok(ns)
     })
     .await
-}
-
-/// An organization, project, workload or namespace the admin routes create: the
-/// record names its id and the policy it starts with.
-fn tenancy_creation(
-    rpc: &'static str,
-    id: &str,
-    org_id: &str,
-    policy: &str,
-) -> kiseki_control::control_audit::ControlAuditAction {
-    kiseki_control::control_audit::ControlAuditAction::CreateTenancy {
-        rpc,
-        id: id.to_owned(),
-        tenant: uuid::Uuid::parse_str(org_id)
-            .ok()
-            .map(kiseki_common::ids::OrgId),
-        policy: format!("{policy}no compliance tags, zero quota, via admin route"),
-    }
 }
 
 /// ADR-024 2026-05-31 amendment §"three-tier durability" —
@@ -1626,293 +1595,36 @@ fn build_per_device_rows(metrics_text: &str) -> Vec<DeviceRow> {
 // Tenants
 // ---------------------------------------------------------------------------
 
-async fn api_list_orgs(State(state): State<UiState>) -> impl IntoResponse {
-    let Some(store) = state.tenants.as_ref() else {
-        return axum::Json(serde_json::json!({"orgs": [], "available": false}));
-    };
-    let orgs: Vec<_> = store
-        .list_orgs()
-        .into_iter()
-        .map(|o| {
-            serde_json::json!({
-                "id": o.id,
-                "name": o.name,
-                "capacity_bytes": o.quota.capacity_bytes,
-                "iops": o.quota.iops,
-            })
-        })
-        .collect();
-    axum::Json(serde_json::json!({"orgs": orgs, "available": true}))
-}
-
-#[derive(serde::Deserialize)]
-// Ignored, a tag would seem to apply (I-K9).
-#[serde(deny_unknown_fields)]
-struct CreateOrgBody {
-    name: String,
-}
-
-async fn api_create_org(
-    State(state): State<UiState>,
-    axum::Json(body): axum::Json<CreateOrgBody>,
-) -> impl IntoResponse {
-    let Some(store) = state.tenants.as_ref() else {
-        return (
-            axum::http::StatusCode::SERVICE_UNAVAILABLE,
-            axum::Json(serde_json::json!({"error": "tenant store not wired on this node"})),
-        );
-    };
-    let org_id = uuid::Uuid::new_v4().to_string();
-    let org = kiseki_control::tenant::Organization {
-        id: org_id.clone(),
-        name: body.name,
-        compliance_tags: vec![],
-        // ADR-044: tenant orgs default to tenant-isolated dedup (secret
-        // per-tenant HMAC chunk IDs). `CrossTenant` is reserved for
-        // explicitly non-sensitive / system data.
-        dedup_policy: kiseki_common::tenancy::DedupPolicy::TenantIsolated,
-        quota: kiseki_common::tenancy::Quota {
-            capacity_bytes: 0,
-            iops: 0,
-            metadata_ops_per_sec: 0,
-        },
-    };
-    let action = tenancy_creation(
-        "CreateOrganization",
-        &org_id,
-        &org_id,
-        "dedup TenantIsolated, ",
-    );
-    let store = Arc::clone(store);
-    let created = admin_change_audited(&state, action, move || async move {
-        store
-            .create_org(org)
-            .map_err(|e| tonic::Status::already_exists(e.to_string()))
-    })
-    .await;
-    match created {
-        Ok(()) => (
-            axum::http::StatusCode::CREATED,
-            axum::Json(serde_json::json!({"org_id": org_id})),
-        ),
-        Err(refused) => refused,
-    }
-}
-
-/// D3: nested tenant CRUD — create a project under an existing org.
-///
-/// Body: `{"org_id": "...", "name": "..."}`.
-/// Returns `201 {"project_id": "..."}` on success, `404` when the
-/// parent org is missing, `409` on duplicate name, `503` when the
-/// tenant store is not wired on this node.
-#[derive(serde::Deserialize)]
-// Ignored, a tag would seem to apply (I-K9).
-#[serde(deny_unknown_fields)]
-struct CreateProjectBody {
-    org_id: String,
-    name: String,
-}
-
-async fn api_create_project(
-    State(state): State<UiState>,
-    axum::Json(body): axum::Json<CreateProjectBody>,
-) -> impl IntoResponse {
-    let Some(store) = state.tenants.as_ref() else {
-        return (
-            axum::http::StatusCode::SERVICE_UNAVAILABLE,
-            axum::Json(serde_json::json!({"error": "tenant store not wired on this node"})),
-        );
-    };
-    if store.get_org(&body.org_id).is_err() {
-        return (
-            axum::http::StatusCode::NOT_FOUND,
-            axum::Json(serde_json::json!({
-                "error": format!("org {} not found", body.org_id),
-            })),
-        );
-    }
-    let project_id = uuid::Uuid::new_v4().to_string();
-    let proj = kiseki_control::tenant::Project {
-        id: project_id.clone(),
-        org_id: body.org_id,
-        name: body.name,
-        compliance_tags: vec![],
-        quota: kiseki_common::tenancy::Quota {
-            capacity_bytes: 0,
-            iops: 0,
-            metadata_ops_per_sec: 0,
-        },
-    };
-    let action = tenancy_creation("CreateProject", &project_id, &proj.org_id, "");
-    let store = Arc::clone(store);
-    let created = admin_change_audited(&state, action, move || async move {
-        store
-            .create_project(proj)
-            .map_err(|e| tonic::Status::already_exists(e.to_string()))
-    })
-    .await;
-    match created {
-        Ok(()) => (
-            axum::http::StatusCode::CREATED,
-            axum::Json(serde_json::json!({"project_id": project_id})),
-        ),
-        Err(refused) => refused,
-    }
-}
-
-#[derive(serde::Deserialize)]
-// Ignored, a tag would seem to apply (I-K9).
-#[serde(deny_unknown_fields)]
-struct CreateWorkloadBody {
-    project_id: String,
-    name: String,
-}
-
-async fn api_create_workload(
-    State(state): State<UiState>,
-    axum::Json(body): axum::Json<CreateWorkloadBody>,
-) -> impl IntoResponse {
-    let Some(store) = state.tenants.as_ref() else {
-        return (
-            axum::http::StatusCode::SERVICE_UNAVAILABLE,
-            axum::Json(serde_json::json!({"error": "tenant store not wired on this node"})),
-        );
-    };
-    // Resolve org_id via the project lookup so the workload row is
-    // fully populated (TenantStore::create_workload requires it).
-    let Ok(project) = store.get_project(&body.project_id) else {
-        return (
-            axum::http::StatusCode::NOT_FOUND,
-            axum::Json(serde_json::json!({
-                "error": format!("project {} not found", body.project_id),
-            })),
-        );
-    };
-    let workload_id = uuid::Uuid::new_v4().to_string();
-    let wl = kiseki_control::tenant::Workload {
-        id: workload_id.clone(),
-        org_id: project.org_id,
-        project_id: body.project_id,
-        name: body.name,
-        quota: kiseki_common::tenancy::Quota {
-            capacity_bytes: 0,
-            iops: 0,
-            metadata_ops_per_sec: 0,
-        },
-    };
-    let action = tenancy_creation("CreateWorkload", &workload_id, &wl.org_id, "");
-    let store = Arc::clone(store);
-    let created = admin_change_audited(&state, action, move || async move {
-        store
-            .create_workload(wl)
-            .map_err(|e| tonic::Status::already_exists(e.to_string()))
-    })
-    .await;
-    match created {
-        Ok(()) => (
-            axum::http::StatusCode::CREATED,
-            axum::Json(serde_json::json!({"workload_id": workload_id})),
-        ),
-        Err(refused) => refused,
-    }
-}
-
-#[derive(serde::Deserialize)]
-// Ignored, a tag would seem to apply (I-K9).
-#[serde(deny_unknown_fields)]
-struct CreateNamespaceBody {
-    workload_id: String,
-    name: String,
-}
-
-async fn api_create_namespace(
-    State(state): State<UiState>,
-    axum::Json(body): axum::Json<CreateNamespaceBody>,
-) -> impl IntoResponse {
-    let Some(tenants) = state.tenants.as_ref() else {
-        return (
-            axum::http::StatusCode::SERVICE_UNAVAILABLE,
-            axum::Json(serde_json::json!({"error": "tenant store not wired"})),
-        );
-    };
-    let Some(namespaces) = state.namespaces.as_ref() else {
-        return (
-            axum::http::StatusCode::SERVICE_UNAVAILABLE,
-            axum::Json(serde_json::json!({"error": "namespace store not wired"})),
-        );
-    };
-    let Ok(workload) = tenants.get_workload(&body.workload_id) else {
-        return (
-            axum::http::StatusCode::NOT_FOUND,
-            axum::Json(serde_json::json!({
-                "error": format!("workload {} not found", body.workload_id),
-            })),
-        );
-    };
-    let namespace_id = uuid::Uuid::new_v4().to_string();
-    let _ = body.name; // namespace store does not persist a human name today
-    let ns = kiseki_control::namespace::Namespace {
-        id: namespace_id.clone(),
-        org_id: workload.org_id,
-        project_id: workload.project_id,
-        shard_id: String::new(),
-        compliance_tags: vec![],
-        read_only: false,
-    };
-    let action = tenancy_creation("CreateNamespace", &namespace_id, &ns.org_id, "");
-    let namespaces = Arc::clone(namespaces);
-    let created = admin_change_audited(&state, action, move || async move {
-        namespaces
-            .create(ns)
-            .map_err(|e| tonic::Status::already_exists(e.to_string()))
-    })
-    .await;
-    match created {
-        Ok(()) => (
-            axum::http::StatusCode::CREATED,
-            axum::Json(serde_json::json!({"namespace_id": namespace_id})),
-        ),
-        Err(refused) => refused,
-    }
-}
-
+/// What a cluster admin calls the tenants. This is polled and names no approval, so it shows
+/// nothing that is a tenant's (I-A7).
 async fn fragment_tenants_table(State(state): State<UiState>) -> Html<String> {
     use std::fmt::Write;
-    let mut html = String::new();
-    let _ = write!(
-        html,
-        "<div class=\"chart-box\"><h3>Organizations</h3><table><thead><tr><th>ID</th><th>Name</th><th>Capacity</th></tr></thead><tbody>",
+    let Some(control) = state.cluster_control.as_ref() else {
+        return Html(
+            "<div class=\"chart-box\"><p style=\"color:var(--dim)\">This server has no control \
+             plane, so it keeps no organizations.</p></div>"
+                .into(),
+        );
+    };
+    let mut html = String::from(
+        "<div class=\"chart-box\"><h3>Organizations, as this node has it</h3><table><thead><tr>\
+         <th>ID</th><th>Name</th><th>Tags</th></tr></thead><tbody>",
     );
-    if let Some(store) = state.tenants.as_ref() {
-        let orgs = store.list_orgs();
-        if orgs.is_empty() {
-            html.push_str(
-                "<tr><td colspan=\"3\" style=\"color:var(--dim)\">No organizations yet</td></tr>",
-            );
-        } else {
-            for o in &orgs {
-                let _ = write!(
-                    html,
-                    "<tr><td>{}</td><td>{}</td><td>{}</td></tr>",
-                    short_id(&o.id),
-                    html_escape(&o.name),
-                    format_bytes(o.quota.capacity_bytes),
-                );
-            }
-        }
-    } else {
-        html.push_str(
-            "<tr><td colspan=\"3\" style=\"color:var(--dim)\">Tenant store not wired (single-node deploy)</td></tr>",
+    for organization in control.organizations().await {
+        let name = organization.name.as_ref();
+        let _ = write!(
+            html,
+            "<tr><td>{}</td><td>{}</td><td>{}</td></tr>",
+            organization.tenant.0,
+            name.map_or_else(|| "-".into(), |name| html_escape(name.shown())),
+            html_escape(&format!("{:?}", organization.tags)),
         );
     }
-    html.push_str("</tbody></table></div>");
-
-    // I-A7: projects, workloads and namespaces are the tenant's. This
-    // fragment is polled and names no approval, so it does not show them.
     html.push_str(
-        "<div class=\"chart-box\"><h3>Projects, workloads, namespaces</h3><p style=\"color:var(--dim)\">\
-These are the tenant's. List them with the tenant's approval: <code>kiseki-admin tenant list \
---type project --access-request ID</code>.</p></div>",
+        "</tbody></table><p style=\"color:var(--dim)\">A tenant needs no record to work. Make one \
+         with <code>kiseki-admin tenant create-org NAME</code>. The namespaces are the tenant's: \
+         see them with its approval, <code>kiseki-admin tenant namespaces TENANT \
+         --access-request ID</code>.</p></div>",
     );
     Html(html)
 }
@@ -2626,12 +2338,6 @@ async fn api_list_drains(State(state): State<UiState>) -> impl IntoResponse {
 /// runtime wire either the in-memory `AuditLog` or a Raft-backed
 /// implementation behind the same handle.
 pub type AuditHandle = Arc<dyn AuditOps + Send + Sync>;
-
-/// Tenant store handle.
-pub type TenantHandle = Arc<TenantStore>;
-
-/// Namespace store handle.
-pub type NamespaceHandle = Arc<kiseki_control::namespace::NamespaceStore>;
 
 /// Drain orchestrator handle.
 pub type DrainHandle = Arc<kiseki_control::node_lifecycle::DrainOrchestrator>;
@@ -3378,8 +3084,6 @@ mod tests {
             audit: Some(audit),
             master_keys: kiseki_gateway::master_keys::MasterKeySlot::default(),
             key_status: Arc::default(),
-            tenants: None,
-            namespaces: None,
             access_requests: None,
             drain: None,
             auth: crate::web::auth::AuthConfig::default(),
@@ -3552,9 +3256,6 @@ mod tests {
             async move { api_create_sharded_namespace(State(state), body).await.0 }
         };
         created_by_name(&state, &audit, tenant).await;
-        let ignored =
-            serde_json::from_str::<CreateOrgBody>(r#"{"name":"o","compliance_tags":["hipaa"]}"#);
-        assert!(ignored.is_err());
         for bad in [r#""hipaa""#, r#"["hipaa","hippa"]"#, "[1]"] {
             assert_eq!(create(bad).await, StatusCode::BAD_REQUEST, "{bad}");
         }
@@ -3700,8 +3401,8 @@ mod tests {
     }
 
     /// I-A7, route (a): the routes that set a namespace's placement policy
-    /// or create an organization, project or workload record first, in the
-    /// tenant's trail, and change nothing they cannot record.
+    /// record first, in the tenant's trail, and change nothing they cannot
+    /// record.
     #[tokio::test]
     async fn tenant_policy_routes_are_recorded_or_change_nothing() {
         use axum::extract::Path;
@@ -3711,11 +3412,9 @@ mod tests {
         let ns_id = NamespaceId(uuid::Uuid::from_u128(9));
         let audit = Arc::new(kiseki_audit::store::AuditLog::new());
         let (log, comps) = one_namespace(ns_id, tenant);
-        let tenants = Arc::new(TenantStore::new());
         let mut state = drain_state(Arc::new(RefusingAudit)).await;
         state.compositions = Some(Arc::clone(&comps));
         state.log_store = Some(log);
-        state.tenants = Some(Arc::clone(&tenants));
 
         let bands = |s: &UiState| {
             api_set_namespace_size_band_pools(
@@ -3731,26 +3430,16 @@ mod tests {
                 r#"{"tier_policy": [{"tier": "fast", "quota_bytes": 5}]}"#.to_owned(),
             )
         };
-        let org = |s: &UiState| {
-            api_create_org(
-                State(s.clone()),
-                axum::Json(CreateOrgBody { name: "a".into() }),
-            )
-        };
-
         // Refused by the audit log, and with no audit log at all.
         let mut without = state.clone();
         without.audit = None;
         for s in [&state, &without] {
             assert_eq!(bands(s).await.0, StatusCode::SERVICE_UNAVAILABLE);
             assert_eq!(tiers(s).await.0, StatusCode::SERVICE_UNAVAILABLE);
-            let r = org(s).await.into_response().status();
-            assert_eq!(r, StatusCode::SERVICE_UNAVAILABLE);
         }
         let ns = comps.namespace(ns_id).unwrap();
         assert_eq!(ns.size_band_pools.ec, None);
         assert_eq!(ns.tier_policy.len(), 0);
-        assert!(tenants.list_orgs().is_empty());
 
         state.audit = Some(Arc::clone(&audit) as AuditHandle);
         assert_eq!(bands(&state).await.0, StatusCode::OK);
@@ -3784,96 +3473,6 @@ mod tests {
             assert!(pair[0].ends_with(": requested"), "{seen:?}");
             assert!(pair[1].ends_with(": applied"), "{seen:?}");
         }
-
-        // A creation, then what belongs to it, in the new tenant's trail.
-        let created = org(&state).await.into_response().status();
-        assert_eq!(created, StatusCode::CREATED);
-        let org_id = tenants.list_orgs()[0].id.clone();
-        let r = api_create_project(
-            State(state.clone()),
-            axum::Json(CreateProjectBody {
-                org_id: org_id.clone(),
-                name: "p".into(),
-            }),
-        )
-        .await;
-        assert_eq!(r.into_response().status(), StatusCode::CREATED);
-        let owner = OrgId(uuid::Uuid::parse_str(&org_id).unwrap());
-        let of = |rpc: &str| {
-            let n = trail(Some(owner));
-            n.iter().filter(|d| d.starts_with(rpc)).count()
-        };
-        assert_eq!((of("CreateOrganization"), of("CreateProject")), (2, 2));
-    }
-
-    /// A namespace created over HTTP, and one that maintenance mode refuses,
-    /// are both in the tenant's trail (I-A7).
-    #[tokio::test]
-    async fn a_namespace_creation_or_refusal_is_recorded() {
-        use axum::http::StatusCode;
-        use kiseki_common::ids::{OrgId, SequenceNumber};
-        let owner = OrgId(uuid::Uuid::from_u128(7));
-        let audit = Arc::new(kiseki_audit::store::AuditLog::new());
-        let tenants = Arc::new(TenantStore::new());
-        let namespaces = Arc::new(kiseki_control::namespace::NamespaceStore::new());
-        let quota = kiseki_common::tenancy::Quota {
-            capacity_bytes: 0,
-            iops: 0,
-            metadata_ops_per_sec: 0,
-        };
-        let org_id = owner.0.to_string();
-        tenants
-            .create_org(kiseki_control::tenant::Organization {
-                id: org_id.clone(),
-                name: "o".into(),
-                compliance_tags: vec![],
-                dedup_policy: kiseki_common::tenancy::DedupPolicy::TenantIsolated,
-                quota,
-            })
-            .unwrap();
-        tenants
-            .create_project(kiseki_control::tenant::Project {
-                id: "p".into(),
-                org_id: org_id.clone(),
-                name: "p".into(),
-                compliance_tags: vec![],
-                quota,
-            })
-            .unwrap();
-        tenants
-            .create_workload(kiseki_control::tenant::Workload {
-                id: "w".into(),
-                org_id,
-                project_id: "p".into(),
-                name: "w".into(),
-                quota,
-            })
-            .unwrap();
-        let mut state = drain_state(Arc::clone(&audit) as AuditHandle).await;
-        state.tenants = Some(tenants);
-        state.namespaces = Some(Arc::clone(&namespaces));
-        let create = || async {
-            let body = CreateNamespaceBody {
-                workload_id: "w".into(),
-                name: "n".into(),
-            };
-            let r = api_create_namespace(State(state.clone()), axum::Json(body)).await;
-            r.into_response().status()
-        };
-        assert_eq!(create().await, StatusCode::CREATED);
-        namespaces.set_read_only(true);
-        assert_eq!(create().await, StatusCode::CONFLICT);
-        let trail = audit.query(&AuditQuery {
-            tenant_id: Some(owner),
-            from: SequenceNumber(0),
-            limit: 20,
-            event_type: None,
-        });
-        let n = trail
-            .iter()
-            .filter(|e| e.description.starts_with("CreateNamespace"))
-            .count();
-        assert_eq!(n, 4, "both, requested and answered: {trail:?}");
     }
 
     async fn tenant_audit_query(state: UiState) -> axum::http::StatusCode {

@@ -1,0 +1,10 @@
+--- a/crates/kiseki-control/src/grpc/access_requests.rs
++++ b/crates/kiseki-control/src/grpc/access_requests.rs
+@@ -85,7 +85,6 @@
+         tenant: OrgId,
+     ) -> Result<AccessRequest, Status> {
+         let admin = admin_by_certificate(request)?;
+-        self.access_requests.caught_up().await?;
+         let known = self.access_requests.get(id).await;
+         let tenant = tenant.0.to_string();
+         known

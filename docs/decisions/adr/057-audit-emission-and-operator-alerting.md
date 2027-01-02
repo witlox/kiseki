@@ -116,8 +116,9 @@ evidence. A hard-zero gate now forbids the shape
 What They Assert").
 
 The same pattern survives in unit tests, where that gate does not look.
-`crates/kiseki-server/src/integrity.rs:302-334` holds two tests whose
-comments say *"In production, this triggers an alert"*:
+`crates/kiseki-server/src/integrity.rs` held two tests, removed on
+2027-01-02 (ADR-018, amendment), whose comments said *"In production, this
+triggers an alert"*:
 
 - `core_dumps_blocked_status_variant` asserts `should_alert`, where
   `should_alert = (status == IntegrityStatus::CoreDumpsEnabled)` and

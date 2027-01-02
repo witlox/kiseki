@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/device_discovery.rs
++++ b/crates/kiseki-server/src/cluster_control/device_discovery.rs
+@@ -253,7 +253,7 @@
+         })
+         .filter(|m| {
+             let emptied = EMPTIED.iter().any(|p| m.mount_point == Path::new(p));
+-            tags.tag_for(&m.mount_point).is_some() || !emptied
++            tags.tag_for(&m.mount_point).is_some() || !emptied || true
+         })
+         .filter(|m| {
+             let p = m.mount_point.to_string_lossy();

@@ -5,12 +5,11 @@ use std::time::{Duration, Instant};
 
 use cucumber::{given, then, when};
 use kiseki_common::ids::OrgId;
-use kiseki_proto::v1 as pb;
 
 use super::multi_node::{cluster, composition_chunks_any_node, inspect_chunk};
-use super::multi_node_admin::{mtls_control_client, tenant_audit_events};
+use super::multi_node_admin::tenant_audit_events;
 use super::native_gateway::tenant_https;
-use super::s3_keys::{admin, rights_file, OPEN};
+use super::s3_keys::{admin, admin_with, rights_file, OPEN};
 use crate::KisekiWorld;
 
 const PATIENCE: Duration = Duration::from_secs(60);
@@ -191,23 +190,10 @@ async fn then_recorded(w: &mut KisekiWorld) {
 async fn then_not_with_hipaa(w: &mut KisekiWorld) {
     let certs = cluster(w).mtls_certs().expect("an mTLS cluster");
     let ops = certs.mint_admin_cert("ops-compression");
-    let deadline = Instant::now() + PATIENCE;
-    let mut asked = (1..=3).cycle();
-    // Only the leader of the control plane keeps tags.
-    let tenant = loop {
-        let port = cluster(w).node(asked.next().unwrap()).ports.grpc_data;
-        let create = pb::CreateOrganizationRequest {
-            name: "compression-hipaa".into(),
-            compliance_tags: vec![pb::ComplianceTag::Hipaa.into()],
-            ..Default::default()
-        };
-        let mut ops = mtls_control_client(certs, port, &ops).await;
-        match ops.create_organization(create).await {
-            Ok(made) => break made.into_inner().org_id.expect("an id").value,
-            Err(not) => assert!(Instant::now() < deadline, "CreateOrganization: {not}"),
-        }
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    };
+    let name = format!("compression-{}", uuid::Uuid::new_v4().simple());
+    let create = ["tenant", "create-org", &name, "--tag", "hipaa"];
+    let made = admin_with(w, &ops, 0, &create).expect("tenant create-org");
+    let tenant = made["tenant_id"].as_str().expect("an id").to_owned();
     let refused = admin(w, &tenant, 0, &["compression", "on"]).expect_err("turned on");
     assert!(refused.contains("HIPAA applies to the tenant"), "{refused}");
     let shown = admin(w, &tenant, 0, &["compression", "show"]).expect("compression show");
