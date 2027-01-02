@@ -108,3 +108,10 @@ entry goes.
 - *Splits and merges wait for pins* (rev 1). Writes wait while a split is under way, so a reader could stop a shard's writers.
 - *The end of a pin by a wall clock.* One wrong clock would end pins early, or never.
 - *Pins only at the node that the client talks to.* Then no other node knows not to free a chunk.
+
+## Amendment (2027-01-02): a pin is read at a member
+
+**Status of amendment**: decided 2027-01-02, **not built** (Phase 32, steps 12, 13 and 18 of `specs/implementation/phase-32-order.md`). Until then: every node has the shards and keeps the snapshots of D4.
+
+Only the members of a shard have its rows, so only they have the snapshot of a pin. A node without the shard asks a member, and the next one if that came to the shard after the pin was made. If none has it, the answer is *unavailable*, as in D4. Pins are made and released
+at the shards' leaders, as before.

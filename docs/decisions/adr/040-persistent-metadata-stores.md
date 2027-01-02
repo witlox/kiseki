@@ -1268,3 +1268,18 @@ architect handoff):
 The implementer takes the adversary's findings, addresses them in
 the implementation, and the auditor verifies the addressed concerns
 match the spec at gate 2.
+
+## Amendment (2027-01-02): a node without the rows asks a member (`I-N11`)
+
+**Status of amendment**: decided 2027-01-02, **not built** (Phase 32, steps 11 to 14, 17 and 18 of `specs/implementation/phase-32-order.md`). Until then: the composition store of every node has the rows of every shard, and a read is answered from them.
+
+- **Who has rows.** The members of a shard, and nobody else (`I-L18`). There is still one hydrator for each shard that is here.
+- **One way to the rows.** What meets the floor of a read and what reads the rows become one call, which gives rows together with the positions at which they are true. It has two forms: this node's store, and the question to a member.
+  Nothing in the gateway reads the store past it.
+- **The member meets the floor,** always the stronger one of `I-V3`, and answers only from a replica that is open, has not halted and is not being removed (a proven function decides). A node that is no member says so,
+  which is never read as "no such row". A node that was asked asks nobody else.
+- **With every row goes the place of its chunks,** and a reader goes by that place. What a node would compute differs between nodes that began before and after the cluster grew (ADR-005).
+- **With every answer goes the member's clock** (ADR-047, amendment of the same day).
+- **Rows go as they are stored,** names and attributes sealed (§D1.1). Only nodes of the cluster are heard, and both sides check the tenant.
+- **Base transfer** (§D6.2) is unchanged: a new member gets its base from one of the others. It is how a seat moves, and no longer how every node comes to have every shard.
+- **A replica that left** is removed with its rows, by the shard's keys, in batches (ADR-035).

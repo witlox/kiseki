@@ -728,6 +728,18 @@ balance leaders; step 3 does not balance, it follows the disks. ADR-049 §D2.5 g
 **Not built:** to choose the voters of a new shard by disk (a move corrects it after 2 hours); §7's learners as read accelerators, as every node is one; a move because of the
 load of a node. That it makes a cluster faster is concluded from how the log works, **not measured**.
 
+## Amendment (2027-01-02): small objects when a shard is on its members only
+
+**Status of amendment**: decided 2027-01-02, **not built** (Phase 32, steps 12, 15, 17 and 18 of `specs/implementation/phase-32-order.md`). Until then: every node has the small objects of every shard, and the search for orphans runs only where every row is seen.
+
+- **Reading.** A node without the shard asks a member for the bytes, and keeps none of them.
+- **Orphans.** "Only where every row is seen" above is replaced. Once a day the leader of each shard makes for each node a filter of the chunks that its rows place there. What is in none of the
+  filters is a candidate. It waits its 24 h, and then every shard is asked about it by name. A filter never permits anything, and if one is missing there are no candidates.
+- **The bytes of a small object** go from a node as the amendment of 2026-12-30 says, by the rows of the shards that it has. When a replica leaves the node, they go with its rows, if no other row there names them.
+- **Under a retention hold** a node that becomes a member also takes the small objects that no row names any more. Else each move would leave one copy less of what the hold keeps (`I-C2b`, `I-SF5`).
+- **Votes leave slow disks** by a move of the seat (ADR-026), as there is no learner on a fast node any more. §7's learners as read accelerators stay unbuilt.
+- **A move gives disk room now,** so seats also move for room (ADR-035, `I-SF4`).
+
 ## Spec references
 
 - `specs/invariants.md` — I-L9, I-C5, I-C8, I-K3, I-SF8 (new)

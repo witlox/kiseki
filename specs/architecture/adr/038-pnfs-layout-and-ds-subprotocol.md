@@ -519,6 +519,15 @@ config-load time rather than discovered after deployment.
   multi-cluster federation. Out of scope for ADR-038; revisit when
   ADR-022 federation surfaces this.
 
+## Amendment (2027-01-02): a data server without the shard (`I-N11`, `I-PN6`)
+
+**Status of amendment**: decided 2027-01-02, **not built** (Phase 32, steps 12, 18 and 19 of `specs/implementation/phase-32-order.md`). Until then: every node has every shard, and a layout names the nodes of the setting.
+
+- **D6, membership.** A layout names `Active` nodes of the cluster, and not only those that have a shard of the bucket: with three members for each shard that would be three nodes for most buckets, and the content is on all.
+- **Any node issues a layout.** One without the shard asks a member for the name, the rights and the row.
+- **A data server without the shard** does the same for each look, and reads the chunks itself. If no member answers it says `NFS4ERR_DELAY`, and never `NFS4ERR_STALE`.
+- **No recall when a seat moves:** a layout names no shard and no member. A node that is added or drained is another matter, as D6 says.
+
 ## References
 
 - RFC 5661 (NFSv4.1 base)

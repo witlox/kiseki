@@ -65,7 +65,7 @@ degradation, unplanned failure, and operator-initiated offboarding.
 
 | From | To | Trigger | Reversible? |
 |------|----|---------|-------------|
-| (new) | Active | Node joins cluster, registers with control plane | No |
+| (new) | Active | Node joins cluster, registers with control plane (how: amendment of 2027-01-02, not built) | No |
 | Active | Degraded | Automatic: device failure count > threshold, SMART warning, sustained high error rate | Yes |
 | Degraded | Active | Automatic: all degradation conditions clear (devices repaired/evacuated, error rate normal) | — |
 | Active | Failed | Automatic: heartbeat timeout (configurable, default 30s) | Yes |
@@ -466,3 +466,36 @@ that stands still adds one. We accept that, because `I-SF4` asks for the cap. *(
 is moved to the end with its fourth voter and no longer counted, so there can be several of those at a time. Each node judges by what it has
 applied and by its own clock. After a restart, or when a shard is moved to the end, two nodes can disagree for up to a minute, and one shard more can
 change.
+
+## Amendment (2027-01-02): a node is added, and a seat moves
+
+**Status of amendment**: decided 2027-01-02, **not built** (Phase 32, steps 5 to 9 and 17 to 24 of `specs/implementation/phase-32-order.md`). Until then: no node can be added to a production cluster, `(new)` → `Active` above has no steps, a drain
+finds its replacement in a learner that is there already, and what moved away from a node is not freed there.
+
+The designs are `specs/implementation/phase-32-adding-a-node.md` and `specs/implementation/phase-32-three-nodes-per-shard.md`. Architect defaults, but for what is the owner's: nodes are added before the release.
+
+**1. The list of nodes** (`I-N8`) is in the control plane's log: number, addresses, the fabric id and the disk that were seen, and whether the node is *joining* or `Active`. `KISEKI_RAFT_PEERS` is how a node finds
+the cluster, and no longer says who is in it. Until the first node is added everything goes by the setting, as today. A number is used once, also that of a node whose join was cancelled.
+
+**2. `(new)` → `Active`** is `kiseki-admin node add`, by a cluster admin, on record before and after, one node at a time:
+- *Joining:* the node gets the control plane as a learner. Its ports for clients are closed. It gets no chunk and no seat, and a drain does not count it. Whoever needs the answer of every node asks it too.
+- *`Active`* when `I-N10` is met. It does not have to vote for that. Then it serves clients, and gets new chunks, pieces of old ones and seats.
+- *Refused* while another node joins or drains, in maintenance, with a used disk, number or address, while a node that answers is too old to know the command, and in a cluster of one node, whose log is not a Raft log.
+  A member that is away does not stop it, and is named.
+- `node add cancel` takes a joining node out again, in both groups of 3.
+
+**3. Who votes in the control plane and the audit log** (`I-N9`). At most seven, and an odd number. All other nodes are learners of the control plane. A vote is given only if the voters that hold everything are a majority
+with the new one **and without it**, so a new node that dies at once stops nothing. The vote of a node that leaves goes to a learner in one change, which needs a majority of the old and of the new voters.
+
+**4. A drain opens the seat that it needs** (§3, phase 2; `I-L18`). Step 2 opens the shard on the chosen node, which no longer has it as a learner. The change is a command of the control plane with a number, so the next leader goes on with it, and the cap of
+`I-SF4` is that of the cluster and no longer what each leader sees.
+
+**5. The old replica is removed** (`I-N3`): when the change is committed and all members of now are complete. A mark that outlives a crash is written first; from then on the replica does not answer and is not opened. Then the log, the rows and the files go, then the
+node says that nothing is left, and the mark goes last. Only then may the node become a member of that shard again.
+
+**6. Room.** The movers of chunks and of seats fill the new node and then stop by themselves: of chunks about one in N+1 pieces, as placement would have it, and a seat from the fullest disk to the emptiest. The old piece of a chunk goes by `I-C10`.
+**While a retention hold exists that may cover them, none of these three goes: a surplus piece, the small objects of a replica that left, and that replica.** So there a new node gives no room, and the commands say so. Whether that may be relaxed is open, and the owner's to decide.
+
+**7. Eviction** asks the leader of every shard whether the node has a seat or a living piece there. A shard that does not answer counts as "not yet".
+
+**Degraded nodes** (ADV-035-10) stay as they are: a node that is `Degraded` is no joining one, and counts for a drain as before.
