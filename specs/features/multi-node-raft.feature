@@ -631,9 +631,10 @@ Feature: Multi-node Raft — replication, failover, and consistency (ADR-026)
 
   # GH #716, ADR-040 §D11: an upload is in the memory of the node that began it.
   # Its id names that node, and every other node asks it, for S3 and for the
-  # native API. Who asks is judged by the node that they ask. Mutants:
+  # native API. What the nodes ask each other, only a node may ask. Mutants:
   # verification/mutants/upload-only-where-it-began.patch (no node asks another)
-  # and upload-of-anybody-elsewhere.patch (who began it is not compared).
+  # and upload-asked-by-a-tenant.patch (a tenant may ask as a node does). Who of
+  # a tenant may go on with an upload: crates/kiseki-gateway/tests/uploads.rs.
   @integration @multi-node @cross-node @lemma:I-L5 @lemma:I-T1
   Scenario: An upload in parts goes through every node, whichever node has it (I-L5, I-T1)
     Given a 3-node mTLS kiseki cluster

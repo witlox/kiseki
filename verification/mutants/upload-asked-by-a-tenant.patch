@@ -1,0 +1,18 @@
+--- a/crates/kiseki-server/src/uploads.rs
++++ b/crates/kiseki-server/src/uploads.rs
+@@ -67,13 +67,13 @@
+     fn call(&mut self, req: Request<()>) -> Result<Request<()>, Status> {
+         let voters = self.control.as_ref().map(|c| c.voters());
+         let voters = voters.unwrap_or_default();
+-        admit_other_node(
++        let _ = admit_other_node(
+             &req,
+             "UploadService",
+             self.production,
+             &voters,
+             self.node_id,
+-        )?;
++        );
+         Ok(req)
+     }
+ }

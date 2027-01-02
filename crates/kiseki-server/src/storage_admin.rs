@@ -3363,7 +3363,8 @@ fn admit_node(
     Ok(Some(caller))
 }
 
-/// Refuse an internal `rpc` that no other node of the cluster calls. One that was evicted is none.
+/// Refuse an internal `rpc` that no other node of the cluster calls. One that was evicted is none
+/// as soon as it has no seat in the control plane any more.
 pub(crate) fn admit_other_node<T>(
     req: &Request<T>,
     rpc: &str,

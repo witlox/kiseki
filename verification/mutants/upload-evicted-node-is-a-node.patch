@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/uploads.rs
++++ b/crates/kiseki-server/src/uploads.rs
+@@ -30,7 +30,7 @@
+     evicted: &BTreeSet<NodeId>,
+ ) -> bool {
+     let known = told.contains(&node.0) || voters.iter().any(|(id, _)| *id == node.0);
+-    known && !evicted.contains(&node)
++    known || evicted.contains(&node)
+ }
+ 
+ #[async_trait::async_trait]
