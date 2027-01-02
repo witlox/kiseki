@@ -600,7 +600,7 @@ code was right in both cases and did not change.
 
 | ID | Where | Defect | Resolution |
 |---|---|---|---|
-| G79 | `I-C2`, `I-C2b` | When a chunk's piece has moved to another node the old one stays for ever: `I-C2` speaks of chunks that nothing uses, and no row says when a piece of a used chunk may go. `I-C2b` can be read to forbid it while any hold exists | **Decided 2027-01-02 (architect), not built.** `I-C10` (ρ→`I-C2`): it goes when every shard has said that no row places it, and every piece that is placed was seen. The theorem's `durable` is about the whole chunk, so the bridge needs a statement about pieces. *Open for the owner:* whether it may go while a hold exists that may cover the chunk. Until the answer `I-C10` has the strict reading: it stays |
+| G79 | `I-C2`, `I-C2b` | When a chunk's piece has moved to another node the old one stays for ever: `I-C2` speaks of chunks that nothing uses, and no row says when a piece of a used chunk may go. `I-C2b` can be read to forbid it while any hold exists | **Decided 2027-01-02 (architect), not built.** `I-C10` (ρ→`I-C2`): it goes when every shard has said that no row places it, and every piece that is placed was seen. The theorem's `durable` is about the whole chunk, so the bridge needs a statement about pieces. **Owner, 2027-01-02:** it may go while a hold covers the chunk, as the hold keeps the chunk and not a copy too many |
 
 ### G80 — where a shard is, and what a node without it says (2027-01-02)
 

@@ -494,7 +494,7 @@ with the new one **and without it**, so a new node that dies at once stops nothi
 node says that nothing is left, and the mark goes last. Only then may the node become a member of that shard again.
 
 **6. Room.** The movers of chunks and of seats fill the new node and then stop by themselves: of chunks about one in N+1 pieces, as placement would have it, and a seat from the fullest disk to the emptiest. The old piece of a chunk goes by `I-C10`.
-**While a retention hold exists that may cover them, none of these three goes: a surplus piece, the small objects of a replica that left, and that replica.** So there a new node gives no room, and the commands say so. Whether that may be relaxed is open, and the owner's to decide.
+**A retention hold does not keep these three** (owner, 2027-01-02): a surplus piece, the small objects of a replica that left, and that replica go once it is proven that the data is complete without them. Small objects that no row names any more are no copy too many: they wait for the hold.
 
 **7. Eviction** asks the leader of every shard whether the node has a seat or a living piece there. A shard that does not answer counts as "not yet".
 

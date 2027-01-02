@@ -443,14 +443,9 @@ On a node that has something of a shard, in this order, by one worker, one shard
 - A crash between `SeatGone` and the last step: the mark is there, and there is nothing behind it. The next start removes it before it opens anything.
 
 **One rule for extra copies under a retention hold (A11).** Three things remove a copy of data that lives on elsewhere: a surplus piece (join design 7.4), the small bytes of a replica that left, and the rows, log and payloads of such a replica (steps 4 to 6). Today the small bytes wait while any hold exists (`SRV/small_reclaim.rs::round`), and steps 4 and 5
-would have asked nobody. All three ask **one** function, `extra_copy_may_go(cover, fence)`. What it says is the owner's question (section 14, 3):
-
-| | While a hold exists that may cover it | What follows |
-|---|---|---|
-| **Strict. This is the design until the owner answers** | none of the three goes. The replica has its mark, answers nothing, and stays "leaving" | moving a seat or a piece gives **no** room. The node is no target for that shard. Retiring a key waits for the files there, and says so. `node add`, `shards moves` and `status` say "waits for retention holds" |
-| If the owner says yes | each goes if it is proven that the data is complete without it: 7.3 step 1 for a replica (and small bytes that its rows named are on every member, I-SF5), I-C10 for a piece | as without a hold. Freeing what **nothing** names waits for the hold as today (I-C2b) |
-
-What is the cluster's own (`Cover::Nothing`) goes in both cases. The switch between them is one constant, and a test holds each. Small bytes that **no** row named when the replica went are not an extra copy, but perhaps what a hold keeps: they stay for the hourly round, which waits for the hold as today.
+would have asked nobody. All three ask **one** function, `extra_copy_may_go(cover, fence)`. The owner decided on 2027-01-02:
+each goes if it is proven that the data is complete without it, with a hold or without one: 7.3 step 1 for a replica (and small bytes that its rows named are on every member, I-SF5), I-C10 for a piece. Freeing what **nothing** names waits for the hold as today (I-C2b).
+Small bytes that **no** row named when the replica went are not an extra copy, but perhaps what a hold keeps: they stay for the hourly round, which waits for the hold as today.
 
 **Found while writing this: a hold can lose the small bytes of a deleted object by moves.** They have no row any more, so a new member never fetches them (step 4 goes by rows). Today every node has them. With three members, each move leaves one copy less, and after three none is left, against I-C2b. So while a hold exists that may cover them, the target of a move also takes from the old member
 (if that is dead, from another) the small bytes that no row there names. The list exists (`small_reclaim.rs::first_look`). Belongs to S8, with a scenario.
@@ -570,13 +565,11 @@ A cluster that grew from **two** nodes: its shards have two members, and get a t
 - Dead chunk rows seem never to be removed (`state_machine.rs`; one `.remove`, for merges). They grow with every delete, now on 3 nodes and not on N. Not new, and not checked further.
 - Slabs never shrink (no caller of `gc_slab` was found). Not new.
 
-## 14. For the owner
+## 14. What the owner decided (2027-01-02)
 
-1. **Three copies of the names, and no more.** Today names and small files survive as long as one node does, because all have them. Afterwards, if the three nodes of a shard are lost *for good* before one is replaced, the names of that shard are lost, and with them its objects. That is what ADR-026 says, and what
-   holds for chunks in three copies. There is no backup yet. Recommended: **yes, three**; the page says how many nodes may be lost.
-2. **May shards move by themselves for room** (S10), with a limit and on record, as splits do? Recommended: **yes**. Without it a new node gives no room for names until an admin moves shards by hand.
-
-3. **May an extra copy go while a retention hold exists, if it is proven that the data is complete without it?** One question for surplus pieces, for small files of a replica that left, and for that replica (7.3; the join design's Q1 is the same one). Recommended: **yes**. The hold keeps the data, and it is kept. If not, one tenant's hold makes a new node useless for a full cluster. Until the answer, none goes.
+1. **Three copies of the names, and no more.** If the three nodes of a shard are lost *for good* before one is replaced, the names of that shard are lost, and with them its objects. That is what ADR-026 says, and what holds for chunks in three copies. There is no backup yet (GH #715). The page for operators says how many nodes may be lost.
+2. **Shards may move by themselves for room** (S10), with a limit and on record, as splits do.
+3. **An extra copy may go while a retention hold exists,** if it is proven that the data is complete without it (7.3).
 
 ## 15. Not checked
 
@@ -595,7 +588,7 @@ for rows from several nodes, as argued in 5.3 (adversary); sizes of the filters 
 | A5 | the member's clock comes with each answer, and counts in `ChunkUse` | 5.2, 6.1 |
 | A6 | `Moved` after the last answer, for sweeps and eviction; in the kernel | 6.1, 6.4, 2 |
 | A10 | a cluster of one node does not grow | 12 |
-| A11 | one rule for extra copies, written for both answers; strict until then | 7.3, 14 |
+| A11 | one rule for extra copies; the owner has answered (14) | 7.3, 14 |
 | A12 | seven named hypotheses; three of the gaps are now arguments of a kernel | 2 |
 | A13 | the place is kept with the part | 10 (S4) |
 | New | small bytes of deleted objects under a hold go along when a seat moves | 7.3, 7.1 |
