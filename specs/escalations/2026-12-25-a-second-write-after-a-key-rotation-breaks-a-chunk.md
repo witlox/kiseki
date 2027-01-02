@@ -1,6 +1,8 @@
 # A second write after a key rotation breaks an EC chunk
 
-**Status:** fixed on branch `parity/i-l5-key-epoch`, option B, 2026-12-25; not
+**Status** (2027-01-02): **closed.** Merged as #599.
+
+**Earlier status:** fixed on branch `parity/i-l5-key-epoch`, option B, 2026-12-25; not
 merged yet. Raised 2026-12-25, adversary review of the grown-cluster change.
 **To:** architect, implementer.
 **Severity:** high. Acknowledged data cannot be read (clause (D)). It blocks

@@ -5,7 +5,10 @@
 implementation task
 **Severity**: HIGH — §1's "Emission point" column is mostly aspirational,
 and two of the gaps are compliance-relevant
-**Status**: open — ADR-057 §1 needs a rev 3; no descriptor should be
+**Status** (2027-01-02): **closed.** ADR-057 is at rev 4.
+`verification/absent-producers.py` holds the event classes that nothing produces.
+
+**Earlier status**: open — ADR-057 §1 needs a rev 3; no descriptor should be
 wired until it has one
 
 ---

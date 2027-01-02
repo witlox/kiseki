@@ -140,6 +140,8 @@ of the `Makefile` is the list. What the gates are for:
   `adr-mirror` (`docs/decisions/adr/` is a copy of `specs/architecture/adr/`;
   `make docs-sync`).
 - **Scenarios:** `unbound-steps`, `self-witnessing-steps`.
+- **Planted bugs:** `mutant-patches`, every patch in `verification/mutants/` still
+  fits the code; `--remake <base>` writes those anew that moved lines broke.
 - **Audit and rights:** `absent-producers`, `audit-sources`, `requester-table`.
 
 Most of them read source text with patterns, which is weaker than the proofs

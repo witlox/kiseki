@@ -1,12 +1,11 @@
-diff --git a/crates/kiseki-server/src/audit_forward.rs b/crates/kiseki-server/src/audit_forward.rs
 --- a/crates/kiseki-server/src/audit_forward.rs
 +++ b/crates/kiseki-server/src/audit_forward.rs
-@@ -385,7 +385,7 @@
-         }
-         let (event_type, tenant_id, timestamp) = parse_forwarded(&req, raft_id).map_err(invalid)?;
+@@ -486,7 +486,7 @@
+         let (event_type, tenant_id, timestamp) =
+             parse_forwarded(&req, origin.raft_id).map_err(invalid)?;
          // 6: the origin's rate (D32b).
--        if !self.limiter.admit(raft_id, now) {
-+        if false && !self.limiter.admit(raft_id, now) { // MUTANT
+-        if !self.limiter.admit(origin.rate_key(), now) {
++        if false && !self.limiter.admit(origin.rate_key(), now) {
              return Err(Status::resource_exhausted(format!(
-                 "ForwardAuditEvent: origin {fabric_id} is over its forwarding rate"
-             )));
+                 "ForwardAuditEvent: origin {} is over its forwarding rate",
+                 origin.fabric_id

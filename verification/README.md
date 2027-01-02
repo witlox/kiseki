@@ -287,6 +287,7 @@ verification/
 ├── unit-source-integrity.py                       # `make check` gate: each unit still compiles standalone & matches its receipt's source digests
 ├── unbound-steps.py                               # `make check` gate: no BDD step definition is without a scenario that runs
 ├── self-witnessing-steps.py                       # `make check` gate: every BDD Then step looks at the system, and not at what it wrote itself
+├── mutant-patches.py                              # `make check` gate: every planted bug in mutants/ still fits the code; `--remake <base>` writes stale ones anew
 ├── inplace_shard_inline_threshold/                # Unit 1:  crates/kiseki-log/src/shard_inline_threshold.rs
 ├── inplace_pool_capacity_thresholds/              # Unit 2:  crates/kiseki-chunk/src/device.rs
 ├── inplace_format_versioning/                     # Unit 3:  crates/kiseki-common/src/versioning.rs

@@ -1,6 +1,9 @@
 # State machines: specs and code disagree (Phase 24 step 7)
 
-**Status:** Open. Raised 2026-12-16 by the step 7 capture. Code defects
+**Status** (2027-01-02): **partly open.** 1 is settled by the merge, and 2 by G56. 3 to
+8 are not settled.
+
+**Earlier status:** Open. Raised 2026-12-16 by the step 7 capture. Code defects
 found on the way are GH #373 (Raft state machines) and #374 (lifecycles).
 
 Step 7 wrote each machine's states and transitions into
