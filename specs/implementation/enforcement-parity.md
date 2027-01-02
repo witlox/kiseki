@@ -22451,6 +22451,8 @@ Four tests were missing. The code was right each time:
 
 **A test that could wait for ever.** `a_write_enters_the_log_once_and_none_below_the_floor` failed in CI run 53230824283 ("never: the floor"), and nothing in this change touches the log. Four places in `settled_floor.rs` waited until the floor was *past* the time of the last write. It can stop at the same millisecond: the write is settled then, and an idle shard asks for no higher floor (`a_floor_at_the_time_of_a_write_settles_it`). They wait until it has *reached* that time now.
 
+**A test that took its leader for granted.** `a_voter_that_loses_its_writes_late_ends_the_removal` failed once beside two builds. With ten copies at once, two failed at the start because another leader had come, and the old one refuses a removal then, which is right. Two more never saw B come back. The test begins again if another leader comes, at most five times, and takes no other refusal. Seen with the lead given away on purpose at each of four points, and with leaders that changed by themselves (12 of 12 passed).
+
 **Escalations.** The Status line of 30 files in `specs/escalations/` was brought up to date; 15 of them are closed.
 
 **Without a caller, found on the way:** `check_integrity` and `lock_memory_pages` (`kiseki-server/src/integrity.rs`), `delete_owners` (`kiseki-chunk-cluster/src/slab_store.rs`), `emit_chunk_and_delta_with_forwarding` (`kiseki-composition/src/log_bridge.rs`). None is proven. Each is called or removed in step 6.
