@@ -596,13 +596,15 @@ async fn a_node_that_came_later_is_to_have_its_part() {
     let maker = Maker::new().await;
     let one = [NodeId(1)];
     maker.by.are_enough(&one).await.unwrap();
+    let map = maker.by.control.state().topology().await;
+    let places = || {
+        let bucket = NamespaceId(Uuid::from_u128(0));
+        maker.by.places(&map, &[1, 2].into(), bucket)
+    };
+    assert_eq!(places(), one);
     let two = (1..=2).map(|id| (id, Default::default())).collect();
     maker.by.nodes.replace(two);
     let refused = maker.by.are_enough(&one).await.unwrap_err();
     assert!(refused.message().contains("and 2 are needed"), "{refused}");
-    let map = maker.by.control.state().topology().await;
-    let both = maker
-        .by
-        .places(&map, &[1, 2].into(), NamespaceId(uuid::Uuid::nil()));
-    assert_eq!(both, [NodeId(1), NodeId(2)]);
+    assert_eq!(places(), [NodeId(1), NodeId(2)]);
 }

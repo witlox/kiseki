@@ -529,6 +529,7 @@ mod tests {
         let registry = ControlRaftRegistry::new(Arc::clone(&there.store), 1);
         let registry = registry.with_forwarding(nodes.clone(), None);
         assert_eq!(registry.other_nodes().collect::<Vec<_>>(), [2]);
+        assert_eq!(registry.addr_of(2).as_deref(), Some("localhost:2"));
         let now = crate::cluster_nodes::with([at(1, 1), at(2, 20), at(3, 3)], |at, addr| {
             at.admin = Some(addr);
         });

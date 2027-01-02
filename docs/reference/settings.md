@@ -46,6 +46,8 @@ running node has is shown by [`kiseki-admin config show`](cli.md).
 ### Addresses of the other nodes
 
 Each is a list `id=host:port,…`. Without it the node takes the hosts of `KISEKI_RAFT_PEERS` and its own port for the service.
+Which nodes there are, only `KISEKI_RAFT_PEERS` says. A number that is in one of these lists and not in that one is not used, and the
+node warns about it at the start.
 
 | Variable | For |
 |---|---|
