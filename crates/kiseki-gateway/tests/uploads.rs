@@ -139,7 +139,7 @@ impl Three {
                     length: 1 << 20,
                     surface: ReadSurface::Object,
                 });
-                return read.await.unwrap().data.to_vec();
+                return read.await.unwrap().data;
             }
             assert!(Instant::now() < until, "node {node} has no {name}");
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -156,7 +156,7 @@ fn listed(parts: &[(u32, &String)]) -> Vec<ListedPart> {
 }
 
 #[track_caller]
-fn assert_none<T: std::fmt::Debug>(answer: Result<T, GatewayError>, what: &str) {
+fn assert_none<T: std::fmt::Debug>(answer: &Result<T, GatewayError>, what: &str) {
     assert!(
         matches!(answer, Err(GatewayError::NotFound(_))),
         "{what}: {answer:?}"
@@ -164,7 +164,7 @@ fn assert_none<T: std::fmt::Debug>(answer: Result<T, GatewayError>, what: &str) 
 }
 
 #[track_caller]
-fn assert_not_now<T: std::fmt::Debug>(answer: Result<T, GatewayError>, what: &str) {
+fn assert_not_now<T: std::fmt::Debug>(answer: &Result<T, GatewayError>, what: &str) {
     assert!(
         matches!(answer, Err(GatewayError::ServiceUnavailable(_))),
         "{what}: {answer:?}"
@@ -220,8 +220,8 @@ async fn an_upload_goes_on_through_every_node() {
         matches!(refused, GatewayError::InvalidArgument(_)),
         "{refused:?}"
     );
-    let list = listed(&[(1, &first), (2, &second)]);
-    let made = last.complete_parts(&upload, Some("large"), Some(&list));
+    let both = listed(&[(1, &first), (2, &second)]);
+    let made = last.complete_parts(&upload, Some("large"), Some(&both));
     let made = made.await.unwrap();
     for node in [1, 2, 3] {
         assert_eq!(three.content(node, &anna, "large").await, b"first, second");
@@ -231,7 +231,7 @@ async fn an_upload_goes_on_through_every_node() {
             .await;
         assert_eq!(found.unwrap(), Some(made));
         let again = three.node(node).complete_parts(&upload, None, None);
-        assert_none(again.await, "it is done");
+        assert_none(&again.await, "it is done");
     }
 
     let upload = three.begin(2, &anna, "ended").await;
@@ -239,7 +239,7 @@ async fn an_upload_goes_on_through_every_node() {
     one.abort_multipart(&upload).await.unwrap();
     for node in [1, 2, 3] {
         let late = three.node(node).upload_part(&upload, 2, b"late");
-        assert_none(late.await, "it is ended");
+        assert_none(&late.await, "it is ended");
     }
 }
 
@@ -277,12 +277,12 @@ async fn an_upload_elsewhere_is_only_there_for_who_began_it() {
         ),
     ];
     for (what, theirs) in &others {
-        assert_none(two.upload_part(theirs, 1, b"his").await, what);
-        assert_none(two.complete_parts(theirs, None, None).await, what);
-        assert_none(two.abort_multipart(theirs).await, what);
+        assert_none(&two.upload_part(theirs, 1, b"his").await, what);
+        assert_none(&two.complete_parts(theirs, None, None).await, what);
+        assert_none(&two.abort_multipart(theirs).await, what);
     }
     let renamed = two.complete_parts(&upload, Some("his"), None).await;
-    assert_none(renamed, "under another name");
+    assert_none(&renamed, "under another name");
 
     // Nor does the node that has it believe the other one which tenant's the bucket is, or look
     // for an upload that it does not have.
@@ -306,16 +306,16 @@ async fn an_upload_elsewhere_is_only_there_for_who_began_it() {
         },
     ];
     for wrong in &wrong {
-        assert_none(ask.look(at, wrong, 1).await, "look");
+        assert_none(&ask.look(at, wrong, 1).await, "look");
         let how = Completes {
             listed: None,
             rights: None,
             after: three.node(2).perspective_now().unwrap(),
         };
-        assert_none(ask.complete(at, wrong, how).await, "complete");
-        assert_none(ask.abort(at, wrong).await, "abort");
+        assert_none(&ask.complete(at, wrong, how).await, "complete");
+        assert_none(&ask.abort(at, wrong).await, "abort");
     }
-    assert_none(ask.look(NodeId(3), &asked, 1).await, "one hop, no more");
+    assert_none(&ask.look(NodeId(3), &asked, 1).await, "one hop, no more");
 
     two.complete_parts(&upload, Some("hers"), None)
         .await
@@ -327,10 +327,8 @@ async fn an_upload_elsewhere_is_only_there_for_who_began_it() {
     three.kill(1);
     for (what, theirs) in [&others[0], &others[4]] {
         println!("{what}");
-        every_answer(&two, theirs, |answer| {
-            assert_none(answer, "nobody is asked")
-        })
-        .await;
+        let none = |answer: &_| assert_none(answer, "nobody is asked");
+        every_answer(&two, theirs, none).await;
     }
 }
 
@@ -359,10 +357,10 @@ async fn an_upload_elsewhere_needs_the_right_to_its_name() {
     two.abort_multipart(&upload).await.unwrap();
 }
 
-async fn every_answer(gw: &InMemoryGateway, upload: &Upload, is: fn(Result<(), GatewayError>)) {
-    is(gw.upload_part(upload, 2, b"more").await.map(|_| ()));
-    is(gw.complete_parts(upload, None, None).await.map(|_| ()));
-    is(gw.abort_multipart(upload).await);
+async fn every_answer(gw: &InMemoryGateway, upload: &Upload, is: fn(&Result<(), GatewayError>)) {
+    is(&gw.upload_part(upload, 2, b"more").await.map(|_| ()));
+    is(&gw.complete_parts(upload, None, None).await.map(|_| ()));
+    is(&gw.abort_multipart(upload).await);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -374,19 +372,19 @@ async fn a_node_that_is_away_may_come_back_and_one_that_is_gone_does_not() {
     two.upload_part(&upload, 1, b"part").await.unwrap();
 
     three.kill(1);
-    let away = |answer| assert_not_now(answer, "away");
+    let away = |answer: &_| assert_not_now(answer, "away");
     every_answer(&two, &upload, away).await;
     // It was only the network.
     three.serve(1);
     let until = Instant::now() + Duration::from_secs(10);
     while let Err(why) = two.upload_part(&upload, 2, b"more").await {
-        assert_not_now(Err::<(), _>(why), "not yet");
+        assert_not_now(&Err::<(), _>(why), "not yet");
         assert!(Instant::now() < until);
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 
     // Started again, it has no upload any more.
-    let gone = |answer| assert_none(answer, "gone");
+    let gone = |answer: &_| assert_none(answer, "gone");
     three.kill(1);
     three.nodes[0] = three.gateway(1);
     three.serve(1);

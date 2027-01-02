@@ -1,10 +1,11 @@
 --- a/crates/kiseki-gateway/src/mem_gateway.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway.rs
-@@ -1510,7 +1510,6 @@
+@@ -1510,7 +1510,7 @@
          open_in
              .filter(|ns| *ns == namespace)
              .and_then(|ns| self.compositions.namespace(ns))
--            .filter(|ns| same_tenant(ns.tenant_id, tenant))
-             .is_some()
+-            .is_some_and(|ns| same_tenant(ns.tenant_id, tenant))
++            .is_some()
      }
  
+     /// What the object of `upload` is going to be called, if this node has that upload
