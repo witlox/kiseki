@@ -91,7 +91,7 @@ The Docker Compose stack does not publish port 9103.
 | `--read-only` | Mount read-only (default is read-write); writes fail with `EROFS` |
 | `--read-write` | Compatibility alias for the default |
 | `--cache-dir <path>` | Keep what is read on this disk, sealed, as far as the admins allow it, see [Client Cache](client-cache.md) |
-| `--cache-mode <mode>`, `--cache-max <bytes>` | What the cache keeps, and how much at most. Only with `--cache-dir` |
+| `--cache-mode <mode>`, `--cache-max <bytes>` | What the cache keeps, and how much at most. Only with `--cache-dir`, but `bypass` is taken without it too |
 
 `KISEKI_NATIVE_GATEWAY_POOL` sets the number of native connections
 (default 16).

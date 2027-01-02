@@ -24,7 +24,7 @@ _sym_db = _symbol_database.Default()
 
 
 
-DESCRIPTOR = _descriptor_pool.Default().AddSerializedFile(b'\n\x16kiseki/v1/common.proto\x12\tkiseki.v1\"\x16\n\x05OrgId\x12\r\n\x05value\x18\x01 \x01(\t\"\x1a\n\tProjectId\x12\r\n\x05value\x18\x01 \x01(\t\"\x1b\n\nWorkloadId\x12\r\n\x05value\x18\x01 \x01(\t\"\x18\n\x07ShardId\x12\r\n\x05value\x18\x01 \x01(\t\"\x18\n\x07\x43hunkId\x12\r\n\x05value\x18\x01 \x01(\x0c\"\x1e\n\rCompositionId\x12\r\n\x05value\x18\x01 \x01(\t\"\x1c\n\x0bNamespaceId\x12\r\n\x05value\x18\x01 \x01(\t\"\x17\n\x06ViewId\x12\r\n\x05value\x18\x01 \x01(\t\"\x17\n\x06NodeId\x12\r\n\x05value\x18\x01 \x01(\x04\"K\n\x12HybridLogicalClock\x12\x13\n\x0bphysical_ms\x18\x01 \x01(\x04\x12\x0f\n\x07logical\x18\x02 \x01(\r\x12\x0f\n\x07node_id\x18\x03 \x01(\x04\"8\n\x08WallTime\x12\x1a\n\x12millis_since_epoch\x18\x01 \x01(\x04\x12\x10\n\x08timezone\x18\x02 \x01(\t\"\x89\x01\n\x0e\x44\x65ltaTimestamp\x12*\n\x03hlc\x18\x01 \x01(\x0b\x32\x1d.kiseki.v1.HybridLogicalClock\x12!\n\x04wall\x18\x02 \x01(\x0b\x32\x13.kiseki.v1.WallTime\x12(\n\x07quality\x18\x03 \x01(\x0e\x32\x17.kiseki.v1.ClockQuality\"K\n\x05Quota\x12\x16\n\x0e\x63\x61pacity_bytes\x18\x01 \x01(\x04\x12\x0c\n\x04iops\x18\x02 \x01(\x04\x12\x1c\n\x14metadata_ops_per_sec\x18\x03 \x01(\x04\"X\n\nQuotaUsage\x12\x16\n\x0e\x63\x61pacity_bytes\x18\x01 \x01(\x04\x12\x14\n\x0ciops_current\x18\x02 \x01(\x04\x12\x1c\n\x14metadata_ops_current\x18\x03 \x01(\x04\"\x19\n\x08KeyEpoch\x12\r\n\x05value\x18\x01 \x01(\x04*\x8c\x01\n\x0c\x43lockQuality\x12\x1d\n\x19\x43LOCK_QUALITY_UNSPECIFIED\x10\x00\x12\x15\n\x11\x43LOCK_QUALITY_NTP\x10\x01\x12\x15\n\x11\x43LOCK_QUALITY_PTP\x10\x02\x12\x15\n\x11\x43LOCK_QUALITY_GPS\x10\x03\x12\x18\n\x14\x43LOCK_QUALITY_UNSYNC\x10\x04*\xa2\x01\n\rComplianceTag\x12\x1e\n\x1a\x43OMPLIANCE_TAG_UNSPECIFIED\x10\x00\x12\x18\n\x14\x43OMPLIANCE_TAG_HIPAA\x10\x01\x12\x17\n\x13\x43OMPLIANCE_TAG_GDPR\x10\x02\x12\x1a\n\x16\x43OMPLIANCE_TAG_REVFADP\x10\x03\x12\"\n\x1e\x43OMPLIANCE_TAG_SWISS_RESIDENCY\x10\x04*l\n\x0b\x44\x65\x64upPolicy\x12\x1c\n\x18\x44\x45\x44UP_POLICY_UNSPECIFIED\x10\x00\x12\x1d\n\x19\x44\x45\x44UP_POLICY_CROSS_TENANT\x10\x01\x12 \n\x1c\x44\x45\x44UP_POLICY_TENANT_ISOLATED\x10\x02\x42\x32Z0github.com/witlox/kiseki/control/proto/kiseki/v1b\x06proto3')
+DESCRIPTOR = _descriptor_pool.Default().AddSerializedFile(b'\n\x16kiseki/v1/common.proto\x12\tkiseki.v1\"\x16\n\x05OrgId\x12\r\n\x05value\x18\x01 \x01(\t\"\x1a\n\tProjectId\x12\r\n\x05value\x18\x01 \x01(\t\"\x1b\n\nWorkloadId\x12\r\n\x05value\x18\x01 \x01(\t\"\x18\n\x07ShardId\x12\r\n\x05value\x18\x01 \x01(\t\"\x18\n\x07\x43hunkId\x12\r\n\x05value\x18\x01 \x01(\x0c\"h\n\x08\x43hunkRef\x12$\n\x08\x63hunk_id\x18\x01 \x01(\x0b\x32\x12.kiseki.v1.ChunkId\x12\x0e\n\x06offset\x18\x02 \x01(\x04\x12\x0e\n\x06length\x18\x03 \x01(\x04\x12\x16\n\x0ewrapped_secret\x18\x04 \x01(\x0c\"\x1e\n\rCompositionId\x12\r\n\x05value\x18\x01 \x01(\t\"\x1c\n\x0bNamespaceId\x12\r\n\x05value\x18\x01 \x01(\t\"\x17\n\x06ViewId\x12\r\n\x05value\x18\x01 \x01(\t\"\x17\n\x06NodeId\x12\r\n\x05value\x18\x01 \x01(\x04\"K\n\x12HybridLogicalClock\x12\x13\n\x0bphysical_ms\x18\x01 \x01(\x04\x12\x0f\n\x07logical\x18\x02 \x01(\r\x12\x0f\n\x07node_id\x18\x03 \x01(\x04\"8\n\x08WallTime\x12\x1a\n\x12millis_since_epoch\x18\x01 \x01(\x04\x12\x10\n\x08timezone\x18\x02 \x01(\t\"\x89\x01\n\x0e\x44\x65ltaTimestamp\x12*\n\x03hlc\x18\x01 \x01(\x0b\x32\x1d.kiseki.v1.HybridLogicalClock\x12!\n\x04wall\x18\x02 \x01(\x0b\x32\x13.kiseki.v1.WallTime\x12(\n\x07quality\x18\x03 \x01(\x0e\x32\x17.kiseki.v1.ClockQuality\"\x8f\x01\n\x05Quota\x12\x1b\n\x0e\x63\x61pacity_bytes\x18\x01 \x01(\x04H\x00\x88\x01\x01\x12\x11\n\x04iops\x18\x02 \x01(\x04H\x01\x88\x01\x01\x12!\n\x14metadata_ops_per_sec\x18\x03 \x01(\x04H\x02\x88\x01\x01\x42\x11\n\x0f_capacity_bytesB\x07\n\x05_iopsB\x17\n\x15_metadata_ops_per_sec\"X\n\nQuotaUsage\x12\x16\n\x0e\x63\x61pacity_bytes\x18\x01 \x01(\x04\x12\x14\n\x0ciops_current\x18\x02 \x01(\x04\x12\x1c\n\x14metadata_ops_current\x18\x03 \x01(\x04\"\x19\n\x08KeyEpoch\x12\r\n\x05value\x18\x01 \x01(\x04*\x8c\x01\n\x0c\x43lockQuality\x12\x1d\n\x19\x43LOCK_QUALITY_UNSPECIFIED\x10\x00\x12\x15\n\x11\x43LOCK_QUALITY_NTP\x10\x01\x12\x15\n\x11\x43LOCK_QUALITY_PTP\x10\x02\x12\x15\n\x11\x43LOCK_QUALITY_GPS\x10\x03\x12\x18\n\x14\x43LOCK_QUALITY_UNSYNC\x10\x04*\xa2\x01\n\rComplianceTag\x12\x1e\n\x1a\x43OMPLIANCE_TAG_UNSPECIFIED\x10\x00\x12\x18\n\x14\x43OMPLIANCE_TAG_HIPAA\x10\x01\x12\x17\n\x13\x43OMPLIANCE_TAG_GDPR\x10\x02\x12\x1a\n\x16\x43OMPLIANCE_TAG_REVFADP\x10\x03\x12\"\n\x1e\x43OMPLIANCE_TAG_SWISS_RESIDENCY\x10\x04*l\n\x0b\x44\x65\x64upPolicy\x12\x1c\n\x18\x44\x45\x44UP_POLICY_UNSPECIFIED\x10\x00\x12\x1d\n\x19\x44\x45\x44UP_POLICY_CROSS_TENANT\x10\x01\x12 \n\x1c\x44\x45\x44UP_POLICY_TENANT_ISOLATED\x10\x02*m\n\tCacheMode\x12\x1a\n\x16\x43\x41\x43HE_MODE_UNSPECIFIED\x10\x00\x12\x15\n\x11\x43\x41\x43HE_MODE_PINNED\x10\x01\x12\x16\n\x12\x43\x41\x43HE_MODE_ORGANIC\x10\x02\x12\x15\n\x11\x43\x41\x43HE_MODE_BYPASS\x10\x03\x42\x32Z0github.com/witlox/kiseki/control/proto/kiseki/v1b\x06proto3')
 
 _globals = globals()
 _builder.BuildMessageAndEnumDescriptors(DESCRIPTOR, _globals)
@@ -32,12 +32,14 @@ _builder.BuildTopDescriptorsAndMessages(DESCRIPTOR, 'kiseki.v1.common_pb2', _glo
 if not _descriptor._USE_C_DESCRIPTORS:
   _globals['DESCRIPTOR']._loaded_options = None
   _globals['DESCRIPTOR']._serialized_options = b'Z0github.com/witlox/kiseki/control/proto/kiseki/v1'
-  _globals['_CLOCKQUALITY']._serialized_start=752
-  _globals['_CLOCKQUALITY']._serialized_end=892
-  _globals['_COMPLIANCETAG']._serialized_start=895
-  _globals['_COMPLIANCETAG']._serialized_end=1057
-  _globals['_DEDUPPOLICY']._serialized_start=1059
-  _globals['_DEDUPPOLICY']._serialized_end=1167
+  _globals['_CLOCKQUALITY']._serialized_start=927
+  _globals['_CLOCKQUALITY']._serialized_end=1067
+  _globals['_COMPLIANCETAG']._serialized_start=1070
+  _globals['_COMPLIANCETAG']._serialized_end=1232
+  _globals['_DEDUPPOLICY']._serialized_start=1234
+  _globals['_DEDUPPOLICY']._serialized_end=1342
+  _globals['_CACHEMODE']._serialized_start=1344
+  _globals['_CACHEMODE']._serialized_end=1453
   _globals['_ORGID']._serialized_start=37
   _globals['_ORGID']._serialized_end=59
   _globals['_PROJECTID']._serialized_start=61
@@ -48,24 +50,26 @@ if not _descriptor._USE_C_DESCRIPTORS:
   _globals['_SHARDID']._serialized_end=142
   _globals['_CHUNKID']._serialized_start=144
   _globals['_CHUNKID']._serialized_end=168
-  _globals['_COMPOSITIONID']._serialized_start=170
-  _globals['_COMPOSITIONID']._serialized_end=200
-  _globals['_NAMESPACEID']._serialized_start=202
-  _globals['_NAMESPACEID']._serialized_end=230
-  _globals['_VIEWID']._serialized_start=232
-  _globals['_VIEWID']._serialized_end=255
-  _globals['_NODEID']._serialized_start=257
-  _globals['_NODEID']._serialized_end=280
-  _globals['_HYBRIDLOGICALCLOCK']._serialized_start=282
-  _globals['_HYBRIDLOGICALCLOCK']._serialized_end=357
-  _globals['_WALLTIME']._serialized_start=359
-  _globals['_WALLTIME']._serialized_end=415
-  _globals['_DELTATIMESTAMP']._serialized_start=418
-  _globals['_DELTATIMESTAMP']._serialized_end=555
-  _globals['_QUOTA']._serialized_start=557
-  _globals['_QUOTA']._serialized_end=632
-  _globals['_QUOTAUSAGE']._serialized_start=634
-  _globals['_QUOTAUSAGE']._serialized_end=722
-  _globals['_KEYEPOCH']._serialized_start=724
-  _globals['_KEYEPOCH']._serialized_end=749
+  _globals['_CHUNKREF']._serialized_start=170
+  _globals['_CHUNKREF']._serialized_end=274
+  _globals['_COMPOSITIONID']._serialized_start=276
+  _globals['_COMPOSITIONID']._serialized_end=306
+  _globals['_NAMESPACEID']._serialized_start=308
+  _globals['_NAMESPACEID']._serialized_end=336
+  _globals['_VIEWID']._serialized_start=338
+  _globals['_VIEWID']._serialized_end=361
+  _globals['_NODEID']._serialized_start=363
+  _globals['_NODEID']._serialized_end=386
+  _globals['_HYBRIDLOGICALCLOCK']._serialized_start=388
+  _globals['_HYBRIDLOGICALCLOCK']._serialized_end=463
+  _globals['_WALLTIME']._serialized_start=465
+  _globals['_WALLTIME']._serialized_end=521
+  _globals['_DELTATIMESTAMP']._serialized_start=524
+  _globals['_DELTATIMESTAMP']._serialized_end=661
+  _globals['_QUOTA']._serialized_start=664
+  _globals['_QUOTA']._serialized_end=807
+  _globals['_QUOTAUSAGE']._serialized_start=809
+  _globals['_QUOTAUSAGE']._serialized_end=897
+  _globals['_KEYEPOCH']._serialized_start=899
+  _globals['_KEYEPOCH']._serialized_end=924
 # @@protoc_insertion_point(module_scope)

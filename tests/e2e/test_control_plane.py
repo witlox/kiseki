@@ -19,25 +19,29 @@ def test_create_and_list_organization(kiseki_server: ServerInfo) -> None:
     """Create an organization via ControlService, then list it."""
     channel = grpc.insecure_channel(kiseki_server.data_addr)
     stub = control_pb2_grpc.ControlServiceStub(channel)
-
-    # Create an organization.
     resp = stub.CreateOrganization(
-        control_pb2.CreateOrganizationRequest(
-            name="org-e2e-test",
-            compliance_tags=[1, 2],  # HIPAA, GDPR
-            dedup_policy=1,  # cross-tenant
-        )
+        control_pb2.CreateOrganizationRequest(name="org-e2e-test")
     )
-    assert resp.org_id is not None
     assert resp.org_id.value != ""
-
-    # List organizations — should include the one we created.
     list_resp = stub.ListOrganizations(control_pb2.ListOrganizationsRequest())
-    assert len(list_resp.organizations) >= 1
+    assert "org-e2e-test" in [o.name for o in list_resp.organizations]
+    channel.close()
 
-    org_names = [o.name for o in list_resp.organizations]
-    assert "org-e2e-test" in org_names
 
+@pytest.mark.e2e
+def test_one_node_keeps_no_compliance_tags(kiseki_server: ServerInfo) -> None:
+    """A node by itself has no control plane, so it says so and creates nothing."""
+    channel = grpc.insecure_channel(kiseki_server.data_addr)
+    stub = control_pb2_grpc.ControlServiceStub(channel)
+    with pytest.raises(grpc.RpcError) as refused:
+        stub.CreateOrganization(
+            control_pb2.CreateOrganizationRequest(
+                name="org-with-tags", compliance_tags=[1, 2]
+            )
+        )
+    assert refused.value.code() == grpc.StatusCode.FAILED_PRECONDITION
+    list_resp = stub.ListOrganizations(control_pb2.ListOrganizationsRequest())
+    assert "org-with-tags" not in [o.name for o in list_resp.organizations]
     channel.close()
 
 
