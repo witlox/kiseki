@@ -11,7 +11,9 @@
     a group's durable-copy count, which F2 bounds. They impose nothing
     further here.
   * F2 — fewer than a quorum of voters lose durable state between repairs —
-    is `F2` below: a crash never takes a group below a majority.
+    is `F2` below: a crash never takes a group below as many copies as a
+    majority of the voters of that step, nor, while they change, below the
+    larger of the two majorities (G78).
   * F3 — fewer fragments lost than the durability strategy tolerates — is
     `F3`: no chunk is lost to a failure.
   * F5 (arbitrary partitions) delays messages; the model has no messages,
@@ -25,9 +27,12 @@ import TheoremModel
 
 namespace Kiseki.Theorem
 
-/-- F2: a crash leaves at least a majority of the group's voters durable. -/
+/-- F2: a crash leaves at least as many copies durable as a majority of the voters
+    that the group has at that step, and while its voters change at least as many
+    as the larger of the two majorities (`Cfg.maj`; what that says of the two sets
+    is `Cfg.by_one_meets`). -/
 def F2 (E : Exec) : Prop :=
-  ∀ t g, E.label t = .crash g → E.cfg.maj g < (E.sys t).copies g
+  ∀ t g, E.label t = .crash g → E.cfg.maj t g < (E.sys t).copies g
 
 /-- F3: no chunk is lost to a failure. -/
 def F3 (E : Exec) : Prop := ∀ t c, E.label t ≠ .loseChunk c

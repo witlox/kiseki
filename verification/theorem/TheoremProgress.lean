@@ -100,7 +100,7 @@ def L4Ready (E : Exec) (τ : Nat) (s : ShardId) (w : Nat) : Prop :=
   (∀ X ∈ (E.sys τ).derived, X.shard = s → w ≤ X.w) ∧
   (∀ p ∈ (E.sys τ).pins, p.shard = s → (E.sys τ).now < p.expiry → w ≤ p.w) ∧
   w ≤ ((E.sys τ).shards s).auditW ∧
-  E.cfg.maj (.shard s) ≤ (E.sys τ).copies (.shard s) ∧
+  E.cfg.maj τ (.shard s) ≤ (E.sys τ).copies (.shard s) ∧
   ((E.sys τ).shards s).transferable = true
 
 /-- "The GC boundary advances whenever every consumer advances and the base

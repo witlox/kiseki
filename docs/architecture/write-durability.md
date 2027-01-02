@@ -110,7 +110,7 @@ The theorem promises nothing outside F. Inside it, (D) must hold.
 | Axiom | What it permits | What durability must withstand |
 |---|---|---|
 | F1 | Crash-stop and crash-recover; no Byzantine nodes on replication paths | Any node losing volatile state at any moment |
-| F2 | Fewer than a quorum of a Raft group's voters lose durable state between repairs | The loss of any minority, which is why `min_acks` is a majority |
+| F2 | Fewer than a quorum of a Raft group's voters lose durable state between repairs: of the voters it has at that time, and of the old and the new ones while they change | The loss of any minority, which is why `min_acks` is a majority |
 | F3 | Fewer chunk fragments lost between repairs than the strategy tolerates | Loss up to the pool's tolerance (`I-C4`) |
 | F4 | No whole-cluster correlated power loss inside a tier's flush window, unless `sync_per_write` is set | Power loss outside that window. Inside it, page-cache durability is accepted by declaration |
 | F5 | Arbitrary partitions, delays, reordering, duplication, loss | A message that never arrives |

@@ -325,6 +325,9 @@ REPLAY_DECLS=(
   Kiseki.Protocols.HydratorCompactionGap.base_install_never_regresses
   Kiseki.Protocols.TopologyDrainAndMerge.stepMigration_preserves_rf_floor
   Kiseki.Protocols.TopologyDrainAndMerge.eviction_implies_all_shards_replaced_and_at_rf
+  Kiseki.Protocols.TopologyDrainAndMerge.stepGrowth_keeps_majority
+  Kiseki.Protocols.TopologyDrainAndMerge.promotion_has_majority
+  Kiseki.Protocols.TopologyDrainAndMerge.vote_before_catch_up_breaks_majority
   Kiseki.Protocols.TopologyDrainAndMerge.split_range_exact_partition
   Kiseki.Protocols.TopologyDrainAndMerge.mergeDeltasByHlc_preserves_sorted
   Kiseki.Protocols.TopologyDrainAndMerge.inline_redb_gc_preserves_all_live_deltas
@@ -384,6 +387,7 @@ REPLAY_DECLS=(
   Kiseki.Protocols.all_protocols_verified
   Kiseki.Theorem.reference_satisfies
   Kiseki.Theorem.witness
+  Kiseki.Theorem.Cfg.by_one_meets
   Kiseki.Theorem.safety_from_lemmas
   Kiseki.Theorem.reference_lemmas
   Kiseki.Theorem.kiseki_safety
@@ -426,6 +430,13 @@ REPLAY_DECLS=(
   Kiseki.Theorem.BridgeCompositionOverlayAndCache.inline_threshold_I_L3
   Kiseki.Theorem.BridgeTopologyDrainAndMerge.drain_I_N3_quorum
   Kiseki.Theorem.BridgeTopologyDrainAndMerge.drain_witness
+  Kiseki.Theorem.BridgeTopologyDrainAndMerge.real_drain_valid
+  Kiseki.Theorem.BridgeTopologyDrainAndMerge.growth_I_L15_quorum
+  Kiseki.Theorem.BridgeTopologyDrainAndMerge.growth_I_A1_quorum
+  Kiseki.Theorem.BridgeTopologyDrainAndMerge.growth_old_set_majority
+  Kiseki.Theorem.BridgeTopologyDrainAndMerge.growth_witness
+  Kiseki.Theorem.BridgeTopologyDrainAndMerge.hollow_growth_breaks_I_L15
+  Kiseki.Theorem.BridgeTopologyDrainAndMerge.hollow_shrink_breaks_I_L15
   Kiseki.Theorem.BridgeSlabCompactorTiering.bridge_I_C2
   Kiseki.Theorem.BridgeSlabCompactorTiering.bridge_I_V4
   Kiseki.Theorem.BridgeNativeGatewaySemantics.bridge_I_V5
@@ -469,6 +480,7 @@ REPLAY_DECLS=(
   Kiseki.Theorem.BridgeAuditRetentionKernel.nothing_leaves_under_a_hold
   Kiseki.Theorem.BridgeNodeDrainKernel.floor_holds
   Kiseki.Theorem.BridgeNodeDrainKernel.bridge_I_N3
+  Kiseki.Theorem.BridgeNodeDrainKernel.real_drain_by_floor
   Kiseki.Theorem.BridgeNodeDrainKernel.floor_refuses_below_rf
   Kiseki.Theorem.BridgeLogShardKernel.bridge_I_X3
   Kiseki.Theorem.BridgeLogShardKernel.bridge_I_L3

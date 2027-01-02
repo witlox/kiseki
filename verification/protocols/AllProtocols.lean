@@ -4,7 +4,7 @@
   1. `DecoupledAckRaft` (`I-L1`, `I-L2`, `I-L3`, `I-L5`, `I-CS1`, `I-NG2`, `I-NG16`, `ADR-047`)
   2. `ChunkRefcountConvergence` (`I-C1`, `I-C2`, `I-C2b`, GH `#241`)
   4. `HydratorCompactionGap` (`I-CP1`, `I-CP4`, `I-CP5`, `I-CP5b`, `I-CP6`, `I-V1`, `I-V2`, `I-X3`, `ADR-040`)
-  5. `TopologyDrainAndMerge` (`I-N3`, `I-N5`, `I-L14`, `I-L15`, `I-O1`, `I-SF3`, `I-SF5`, `I-SF6`, `I-PN5`, `I-PN9`)
+  5. `TopologyDrainAndMerge` (`I-N3`, `I-N5`, `I-L14`, `I-L15`, `I-A1`, `I-O1`, `I-SF3`, `I-SF5`, `I-SF6`, `I-PN5`, `I-PN9`)
   7. `SlabCompactorTiering` (`I-SE1`..`I-SE6`, `ADR-048`)
   9. `KeyEnvelopeSeparation` (`I-K1`, `I-K2`, `I-K3`, `I-K4`, `I-K7`, `I-K8`, `I-K17`, `I-K19`, `I-L7`, `I-T3`, `I-CC2`, `I-X1`, `ADR-002`)
   10. `NativeGatewaySemantics` (`I-NG3`, `I-NG4`, `I-NG6a`, `I-NG6b`, `I-NG7`, `I-NG8`, `I-NG10`, `I-NG13`, `I-NG15`, `I-NG20`, `I-NG23`, `I-NG25`, `ADR-042`)
@@ -75,6 +75,9 @@ theorem all_protocols_verified :
 
 #print axioms TopologyDrainAndMerge.stepMigration_preserves_rf_floor
 #print axioms TopologyDrainAndMerge.eviction_implies_all_shards_replaced_and_at_rf
+#print axioms TopologyDrainAndMerge.stepGrowth_keeps_majority
+#print axioms TopologyDrainAndMerge.promotion_has_majority
+#print axioms TopologyDrainAndMerge.vote_before_catch_up_breaks_majority
 #print axioms TopologyDrainAndMerge.split_range_exact_partition
 #print axioms TopologyDrainAndMerge.mergeDeltasByHlc_preserves_sorted
 #print axioms TopologyDrainAndMerge.inline_redb_gc_preserves_all_live_deltas

@@ -72,7 +72,7 @@ inside them.
 | # | Axiom | Source |
 |---|---|---|
 | F1 | Nodes crash-stop or crash-recover; no Byzantine behaviour on consensus or replication paths | `F-I2`, `F-C1` |
-| F2 | Per Raft group, fewer than a quorum of voters lose durable state between repairs. Quorum loss (`F-C2`) is outside `F`: availability may go, safety may not | `F-C2` |
+| F2 | Per Raft group, fewer than a quorum of voters lose durable state between repairs: of the voters that the group has at that time. While a change of voters is under way, as many copies stay as the larger of the two majorities, of the old voters and of the new ones. Voters change one at a time, so each majority of either set then has one of the copies (§7 G78). Quorum loss (`F-C2`) is outside `F`: availability may go, safety may not | `F-C2` |
 | F3 | Per chunk, fewer fragments are lost between repairs than its durability strategy tolerates. `F-D5` is outside `F` | `F-I4`, `F-D5`, `I-C4` |
 | F4 | No whole-cluster correlated power loss inside the flush window, unless `sync_per_write` is set. The window is **per tier**: each tier declares its loss window and no store of it may hold acked-but-unflushed data older than that (ADR-049 §D4.6) | `I-L5`, `I-CS1`, `I-DI11`, ADR-029 |
 | F5 | Partitions are arbitrary; messages may be delayed, reordered, duplicated or lost | `F-I3` |
@@ -695,7 +695,7 @@ hypothesis and every clause.
 | **(Z) derived from 6 lemmas** (`clause_Z`, `z_from_lemmas`). Its last line needs none: a policy narrows by the definition of `may` (`policy_narrows`) | `TheoremZLemmas.lean`, `TheoremZDerivation.lean` |
 | **The theorem as one statement** (`kiseki_safety`) | `TheoremMain.lean` |
 | Satisfiable: every execution of a reference system in F satisfies (T)–(A) (`reference_satisfies`). The reference meets all 34 + 12 + 6 lemmas (`reference_lemmas`, `ref_NLemmas`, `ref_ZLemmas`). `refX` meets every hypothesis of `kiseki_safety` (`reference_satisfies_all`) | `TheoremSatisfiable.lean`, `TheoremRefLemmas.lean`, `TheoremNReference.lean`, `TheoremMain.lean` |
-| Not vacuous (`witness`, `n_witness`). The witness execution acks a write, answers a read with it, prunes past a stalled audit consumer and records the gap, pins, splits a shard, destroys a tenant key, and removes one audit record for its age and one for want of room. In its security layer, an outsider without `K_0` sees tenant 0's sealed payload. Two contents differing in that payload are `≈_0` and give the outsider symbolically equal observations, while tenant 0's own workload tells them apart | `TheoremWitness.lean`, `TheoremNReference.lean` |
+| Not vacuous (`witness`, `n_witness`). The witness execution acks a write, answers a read with it, prunes past a stalled audit consumer and records the gap, pins, splits a shard, destroys a tenant key, and removes one audit record for its age and one for want of room. Its control plane grows from three voters to four, loses a copy while both sets count, and goes back to three (§7 G78). In its security layer, an outsider without `K_0` sees tenant 0's sealed payload. Two contents differing in that payload are `≈_0` and give the outsider symbolically equal observations, while tenant 0's own workload tells them apart | `TheoremWitness.lean`, `TheoremNReference.lean` |
 | **Key derivation** (§7 G37, ADR-003 Rev 2). Knowledge is closed under derivation as well as unwrapping, and `I_K4` requires that deriving a key of `t`'s domain needs a key of `t`'s domain. The reference derives each DEK from the system master key and the object's `K_t`-wrapped secret; its cluster admin holds the master key and still learns nothing (`n_witness`). Under Rev 1's derivation, a DEK from the master key alone, the same execution meets every other (N) lemma and (N) fails (`rev1_breaks_N`, `rev1_other_lemmas`) | `TheoremCrypto.lean`, `TheoremNReference.lean` |
 | **Rights** (§7 G52). In the reference one identity makes an object and reads it; another of the same tenant asks for it and is told that there is none (`z_witness`). The same execution in a system that lets everybody through, as the code does today, meets every other lemma of (Z), and (Z) fails (`everybody_breaks_Z`, `open_other_lemmas`) | `TheoremAccess.lean`, `TheoremZReference.lean` |
 | **Equality of names** (§7 G45). The reference stores a sealed name and its lookup token for two bindings. Two contents that agree on every other item of D12, one binding a name twice and one binding two names, are told apart by an outsider, so item (d) is declared, not idle (`names_item_is_needed`) | `TheoremCrypto.lean`, `TheoremNReference.lean` |
@@ -718,6 +718,19 @@ modelling choice stated here.
 - **The failure model F.** It enters where the lemmas are discharged:
   `reference_lemmas` takes `InF`. `kiseki_safety` does not take it,
   because the derivation never uses it.
+- **openraft changes voters as Raft's joint consensus does** (§7 G78).
+  While a change is under way, an entry is committed only when a majority of
+  the old voters and one of the new voters hold it, and the change ends only
+  then. In the model the voters of a group are a number for each step, for
+  both sets (`Cfg.rf`, `Cfg.rfOut`), and a group needs as many copies as the
+  larger of the two majorities (`Cfg.maj`). That is less than a majority of
+  each set: of four voters that become five, three copies can be two old ones
+  and the new one. What follows from the number is that each majority of the
+  old voters and each of the new ones has one of the copies
+  (`Cfg.by_one_meets`, proved). It follows only for a change by one voter, and
+  the model has no other. One voter in for another at once, or two more at
+  once, is not covered. Every drain and every new member of a group relies on
+  openraft here.
 - **Symbolic Ax-C** (`AxCsym`). `H` and each `Hm t` are injective, which
   is collision resistance and the PRF property read symbolically. A seal
   under an unknown key shows only its key name, nonce and length.
@@ -804,7 +817,7 @@ What satisfiability does and does not say:
   show that a replicated system with real quorums meets them, and it says
   nothing about the code.
 - F is modelled through its observable effect at this abstraction. F2
-  bounds crashes by the copy count, F3 forbids chunk loss, and F7's
+  bounds crashes by the copy count, held against the voters of that step, F3 forbids chunk loss, and F7's
   `kmsLoss` is unrestricted. F1, F4, F5 and F6 impose nothing further
   here; `TheoremFailure.lean` says why for each.
 

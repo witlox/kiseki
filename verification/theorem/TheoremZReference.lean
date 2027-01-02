@@ -70,7 +70,15 @@ theorem onlyD1_W : ∀ t s, OnlyD1 ((sysW t).shards s)
   | 20, s => onlyD1_W 19 s
   | 21, s => onlyD1_W 20 s
   | 22, s => onlyD1_W 21 s
-  | t + 23, s => onlyD1_W (t + 22) s
+  | 23, s => onlyD1_W 22 s
+  | 24, s => onlyD1_W 23 s
+  | 25, s => onlyD1_W 24 s
+  | 26, s => onlyD1_W 25 s
+  | 27, s => onlyD1_W 26 s
+  | 28, s => onlyD1_W 27 s
+  | 29, s => onlyD1_W 28 s
+  | 30, s => onlyD1_W 29 s
+  | t + 31, s => onlyD1_W (t + 30) s
 
 theorem truth_W {t : Nat} {s : ShardId} {d : Delta}
     (h : d ∈ ((sysW t).shards s).log ++ ((sysW t).shards s).intents) : 2 ≤ t ∧ d = d1 := by
@@ -147,7 +155,7 @@ theorem covers_d1 (X : AccExec) (hS : X.S = refS) {a : Bool} : X.covers a 1 3 (f
 theorem read_W {t : Nat} {r : Read} (h : labelW t = .read r) : t = 3 ∧ r = r1 := by
   match t, h with
   | 3, h => cases h; exact ⟨rfl, rfl⟩
-  | _ + 22, h => cases h
+  | _ + 30, h => cases h
 
 def bobAsks : Refusal := ⟨⟨some bob, 2, 3⟩, kW, [(some kW, .read)], 0, true, none⟩
 def aliceAsks : Refusal :=

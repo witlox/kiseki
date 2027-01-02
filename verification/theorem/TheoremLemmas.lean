@@ -87,7 +87,7 @@ def I_L17 (E : Exec) : Prop :=
 /-- **I-L15**: The namespace-shard map (which shards constitute a namespace and which `hashed_key` range each owns) MUST be persisted in a Raft-replicated control-plane store. In-process memory ONLY is forbidden. Updates on namespace creation, shard split, and shard merge are applied atomically through the control plane's Raft group; the gateway and native client refresh their routing caches from this store. -/
 def I_L15 (E : Exec) : Prop :=
   (∀ t, (E.sys t).cpLog <+: (E.sys (t + 1)).cpLog) ∧
-  (∀ t, E.cfg.maj .cp ≤ (E.sys t).copies .cp) ∧
+  (∀ t, E.cfg.maj t .cp ≤ (E.sys t).copies .cp) ∧
   (∀ t retire fresh map' i, E.label t = .retopo retire fresh map' i →
     retire.length = 1 ∨ fresh.length = 1)
 
@@ -151,12 +151,12 @@ def I_K6 (E : Exec) : Prop :=
 
 /-- **I-K21**: System key material is held to the quorum standard of the truth: every system master key epoch that any retained object still needs (I-K6) is durable on a quorum of the system key manager's Raft group (I-K12), and after any failure the failure model permits it can be restored to full redundancy. Losing an epoch loses every object sealed under it, so this is a durability rule, not an availability one (`theorem.md` (D), G16). -/
 def I_K21 (E : Exec) : Prop :=
-  ∀ t, E.cfg.maj .keys ≤ (E.sys t).copies .keys
+  ∀ t, E.cfg.maj t .keys ≤ (E.sys t).copies .keys
 
 /-- **I-N3**: For every shard the draining node holds a voter slot in, a replacement voter is added on a surviving node, caught up to the leader's committed index, and promoted to voter before the old voter is removed. The cluster MUST NOT operate below RF=3 for any shard at any intermediate state during a drain (consistent with I-CS1, ADR-026). -/
 def I_N3 (E : Exec) : Prop :=
   ∀ t s, ((E.sys t).shards s).used = true → ((E.sys t).shards s).retired = false →
-    E.cfg.maj (.shard s) ≤ (E.sys t).copies (.shard s) ∧ ((E.sys t).shards s).transferable = true
+    E.cfg.maj t (.shard s) ≤ (E.sys t).copies (.shard s) ∧ ((E.sys t).shards s).transferable = true
 
 /-- **I-V3**: Cross-view consistency is governed by the reading protocol's declared consistency model. Strong-consistency protocols (POSIX) see read-your-writes across views. Weak-consistency protocols may see bounded staleness. The view descriptor declares the model; the stream processor enforces it. -/
 def I_V3 (E : Exec) : Prop :=
@@ -189,13 +189,13 @@ def I_L4 (E : Exec) : Prop :=
     (∀ p ∈ (E.sys (t + 1)).pins, p.shard = s → (E.sys (t + 1)).now < p.expiry →
         ((E.sys (t + 1)).shards s).b ≤ p.w) ∧
     ((E.sys (t + 1)).shards s).b ≤ ((E.sys (t + 1)).shards s).auditW ∧
-    E.cfg.maj (.shard s) ≤ (E.sys (t + 1)).copies (.shard s) ∧
+    E.cfg.maj (t + 1) (.shard s) ≤ (E.sys (t + 1)).copies (.shard s) ∧
     ((E.sys (t + 1)).shards s).transferable = true
 
 /-- **I-A1**: Audit log is append-only, immutable, system-wide. Same durability guarantees as the Log. A record leaves it only as `I-A8` says (G48). -/
 def I_A1 (E : Exec) : Prop :=
   ∀ t, Kept E.cfg.nodeOf (E.sys (t + 1)).horizon (E.sys t).audit (E.sys (t + 1)).audit ∧
-    E.cfg.maj .audit ≤ (E.sys t).copies .audit
+    E.cfg.maj t .audit ≤ (E.sys t).copies .audit
 
 /-- **I-A2**: Tenant audit export: filtered to tenant's events + relevant system events. Complete from the horizon of `I-A8` on. Delivered on tenant VLAN. Coherent enough for independent compliance demonstration. -/
 def I_A2 (E : Exec) : Prop :=

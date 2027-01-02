@@ -95,10 +95,10 @@ def D_decrypt (E : Exec) : Prop :=
     retained objects need (`I-K21`, G16). -/
 def D_truth (E : Exec) : Prop :=
   ∀ t, (∀ s, ((E.sys t).shards s).used = true → ((E.sys t).shards s).retired = false →
-      E.cfg.maj (.shard s) ≤ (E.sys t).copies (.shard s) ∧
+      E.cfg.maj t (.shard s) ≤ (E.sys t).copies (.shard s) ∧
       ((E.sys t).shards s).transferable = true) ∧
-    E.cfg.maj .cp ≤ (E.sys t).copies .cp ∧
-    E.cfg.maj .keys ≤ (E.sys t).copies .keys
+    E.cfg.maj t .cp ≤ (E.sys t).copies .cp ∧
+    E.cfg.maj t .keys ≤ (E.sys t).copies .keys
 
 def D (E : Exec) : Prop := D_ack E ∧ D_refs E ∧ D_decrypt E ∧ D_truth E
 
@@ -150,7 +150,7 @@ def I_prune (E : Exec) : Prop :=
     (∀ p ∈ (E.sys (t + 1)).pins, p.shard = s → (E.sys (t + 1)).now < p.expiry →
         ((E.sys (t + 1)).shards s).b ≤ p.w) ∧
     ((E.sys (t + 1)).shards s).b ≤ ((E.sys (t + 1)).shards s).auditW ∧
-    E.cfg.maj (.shard s) ≤ (E.sys (t + 1)).copies (.shard s) ∧
+    E.cfg.maj (t + 1) (.shard s) ≤ (E.sys (t + 1)).copies (.shard s) ∧
     ((E.sys (t + 1)).shards s).transferable = true
 
 def I (E : Exec) : Prop := I_live E ∧ I_gc E ∧ I_prune E
@@ -249,7 +249,7 @@ theorem kept_along {E : Exec}
 -- spec: 𝒜 is append-only from its horizon on, and satisfies (D)
 def A_appendOnly (E : Exec) : Prop :=
   ∀ t, Kept E.cfg.nodeOf (E.sys (t + 1)).horizon (E.sys t).audit (E.sys (t + 1)).audit ∧
-    E.cfg.maj .audit ≤ (E.sys t).copies .audit
+    E.cfg.maj t .audit ≤ (E.sys t).copies .audit
 
 -- spec: the horizon only advances, and not under a hold, nor, for a deferred class, past what is not owed yet; it advances to where the retention of the class has ended, or further for a deferred class while the node's records of the tenant take more room than they may; it is never ahead of the clock, and 𝒜 says where it is, and says no more; and a record leaves 𝒜 only without a hold, and if the tenant's audit pipeline has it or goes without it, if there is one, and what that has it keeps; and that a hold or a pipeline is set or taken away, or that a pipeline goes without a record, is in E_sec
 def A_retention (E : Exec) : Prop :=
