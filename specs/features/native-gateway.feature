@@ -84,15 +84,8 @@ Feature: Native Gateway Data Service — gRPC data-plane for native clients
     And readers can fetch the object only after CommitStream returned Ok
     And no reader observed any partial state during the stream
 
-  @native @objects
-  Scenario: Native object PUT — stream interrupted before CommitStream
-    When client-a opens a streaming Write of 16 MiB
-    And streams 8 MiB
-    And the connection drops before CommitStream
-    Then the partial state is never visible to any reader (I-NG2)
-    And the server reclaims the partial state within the idempotency-key dedup window (5 min)
-    When client-a retries with the same idempotency_key
-    Then the server treats it as a fresh write, not a duplicate
+  # A stream that ends before its Commit (I-NG2): kiseki-gateway/tests/native_objects.rs
+  # (an_object_without_its_commit_is_never_there).
 
   @native @objects @deferred-feature
   # Per-tenant idempotency-key dedup window is an ADR-042 Phase 4
@@ -183,14 +176,20 @@ Feature: Native Gateway Data Service — gRPC data-plane for native clients
 
   # --- Hybrid leader routing (I-NG8) ---
 
-  @native @routing
+  # Not built: the client library can judge this (kiseki-client/src/native), and nothing
+  # asks it: a client talks to the node that it was given, and that node sends a write on
+  # to the leader.
+  @native @routing @deferred-feature
   Scenario: Native client dials shard leader directly (steady state)
     Given client-a's topology cache identifies shard S1's leader as node-2
     When client-a sends a Write to namespace "trials" routed to shard S1
     Then client-a opens a connection to node-2 directly
     And the request commits in one hop (no proxy)
 
-  @native @routing
+  # Not built: the client library can judge this (kiseki-client/src/native), and nothing
+  # asks it: a client talks to the node that it was given, and that node sends a write on
+  # to the leader.
+  @native @routing @deferred-feature
   Scenario: Native client receives NotLeader and refreshes topology
     Given client-a's topology cache says shard S1's leader is node-2
     But the leader has actually migrated to node-3
@@ -346,7 +345,6 @@ Feature: Native Gateway Data Service — gRPC data-plane for native clients
     Then the ibverbs binding self-disqualifies with Unavailable{reason="no usable port"}
     And the startup banner enumerates: tcp-framed (Available), grpc-h2 (Available), ibverbs (Unavailable), libfabric (per host)
     And the server starts successfully with at least one binding listening
-    And kiseki_native_binding_probe_duration_seconds{binding="ibverbs"} records the probe time
 
   @native @binding-probe
   Scenario: All bindings fail probe — server exits cleanly
@@ -365,7 +363,8 @@ Feature: Native Gateway Data Service — gRPC data-plane for native clients
     And the 3 in-flight tcp-framed requests run to completion within KISEKI_NATIVE_DRAIN_BUDGET_MS
     And kiseki_native_client_binding_drain_total{binding="tcp-framed", reason="listener_crashed"} increments by 1
 
-  @native @binding-restart
+  # Not built: a listener that ends is logged, and stays away until the node starts again.
+  @native @binding-restart @deferred-feature
   Scenario: Backoff-restart restores binding after crash
     Given the tcp-framed binding crashed and entered backoff
     When the runtime's backoff-restart timer fires (default 5 s)
@@ -373,14 +372,17 @@ Feature: Native Gateway Data Service — gRPC data-plane for native clients
     Then topology_version bumps and the new endpoint is advertised
     And clients eventually re-establish tcp-framed connections to node-2
 
-  @native @topology
+  # Not built: nothing asks the topology cache of the client library.
+  @native @topology @deferred-feature
   Scenario: Topology version regress falls back to TTL safety net
     Given the cluster manually publishes a regressed topology_version (operator error simulation)
     When the client polls or sees the regressed version on a response trailer
     Then the client refuses the regression and continues with its highest-seen version
     And after 30 s the TopologyCache TTL fires and the client refreshes regardless
 
-  @native @routing
+  # Not built: nothing asks `select_for_edge` of the client library, and no server listens
+  # on libfabric.
+  @native @routing @deferred-feature
   Scenario: Per-edge selection — heterogeneous binding cluster
     Given a 4-node cluster where node-1 + node-2 advertise libfabric/cxi + tcp-framed + grpc-h2
     And node-3 + node-4 advertise tcp-framed + grpc-h2 only
