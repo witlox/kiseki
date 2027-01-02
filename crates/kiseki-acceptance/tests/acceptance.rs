@@ -85,6 +85,8 @@ pub struct KisekiWorld {
     pub compressing: steps::compression::Compressing,
     pub organizations: steps::organizations::Made,
     pub bounded: steps::quotas::Bounded,
+    /// An upload in parts that goes on (GH #716).
+    pub begun: steps::uploads::Begun,
     pub by_itself: steps::by_itself::ByItself,
     pub votes: steps::votes::Votes,
     pub first_shards: steps::first_shards::FirstShards,
@@ -182,6 +184,7 @@ impl KisekiWorld {
             compressing: Default::default(),
             organizations: Default::default(),
             bounded: Default::default(),
+            begun: Default::default(),
             by_itself: steps::by_itself::ByItself::default(),
             votes: steps::votes::Votes::default(),
             first_shards: steps::first_shards::FirstShards::default(),

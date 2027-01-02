@@ -629,6 +629,24 @@ Feature: Multi-node Raft — replication, failover, and consistency (ADR-026)
     And what is deleted makes room again, at another node too
     And the tenant's admin sees how much is used, who was refused and who set the limits
 
+  # GH #716, ADR-040 §D11: an upload is in the memory of the node that began it.
+  # Its id names that node, and every other node asks it, for S3 and for the
+  # native API. Who asks is judged by the node that they ask. Mutants:
+  # verification/mutants/upload-only-where-it-began.patch (no node asks another)
+  # and upload-of-anybody-elsewhere.patch (who began it is not compared).
+  @integration @multi-node @cross-node @lemma:I-L5 @lemma:I-T1
+  Scenario: An upload in parts goes through every node, whichever node has it (I-L5, I-T1)
+    Given a 3-node mTLS kiseki cluster
+    And a tenant with a bucket
+    When a client begins an upload at node-1 and sends its parts through all nodes at once
+    Then another tenant that knows the upload's id finds no such upload at any node
+    And node-3 completes the upload, and every node reads all of it
+    And the same goes for a client of the native API
+    And an upload that is ended through another node is gone at every node
+    When node-1 is killed while it has an upload
+    Then the other nodes answer for that upload that it is not available now
+    And when node-1 is back without it, no node has such an upload
+
   # I-T2, ADR-025 Q4: the operations of a second. Three nodes are asked at once
   # for far more than the tenant may have, and together let in about that much.
   # Mutants: verification/mutants/I-T2-rates-let-in.patch (nobody is refused)
