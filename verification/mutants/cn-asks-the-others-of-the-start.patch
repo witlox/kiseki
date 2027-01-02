@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/hold_registry.rs
++++ b/crates/kiseki-server/src/cluster_control/hold_registry.rs
+@@ -166,7 +166,7 @@
+ 
+     /// The nodes beside this one.
+     pub(crate) fn other_nodes(&self) -> impl Iterator<Item = u64> {
+-        let mut ids = self.nodes.who_can_have().ids().to_vec();
++        let mut ids = { static KEPT: std::sync::OnceLock<std::sync::Arc<kiseki_common::cluster_nodes::Nodes>> = std::sync::OnceLock::new(); KEPT.get_or_init(|| self.nodes.who_can_have()).clone() }.ids().to_vec();
+         ids.retain(|id| *id != self.self_node_id);
+         ids.into_iter()
+     }

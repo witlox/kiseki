@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/s3_server.rs
++++ b/crates/kiseki-gateway/src/s3_server.rs
+@@ -85,7 +85,7 @@
+     fn addr_of(&self, node: u64) -> Option<String> {
+         match self {
+             Self::Fixed(peers) => peers.get(&node).cloned(),
+-            Self::Live(nodes) => nodes.who_may_get().get(node)?.s3.clone(),
++            Self::Live(nodes) => { static KEPT: std::sync::OnceLock<std::sync::Arc<kiseki_common::cluster_nodes::Nodes>> = std::sync::OnceLock::new(); KEPT.get_or_init(|| nodes.who_may_get()).clone() }.get(node)?.s3.clone(),
+         }
+     }
+ }

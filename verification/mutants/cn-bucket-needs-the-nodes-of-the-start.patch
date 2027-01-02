@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/bucket_maker.rs
++++ b/crates/kiseki-server/src/bucket_maker.rs
+@@ -259,7 +259,7 @@
+     /// like that, and stop with the first node that does.
+     async fn are_enough(&self, nodes: &[NodeId]) -> Result<(), Status> {
+         let map = self.control.state().topology().await;
+-        let all = self.nodes.who_may_get();
++        let all = { static KEPT: std::sync::OnceLock<std::sync::Arc<kiseki_common::cluster_nodes::Nodes>> = std::sync::OnceLock::new(); KEPT.get_or_init(|| self.nodes.who_may_get()).clone() };
+         let there = all
+             .ids()
+             .iter()

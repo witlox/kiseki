@@ -1,0 +1,11 @@
+--- a/crates/kiseki-chunk-cluster/src/lib.rs
++++ b/crates/kiseki-chunk-cluster/src/lib.rs
+@@ -1160,7 +1160,7 @@
+             // says. The nodes of today say where a new one is, whose row did not get here yet.
+             let by_rule = place.is_empty();
+             let place = match rows.filter(|_| by_rule) {
+-                Some(rows) => rows.computed(chunk_id),
++                Some(_) => self.nodes.as_ref().map(|n| ForNew::now(n).place(chunk_id)).unwrap_or_default(),
+                 None => place,
+             };
+             let stored = self.stored_at(chunk_id, &place);

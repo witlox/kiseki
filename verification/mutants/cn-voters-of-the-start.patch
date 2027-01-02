@@ -1,0 +1,11 @@
+--- a/crates/kiseki-log/src/raft_shard_store.rs
++++ b/crates/kiseki-log/src/raft_shard_store.rs
+@@ -2398,7 +2398,7 @@
+     /// it) and before [`Self::initialize_shard`]. Numbers of which there is no node
+     /// now are dropped; an empty result means every node votes.
+     pub fn set_shard_voters(&self, shard_id: ShardId, voters: Vec<u64>) {
+-        let nodes = self.nodes.who_can_have();
++        let nodes = { static KEPT: std::sync::OnceLock<std::sync::Arc<kiseki_common::cluster_nodes::Nodes>> = std::sync::OnceLock::new(); KEPT.get_or_init(|| self.nodes.who_can_have()).clone() };
+         let voters: Vec<u64> = voters
+             .into_iter()
+             .filter(|id| nodes.contains(*id))

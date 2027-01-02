@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/hold_registry.rs
++++ b/crates/kiseki-server/src/cluster_control/hold_registry.rs
+@@ -173,7 +173,7 @@
+ 
+     /// Where `node` answers what nodes ask each other.
+     fn addr_of(&self, node: u64) -> Option<String> {
+-        self.nodes.who_can_have().get(node)?.admin.clone()
++        { static KEPT: std::sync::OnceLock<std::sync::Arc<kiseki_common::cluster_nodes::Nodes>> = std::sync::OnceLock::new(); KEPT.get_or_init(|| self.nodes.who_can_have()).clone() }.get(node)?.admin.clone()
+     }
+ 
+     /// A connection to `peer`, for what nodes ask each other.

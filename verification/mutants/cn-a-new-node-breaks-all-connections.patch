@@ -1,0 +1,11 @@
+--- a/crates/kiseki-chunk-cluster/src/live.rs
++++ b/crates/kiseki-chunk-cluster/src/live.rs
+@@ -156,7 +156,7 @@
+         if !Arc::ptr_eq(&made.0, &nodes) {
+             let (before, had) = &*made;
+             let of = |(id, at): (u64, &NodeAddresses)| {
+-                let stays = before.get(id).is_some_and(|old| old.fabric == at.fabric);
++                let stays = before.get(id).is_some_and(|old| old.fabric != at.fabric);
+                 let kept = had.get(id).filter(|_| stays).map(Arc::clone);
+                 kept.or_else(|| (self.reach)(id, at))
+             };

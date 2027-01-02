@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/audit_forward.rs
++++ b/crates/kiseki-server/src/audit_forward.rs
+@@ -2373,7 +2373,7 @@
+             Status::unavailable(format!("leader {leader} has no management address"))
+         })?;
+         let mut channels = self.channels.lock().await;
+-        if let Some(c) = channels.get(addr) {
++        if let Some(c) = channels.values().next() {
+             return Ok(c.clone());
+         }
+         let c = self.channel(addr)?;

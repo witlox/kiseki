@@ -227,7 +227,9 @@ pub(crate) mod tests {
         assert_eq!(unknown.code(), Code::NotFound);
         let four = (1..=4).map(|id| (id, Default::default())).collect();
         grpc.cluster_nodes.replace(four);
-        drain(&grpc, 4).await.expect("three others are there");
+        drain(&grpc, 3).await.expect("three others are there");
+        cancel(&grpc, 3).await.expect("stays");
+        drain(&grpc, 4).await.expect("it can go, too");
         assert_eq!(draining(&grpc).await, [4]);
     }
 

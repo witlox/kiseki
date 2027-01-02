@@ -1,0 +1,13 @@
+--- a/crates/kiseki-server/src/cluster_nodes.rs
++++ b/crates/kiseki-server/src/cluster_nodes.rs
+@@ -71,8 +71,8 @@
+ pub(crate) fn places_as_at_start(
+     nodes: &ClusterNodes,
+ ) -> impl Fn(&kiseki_common::ids::ChunkId) -> Vec<u64> + Send + Sync + 'static {
+-    let at_start = kiseki_chunk_cluster::ForNew::now(nodes);
+-    move |chunk| at_start.place(chunk)
++    let nodes = nodes.clone();
++    move |chunk| kiseki_chunk_cluster::ForNew::now(&nodes).place(chunk)
+ }
+ 
+ /// Those of `named` that are not among `set`.

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_nodes.rs
++++ b/crates/kiseki-server/src/cluster_nodes.rs
+@@ -52,7 +52,7 @@
+             data: if data_addrs.is_empty() {
+                 Some(derived.clone())
+             } else {
+-                of(data_addrs, *id)
++                of(data_addrs, *id).or(Some(derived.clone()))
+             },
+             fabric: Some(of(&cfg.fabric_peers, *id).unwrap_or(derived)),
+             s3: s3.get(id).cloned(),

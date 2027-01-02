@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/reseal.rs
++++ b/crates/kiseki-server/src/reseal.rs
+@@ -92,7 +92,7 @@
+     me: u64,
+     control: Option<&OpenRaftControlStore>,
+ ) -> Vec<u64> {
+-    let mut nodes: BTreeSet<u64> = nodes.who_can_have().ids().iter().copied().collect();
++    let mut nodes: BTreeSet<u64> = { static KEPT: std::sync::OnceLock<std::sync::Arc<kiseki_common::cluster_nodes::Nodes>> = std::sync::OnceLock::new(); KEPT.get_or_init(|| nodes.who_can_have()).clone() }.ids().iter().copied().collect();
+     nodes.insert(me);
+     if let Some(control) = control {
+         nodes.extend(control.voters().into_iter().map(|(id, _)| id));

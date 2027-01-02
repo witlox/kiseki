@@ -1,0 +1,11 @@
+--- a/crates/kiseki-chunk-cluster/src/lib.rs
++++ b/crates/kiseki-chunk-cluster/src/lib.rs
+@@ -282,7 +282,7 @@
+ 
+     /// How a chunk is stored that is new now.
+     fn today(&self) -> (ClusterDurabilityDefaults, Option<ForNew>) {
+-        let now = self.nodes.as_ref().map(ForNew::now);
++        let now = self.nodes.as_ref().map(|n| { static KEPT: std::sync::OnceLock<ForNew> = std::sync::OnceLock::new(); KEPT.get_or_init(|| ForNew::now(n)).clone() });
+         let configured = ClusterDurabilityDefaults {
+             copies: 0,
+             min_acks: self.cfg.min_acks,

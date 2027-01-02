@@ -1,0 +1,11 @@
+--- a/crates/kiseki-chunk-cluster/src/scrub_scheduler.rs
++++ b/crates/kiseki-chunk-cluster/src/scrub_scheduler.rs
+@@ -161,7 +161,7 @@
+     /// How a chunk is stored that is new now.
+     fn today(&self) -> ClusterDurabilityDefaults {
+         if let Some(nodes) = &self.live {
+-            return ForNew::now(nodes).form;
++            return { static KEPT: std::sync::OnceLock<ForNew> = std::sync::OnceLock::new(); KEPT.get_or_init(|| ForNew::now(nodes)).clone() }.form;
+         }
+         let UnderReplicationPolicy {
+             target_copies: copies,

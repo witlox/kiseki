@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/web/aggregator.rs
++++ b/crates/kiseki-server/src/web/aggregator.rs
+@@ -217,7 +217,7 @@
+         futures::future::join_all(others.iter().map(|peer| self.scrape_peer(peer))).await;
+         // Of a node that is not one of the cluster any more nothing is shown.
+         let mut cache = self.snapshots.write().await;
+-        cache.retain(|addr, _| *addr == self.local_addr || others.contains(addr));
++        cache.retain(|addr, _| *addr == self.local_addr || !addr.is_empty());
+     }
+ 
+     fn addresses(&self) -> BTreeSet<String> {

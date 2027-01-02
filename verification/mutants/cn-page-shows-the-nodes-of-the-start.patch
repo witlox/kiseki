@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/web/aggregator.rs
++++ b/crates/kiseki-server/src/web/aggregator.rs
+@@ -226,7 +226,7 @@
+ 
+     /// Where the metrics of each node are.
+     fn by_node(&self) -> Vec<(u64, String)> {
+-        let nodes = self.nodes.who_can_have();
++        let nodes = { static KEPT: std::sync::OnceLock<std::sync::Arc<kiseki_common::cluster_nodes::Nodes>> = std::sync::OnceLock::new(); KEPT.get_or_init(|| self.nodes.who_can_have()).clone() };
+         let of = |(id, at): (u64, &NodeAddresses)| Some((id, at.metrics.clone()?));
+         nodes.iter().filter_map(of).collect()
+     }

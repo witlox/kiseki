@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/native/proxy_client.rs
++++ b/crates/kiseki-gateway/src/native/proxy_client.rs
+@@ -98,7 +98,7 @@
+         };
+         let at = now.get(node.0).and_then(|at| at.data.as_deref());
+         let known = self.nodes.read();
+-        if known.get(&node).map(|entry| entry.data_addr.as_str()) == at {
++        if known.contains_key(&node) {
+             return;
+         }
+         drop(known);

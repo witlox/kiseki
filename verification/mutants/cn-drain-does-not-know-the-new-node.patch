@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/storage_admin/drains.rs
++++ b/crates/kiseki-server/src/storage_admin/drains.rs
+@@ -35,7 +35,7 @@
+             Status::failed_precondition("a server without a control-plane group drains no node")
+         })?;
+         control.leads().await?;
+-        if !self.cluster_nodes.who_can_have().contains(node) {
++        if !{ static KEPT: std::sync::OnceLock<std::sync::Arc<kiseki_common::cluster_nodes::Nodes>> = std::sync::OnceLock::new(); KEPT.get_or_init(|| self.cluster_nodes.who_can_have()).clone() }.contains(node) {
+             return Err(Status::not_found(format!("unknown node {node}")));
+         }
+         let current = control.store.catch_up(CATCH_UP_WAIT).await;

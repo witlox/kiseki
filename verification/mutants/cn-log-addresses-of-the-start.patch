@@ -1,0 +1,11 @@
+--- a/crates/kiseki-log/src/raft_shard_store.rs
++++ b/crates/kiseki-log/src/raft_shard_store.rs
+@@ -597,7 +597,7 @@
+ 
+     /// The Raft address of `node`, if there is such a node.
+     fn addr_of(&self, node: u64) -> Option<String> {
+-        self.nodes.who_can_have().raft().get(&node).cloned()
++        { static KEPT: std::sync::OnceLock<std::sync::Arc<kiseki_common::cluster_nodes::Nodes>> = std::sync::OnceLock::new(); KEPT.get_or_init(|| self.nodes.who_can_have()).clone() }.raft().get(&node).cloned()
+     }
+ 
+     /// Borrow the dedicated Raft tokio runtime handle. The

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/store.rs
++++ b/crates/kiseki-server/src/cluster_control/store.rs
+@@ -229,7 +229,7 @@
+     }
+ 
+     fn ds_of(&self, node: u64) -> Option<String> {
+-        self.nodes.who_can_have().get(node)?.ds.clone()
++        { static KEPT: std::sync::OnceLock<std::sync::Arc<kiseki_common::cluster_nodes::Nodes>> = std::sync::OnceLock::new(); KEPT.get_or_init(|| self.nodes.who_can_have()).clone() }.get(node)?.ds.clone()
+     }
+ 
+     /// Recall every layout naming `node`'s DS. Returns how many.

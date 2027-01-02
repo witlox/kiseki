@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -3416,7 +3416,7 @@
+         let (nodes, copies) = (&self.cluster_placement, self.target_copies);
+         self.chunks.placed_elsewhere(chunk_id).unwrap_or_else(|| {
+             if let Some(nodes) = &self.cluster_nodes {
+-                kiseki_chunk_cluster::ForNew::now(nodes).place(chunk_id)
++                { static KEPT: std::sync::OnceLock<kiseki_chunk_cluster::ForNew> = std::sync::OnceLock::new(); KEPT.get_or_init(|| kiseki_chunk_cluster::ForNew::now(nodes)).clone() }.place(chunk_id)
+             } else if copies > 0 {
+                 kiseki_chunk_cluster::pick_placement(chunk_id, nodes, copies)
+             } else {

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/first_touch.rs
++++ b/crates/kiseki-server/src/first_touch.rs
+@@ -141,7 +141,7 @@
+ /// The nodes that the shards of a new namespace can be given to now. A server on its own, which
+ /// has no list, is that one.
+ fn who_gets_shards(nodes: &ClusterNodes, me: u64) -> Vec<NodeId> {
+-    let nodes = nodes.who_may_get();
++    let nodes = { static KEPT: std::sync::OnceLock<std::sync::Arc<kiseki_common::cluster_nodes::Nodes>> = std::sync::OnceLock::new(); KEPT.get_or_init(|| nodes.who_may_get()).clone() };
+     if nodes.is_empty() {
+         return vec![NodeId(me)];
+     }

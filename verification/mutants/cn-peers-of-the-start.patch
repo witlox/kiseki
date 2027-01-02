@@ -1,0 +1,11 @@
+--- a/crates/kiseki-chunk-cluster/src/live.rs
++++ b/crates/kiseki-chunk-cluster/src/live.rs
+@@ -146,7 +146,7 @@
+     fn now(&self) -> Arc<Peers> {
+         {
+             let made = self.made.read().lock_or_die("fabric_peers");
+-            if Arc::ptr_eq(&made.0, &self.nodes.who_can_have()) {
++            if !made.1.all().is_empty() {
+                 return Arc::clone(&made.1);
+             }
+         }

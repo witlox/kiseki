@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/storage_admin/drains.rs
++++ b/crates/kiseki-server/src/storage_admin/drains.rs
+@@ -88,7 +88,7 @@
+             )));
+         }
+         let (others, needed) =
+-            who_takes_over(self.cluster_nodes.who_may_get().ids(), &draining, node);
++            who_takes_over({ static KEPT: std::sync::OnceLock<std::sync::Arc<kiseki_common::cluster_nodes::Nodes>> = std::sync::OnceLock::new(); KEPT.get_or_init(|| self.cluster_nodes.who_may_get()).clone() }.ids(), &draining, node);
+         let count = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
+         if !kiseki_control::node_drain_kernel::can_drain_node(count(others), 1, count(needed)) {
+             self.audit_admin_action(
