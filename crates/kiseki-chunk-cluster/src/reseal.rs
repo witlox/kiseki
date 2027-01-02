@@ -331,7 +331,7 @@ impl Resealer {
 
     /// A server without others has each chunk itself, and may count no references.
     fn is_alone(&self) -> bool {
-        self.store.peers.is_empty() && self.store.cfg.cluster_nodes.is_empty()
+        self.store.is_alone()
     }
 
     /// For [`Self::keep`].
@@ -345,7 +345,7 @@ impl Resealer {
         self.scrub.live_rows().await.map(|rows| Rows(Some(rows)))
     }
 
-    fn holder(&self, node: u64) -> Holder<'_> {
+    fn holder(&self, node: u64) -> Holder {
         if self.is_alone() {
             Holder::Here
         } else {

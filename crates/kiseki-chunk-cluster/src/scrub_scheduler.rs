@@ -20,9 +20,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use kiseki_chunk::AsyncChunkOps;
+use kiseki_common::cluster_nodes::ClusterNodes;
 use kiseki_common::ids::{ChunkId, OrgId, ShardId};
 use kiseki_log::traits::LogOps;
 
+use crate::defaults::ClusterDurabilityDefaults;
+use crate::live::ForNew;
 use crate::scrub::{
     ChunkPlacementWithLen, FragmentAvailabilityOracle, Repairer, UnderReplicationPolicy,
     UnderReplicationReport, UnderReplicationScrub,
@@ -111,6 +114,8 @@ pub struct ScrubScheduler {
     shards: ShardSource,
     /// All nodes, for a chunk that no row says the nodes of.
     nodes: Vec<u64>,
+    /// The live list. With it `nodes`, the strategy and the policy above say nothing.
+    live: Option<ClusterNodes>,
 }
 
 impl ScrubScheduler {
@@ -134,6 +139,7 @@ impl ScrubScheduler {
             strategy: None,
             shards,
             nodes: Vec::new(),
+            live: None,
         }
     }
 
@@ -142,6 +148,31 @@ impl ScrubScheduler {
     pub fn with_nodes(mut self, nodes: Vec<u64>) -> Self {
         self.nodes = nodes;
         self
+    }
+
+    /// Go by the nodes there are at the time of each pass. How a new chunk is stored goes by
+    /// how many they are.
+    #[must_use]
+    pub fn following(mut self, nodes: ClusterNodes) -> Self {
+        self.live = Some(nodes);
+        self
+    }
+
+    /// How a chunk is stored that is new now.
+    fn today(&self) -> ClusterDurabilityDefaults {
+        if let Some(nodes) = &self.live {
+            return ForNew::now(nodes).form;
+        }
+        let UnderReplicationPolicy {
+            target_copies: copies,
+            min_acks,
+        } = self.under_replication_policy;
+        let whole = crate::ec::EcStrategy::Replication { copies };
+        ClusterDurabilityDefaults {
+            copies,
+            min_acks,
+            strategy: self.strategy.unwrap_or(whole),
+        }
     }
 
     /// Phase 16e step 3: configure the EC strategy. When set,
@@ -283,11 +314,17 @@ impl ScrubScheduler {
         if rows.deleted.contains(&chunk_id) {
             return true;
         }
-        let copies = self.under_replication_policy.target_copies;
-        let whole = crate::ec::EcStrategy::Replication { copies };
-        let form = self.strategy.unwrap_or(whole);
-        let nodes =
-            crate::placement::pick_placement(&chunk_id, &self.nodes, form.total_fragments());
+        let (form, nodes) = match self.live.as_ref().map(ForNew::now) {
+            // A node by itself has nobody who could have it too.
+            Some(now) if now.is_alone() => (now.form.strategy, Vec::new()),
+            Some(now) => (now.form.strategy, now.place(&chunk_id)),
+            None => {
+                let form = self.today().strategy;
+                let copies = form.total_fragments();
+                let nodes = crate::placement::pick_placement(&chunk_id, &self.nodes, copies);
+                (form, nodes)
+            }
+        };
         let there = match form {
             crate::ec::EcStrategy::Ec { .. } => self.peer_oracle.check(chunk_id, &nodes).await,
             crate::ec::EcStrategy::Replication { .. } => {
@@ -332,18 +369,7 @@ impl ScrubScheduler {
         &self,
         candidates: impl Iterator<Item = ChunkPlacementWithLen>,
     ) -> UnderReplicationReport {
-        let UnderReplicationPolicy {
-            target_copies: copies,
-            min_acks,
-        } = self.under_replication_policy;
-        let strategy = self
-            .strategy
-            .unwrap_or(crate::ec::EcStrategy::Replication { copies });
-        let today = crate::defaults::ClusterDurabilityDefaults {
-            copies,
-            min_acks,
-            strategy,
-        };
+        let today = self.today();
         let mut by_form = std::collections::BTreeMap::<usize, Vec<_>>::new();
         for c in candidates {
             by_form.entry(c.placement.len()).or_default().push(c);
@@ -501,6 +527,7 @@ impl ScrubScheduler {
 
 #[cfg(test)]
 mod tests {
+    use kiseki_common::cluster_nodes::NodeAddresses;
     use std::sync::Mutex;
 
     use async_trait::async_trait;
@@ -952,6 +979,25 @@ mod tests {
         assert!(!ask(&[], &[no; 3], whole).await);
         let deleted = [row(0, true, &[1, 2, 3])];
         assert!(ask(&deleted, &[no; 3], whole).await);
+    }
+
+    /// How many pieces of an upload are enough goes by the nodes there are now: one copy of
+    /// three in a cluster of five, four fragments of six in a cluster of six.
+    #[tokio::test]
+    async fn how_many_pieces_are_enough_goes_by_the_nodes_there_are() {
+        let list = |n: u64| (1..=n).map(|id| (id, NodeAddresses::default())).collect();
+        let nodes = ClusterNodes::new(list(5));
+        let mut there = [false; 6];
+        there[0] = true;
+        // What it was made with says nothing.
+        let ec = crate::ec::EcStrategy::Ec { data: 4, parity: 2 };
+        let scrub = with_rows(&[], &there, ec).following(nodes.clone());
+        let rows = scrub.live_rows().await.unwrap();
+        assert!(scrub.may_go(&rows, cid(1)).await);
+        nodes.replace(list(6));
+        assert!(!scrub.may_go(&rows, cid(1)).await);
+        nodes.replace(list(1));
+        assert!(!scrub.may_go(&rows, cid(1)).await, "nobody else has it");
     }
 
     /// Without all rows a chunk would look unused, and its last copy would be dropped.

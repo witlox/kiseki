@@ -56,12 +56,14 @@ use std::time::Duration;
 use async_trait::async_trait;
 use futures::stream::{FuturesUnordered, StreamExt};
 use kiseki_chunk::{AsyncChunkOps, ChunkError, FragmentSet, Held, StoredSet, WHOLE_COPY};
+use kiseki_common::cluster_nodes::ClusterNodes;
 use kiseki_common::ids::{ChunkId, OrgId};
 use kiseki_crypto::envelope::Envelope;
 
 pub mod auth;
 pub mod defaults;
 pub mod ec;
+pub mod live;
 pub mod metrics;
 pub mod peer;
 pub mod placement;
@@ -82,6 +84,7 @@ pub use ec::{
     decode_from_responses, encode_for_placement, EcDistributionError, EcStrategy, FragmentResponse,
     FragmentRoute,
 };
+pub use live::{FabricPeers, ForNew, Peers};
 pub use metrics::FabricMetrics;
 pub use peer::{
     FabricPeer, FabricPeerError, GrpcFabricPeer, TcpFramedFabricListener, TcpFramedFabricPeer,
@@ -199,9 +202,9 @@ impl ClusterCfg {
 }
 
 /// Who should have a fragment.
-enum Holder<'a> {
+enum Holder {
     Here,
-    Peer(&'a Arc<dyn FabricPeer>),
+    Peer(Arc<dyn FabricPeer>),
     /// This node has no way to ask it.
     Unknown,
 }
@@ -209,13 +212,14 @@ enum Holder<'a> {
 /// `AsyncChunkOps` implementation that fans writes out to peer nodes
 /// via [`FabricPeer`] and falls back to peer reads on local miss.
 ///
-/// `peers` is the list of *remote* peers — the local node is not in
-/// this list. When `peers.is_empty()` the store degenerates to
-/// local-only (D-6 single-node compatibility).
+/// `peers` are the *remote* peers, without the local node. When there is none
+/// the store degenerates to local-only (D-6 single-node compatibility).
 pub struct ClusteredChunkStore {
     local: Arc<dyn AsyncChunkOps>,
-    peers: Vec<Arc<dyn FabricPeer>>,
+    peers: FabricPeers,
     cfg: ClusterCfg,
+    /// The live list. With it the nodes and the form in `cfg` say nothing.
+    nodes: Option<ClusterNodes>,
     metrics: Option<Arc<FabricMetrics>>,
     /// D28k: placements a drain has relocated. Consulted before the
     /// computed placement, so reads follow a fragment moved off a
@@ -228,12 +232,6 @@ struct Stored {
     strategy: crate::ec::EcStrategy,
     min_acks: usize,
     placement: Vec<u64>,
-}
-
-/// Whether the peer of this name is `node`.
-fn is_node(name: &str, node: u64) -> bool {
-    let number = name.strip_prefix("node-").or(name.strip_prefix('p'));
-    number.is_some_and(|n| n.parse() == Ok(node))
 }
 
 /// I-L5: whether `acks` make a chunk write durable: the verified kernel's
@@ -258,10 +256,52 @@ impl ClusteredChunkStore {
     ) -> Self {
         Self {
             local,
-            peers,
+            peers: FabricPeers::fixed(peers),
             cfg,
+            nodes: None,
             metrics: None,
             placement_overrides: None,
+        }
+    }
+
+    /// As [`Self::new`], but for the nodes there are at the time of each call. How a new chunk
+    /// is stored goes by how many they are ([`defaults_for`]), and not by `cfg`.
+    #[must_use]
+    pub fn following(
+        local: Arc<dyn AsyncChunkOps>,
+        peers: FabricPeers,
+        nodes: ClusterNodes,
+        cfg: ClusterCfg,
+    ) -> Self {
+        Self {
+            peers,
+            nodes: Some(nodes),
+            ..Self::new(local, Vec::new(), cfg)
+        }
+    }
+
+    /// How a chunk is stored that is new now.
+    fn today(&self) -> (ClusterDurabilityDefaults, Option<ForNew>) {
+        let now = self.nodes.as_ref().map(ForNew::now);
+        let configured = ClusterDurabilityDefaults {
+            copies: 0,
+            min_acks: self.cfg.min_acks,
+            strategy: self.cfg.ec_strategy,
+        };
+        (now.as_ref().map_or(configured, |now| now.form), now)
+    }
+
+    /// Whether this node knows of no other: each chunk is here.
+    fn is_alone(&self) -> bool {
+        self.peers.now().all().is_empty() && !self.knows_the_nodes()
+    }
+
+    /// Whether the nodes of a chunk can be named. Otherwise (unit tests, or a node by itself)
+    /// they are this node and every peer.
+    fn knows_the_nodes(&self) -> bool {
+        match &self.nodes {
+            Some(nodes) => nodes.who_can_have().len() > 1,
+            None => !self.cfg.cluster_nodes.is_empty(),
         }
     }
 
@@ -276,7 +316,7 @@ impl ClusteredChunkStore {
         self
     }
 
-    /// How `chunk_id` is stored, and where: as its row says, or as this
+    /// How a write of `chunk_id` stores it, and where: as its row says, or as this
     /// cluster stores a chunk that has none yet. The cluster can have had
     /// fewer nodes when the chunk was stored, and a drain can have moved it.
     fn stored(&self, chunk_id: &ChunkId) -> Stored {
@@ -290,16 +330,12 @@ impl ClusteredChunkStore {
     /// How `chunk_id` is stored if its row says `place`. Without one, as this
     /// cluster stores a chunk today.
     fn stored_at(&self, chunk_id: &ChunkId, place: &[u64]) -> Stored {
-        let today = crate::defaults::ClusterDurabilityDefaults {
-            copies: 0,
-            min_acks: self.cfg.min_acks,
-            strategy: self.cfg.ec_strategy,
-        };
+        let (today, now) = self.today();
         let form = crate::defaults::stored_as(place.len(), today);
-        let placement = if place.is_empty() {
-            self.ec_placement(chunk_id, form.strategy.total_fragments())
-        } else {
-            place.to_vec()
+        let placement = match now {
+            _ if !place.is_empty() => place.to_vec(),
+            Some(now) if !now.is_alone() => now.place(chunk_id),
+            _ => self.ec_placement(chunk_id, form.strategy.total_fragments()),
         };
         Stored {
             strategy: form.strategy,
@@ -373,8 +409,13 @@ impl ClusteredChunkStore {
         // real error class lets the caller decide retry/give-up
         // policy instead of inferring "data is gone".
         let mut transient_error: Option<ChunkError> = here;
-        let mut peers: Vec<_> = self.peers.iter().collect();
-        peers.sort_by_key(|p| !placement.iter().any(|node| is_node(p.name(), *node)));
+        let now = self.peers.now();
+        let of_row = |p: &Arc<dyn FabricPeer>| {
+            let mut named = placement.iter().filter_map(|node| now.get(*node));
+            named.any(|named| Arc::ptr_eq(named, p))
+        };
+        let mut peers: Vec<_> = now.all().iter().collect();
+        peers.sort_by_cached_key(|p| !of_row(p));
         for peer in peers {
             let copy = peer.get_fragment(*chunk_id, WHOLE_COPY, None);
             match tokio::time::timeout(self.cfg.get_timeout, copy).await {
@@ -429,23 +470,26 @@ impl ClusteredChunkStore {
                 .and_then(|s| s.parse::<u64>().ok())
                 .unwrap_or((i + 1) as u64)
         };
-        self.peers.iter().enumerate().map(id).take(total).collect()
+        let peers = self.peers.now();
+        let ids = peers.all().iter().enumerate().map(id).take(total);
+        ids.collect()
     }
 
     /// How to ask `node` for what it has.
-    fn holder(&self, node: u64) -> Holder<'_> {
+    fn holder(&self, node: u64) -> Holder {
         if self.cfg.self_node_id != 0 && node == self.cfg.self_node_id {
             return Holder::Here;
         }
-        let peer = self.peers.iter().find(|p| is_node(p.name(), node));
+        let peer = self.peers.now().get(node).map(Arc::clone);
         peer.map_or(Holder::Unknown, Holder::Peer)
     }
 
     /// Who has the whole copies of a chunk that is placed there. Without a list
     /// of the cluster's nodes (unit tests) it is this node and every peer.
-    fn whole_copy_holders(&self, placement: &[u64]) -> Vec<Holder<'_>> {
-        if self.cfg.cluster_nodes.is_empty() {
-            let peers = self.peers.iter().map(Holder::Peer);
+    fn whole_copy_holders(&self, placement: &[u64]) -> Vec<Holder> {
+        if !self.knows_the_nodes() {
+            let peers = self.peers.now();
+            let peers = peers.all().iter().map(|p| Holder::Peer(Arc::clone(p)));
             return std::iter::once(Holder::Here).chain(peers).collect();
         }
         placement.iter().map(|node| self.holder(*node)).collect()
@@ -469,7 +513,7 @@ impl ClusteredChunkStore {
         &self,
         strategy: crate::ec::EcStrategy,
         placement: &[u64],
-    ) -> (Vec<(Holder<'_>, u32)>, usize) {
+    ) -> (Vec<(Holder, u32)>, usize) {
         if let crate::ec::EcStrategy::Ec { .. } = strategy {
             let slots = placement.iter().zip(0..);
             let slots = slots.map(|(node, index)| (self.holder(*node), index));
@@ -511,8 +555,11 @@ impl ClusteredChunkStore {
                     held = answered(self.local.fragment_sets(&chunk_id, index).await);
                 }
                 Holder::Peer(peer) => {
-                    let has = peer.fragment_sets(chunk_id, index);
-                    asked.push(tokio::time::timeout(self.cfg.get_timeout, has));
+                    let timeout = self.cfg.get_timeout;
+                    asked.push(async move {
+                        let has = peer.fragment_sets(chunk_id, index);
+                        tokio::time::timeout(timeout, has).await
+                    });
                 }
             }
         }
@@ -544,7 +591,7 @@ impl ClusteredChunkStore {
     /// Total replication factor (1 local + N peers).
     #[must_use]
     pub fn replication_factor(&self) -> usize {
-        1 + self.peers.len()
+        1 + self.peers.now().all().len()
     }
 
     fn quorum_required(&self) -> usize {
@@ -555,7 +602,7 @@ impl ClusteredChunkStore {
         // `min_acks = 1` from `defaults_for(1)` (D-6), so it never needs
         // the cap; with peers missing the write fails `QuorumLost`, which
         // (P) permits when the quorum is unreachable.
-        self.cfg.min_acks
+        self.today().0.min_acks
     }
 
     /// Phase 16c step 7: write a chunk via Reed-Solomon EC. Encodes
@@ -584,11 +631,10 @@ impl ClusteredChunkStore {
                 ChunkError::Io(e.to_string())
             })?;
 
-        // Build a peer-id → peer-handle index. Caller-supplied
-        // peers may be in a different order than `placement`, so we
+        // The peers may be in a different order than `placement`, so we
         // route by id, not by position.
-        let by_id: std::collections::HashMap<&str, &Arc<dyn FabricPeer>> =
-            self.peers.iter().map(|p| (p.name(), p)).collect();
+        let peers = self.peers.now();
+        let quorum = self.quorum_required();
 
         let mut acks: usize = 0;
         let mut futs: FuturesUnordered<tokio::task::JoinHandle<_>> = FuturesUnordered::new();
@@ -611,18 +657,7 @@ impl ClusteredChunkStore {
                 }
                 continue;
             }
-            // Look up by node-id rendered into the same name format
-            // the runtime uses (`node-{id}`); MockPeer in tests
-            // names itself "p1".."p6" so we match by matching
-            // placement entries as best-effort against name suffix.
-            // Production wiring guarantees consistent naming.
-            let label = format!("node-{}", route.peer_id);
-            let alt_label = format!("p{}", route.peer_id);
-            let peer = by_id
-                .get(label.as_str())
-                .or_else(|| by_id.get(alt_label.as_str()))
-                .copied();
-            let Some(peer) = peer else {
+            let Some(peer) = peers.get(route.peer_id) else {
                 continue;
             };
             let peer = Arc::clone(peer);
@@ -680,13 +715,13 @@ impl ClusteredChunkStore {
         while let Some(joined) = futs.next().await {
             if matches!(joined, Ok(Ok(Ok(_)))) {
                 acks += 1;
-                if write_durable(acks, self.quorum_required(), min_fragments) {
+                if write_durable(acks, quorum, min_fragments) {
                     drop(futs);
                     return Ok(());
                 }
             }
         }
-        if write_durable(acks, self.quorum_required(), min_fragments) {
+        if write_durable(acks, quorum, min_fragments) {
             Ok(())
         } else {
             if let Some(m) = self.metrics.as_ref() {
@@ -694,7 +729,7 @@ impl ClusteredChunkStore {
             }
             Err(ChunkError::QuorumLost {
                 acks,
-                required: self.cfg.min_acks.max(min_fragments),
+                required: quorum.max(min_fragments),
             })
         }
     }
@@ -847,7 +882,6 @@ impl ClusteredChunkStore {
                     }));
                 }
                 Holder::Peer(peer) => {
-                    let peer = Arc::clone(peer);
                     futs.push(tokio::spawn(async move {
                         let read = peer.get_fragment(id, index, set);
                         let read = tokio::time::timeout(timeout, read).await;
@@ -882,8 +916,9 @@ impl ClusteredChunkStore {
     ) -> Result<DeleteDistributedReport, ChunkError> {
         let mut report = DeleteDistributedReport::default();
         let chunk_id = *chunk_id;
-        let mut futs = Vec::with_capacity(self.peers.len());
-        for peer in &self.peers {
+        let peers = self.peers.now();
+        let mut futs = Vec::with_capacity(peers.all().len());
+        for peer in peers.all() {
             let peer = Arc::clone(peer);
             futs.push(tokio::spawn(async move {
                 peer.delete_fragment(chunk_id, WHOLE_COPY, tenant_id).await
@@ -1121,10 +1156,27 @@ impl AsyncChunkOps for ClusteredChunkStore {
         // What the most likely place says, if no place has the chunk.
         let mut failed = None;
         for place in places {
+            // A chunk that the index does not name is where the rule of this process's start
+            // says. The nodes of today say where a new one is, whose row did not get here yet.
+            let by_rule = place.is_empty();
+            let place = match rows.filter(|_| by_rule) {
+                Some(rows) => rows.computed(chunk_id),
+                None => place,
+            };
             let stored = self.stored_at(chunk_id, &place);
             match self.read_stored(chunk_id, stored, original_len).await {
                 Ok(env) => return Ok(env),
                 Err(e) => failed = failed.or(Some(e)),
+            }
+            if !by_rule || place.is_empty() || self.nodes.is_none() {
+                continue;
+            }
+            let new = self.stored_at(chunk_id, &[]);
+            if new.placement.is_empty() || new.placement == place {
+                continue;
+            }
+            if let Ok(env) = self.read_stored(chunk_id, new, original_len).await {
+                return Ok(env);
             }
         }
         Err(failed.unwrap_or(ChunkError::NotFound(*chunk_id)))

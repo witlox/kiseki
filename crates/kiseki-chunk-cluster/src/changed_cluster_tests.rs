@@ -18,6 +18,7 @@ use crate::scrub_adapters::{FabricAvailabilityOracle, FabricRepairer};
 use crate::server::ClusterChunkServer;
 use crate::{defaults_for, pick_placement, ClusterCfg, ClusteredChunkStore};
 
+mod live;
 mod resealed;
 
 const LEN: usize = 512;

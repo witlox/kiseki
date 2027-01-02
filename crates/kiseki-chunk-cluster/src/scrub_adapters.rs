@@ -12,13 +12,13 @@
 //! Both are thin (~30 LOC each); the heavy lifting lives in
 //! the orchestrators and the scrub primitives shipped in 16b/16c.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use kiseki_chunk::{pool_of, AsyncChunkOps, StoredSet, WHOLE_COPY};
 use kiseki_common::ids::{ChunkId, OrgId};
 
+use crate::live::FabricPeers;
 use crate::peer::FabricPeer;
 use crate::scrub::{FragmentAvailabilityOracle, Repairer};
 use crate::sets::most_complete;
@@ -28,33 +28,24 @@ use crate::sets::most_complete;
 /// the oracle doesn't know about (placement entry not present in
 /// the registered peer set) report `false`.
 pub struct FabricAvailabilityOracle {
-    /// Map of `node_id` → peer handle. Built once at construction
-    /// time so per-call lookup is O(1).
-    by_id: HashMap<u64, Arc<dyn FabricPeer>>,
+    peers: FabricPeers,
     /// This node's id and chunk store. The peer list holds only the
     /// other nodes, so without this the local copy read as missing.
     local: Option<(u64, Arc<dyn AsyncChunkOps>)>,
 }
 
 impl FabricAvailabilityOracle {
-    /// Build the oracle from the cluster's peer list. Each peer's
-    /// name is parsed as `node-{id}` first, then `p{id}` (the
-    /// `MockPeer` convention used in tests). Unparseable names are
-    /// skipped.
+    /// Ask these peers. Each peer's name is `node-{id}`, or `p{id}` in tests. One
+    /// with another name is not asked.
     #[must_use]
     pub fn new(peers: &[Arc<dyn FabricPeer>]) -> Self {
-        let mut by_id = HashMap::with_capacity(peers.len());
-        for peer in peers {
-            let name = peer.name();
-            let id = name
-                .strip_prefix("node-")
-                .or_else(|| name.strip_prefix('p'))
-                .and_then(|s| s.parse::<u64>().ok());
-            if let Some(id) = id {
-                by_id.insert(id, Arc::clone(peer));
-            }
-        }
-        Self { by_id, local: None }
+        Self::following(FabricPeers::fixed(peers.to_vec()))
+    }
+
+    /// Ask the nodes there are at the time of each call.
+    #[must_use]
+    pub fn following(peers: FabricPeers) -> Self {
+        Self { peers, local: None }
     }
 
     /// Answer for this node (`node_id`) from its own chunk store.
@@ -72,7 +63,7 @@ impl FabricAvailabilityOracle {
                 return store.fragment_sets(&chunk_id, fragment_index).await;
             }
         }
-        match self.by_id.get(&node) {
+        match self.peers.now().get(node) {
             Some(peer) => {
                 let sets = peer.fragment_sets(chunk_id, fragment_index).await;
                 sets.unwrap_or_default()
@@ -110,26 +101,35 @@ impl FragmentAvailabilityOracle for FabricAvailabilityOracle {
 /// pulling from `from_peer` via `GetFragment` and pushing to
 /// `to_peer` via `PutFragment`.
 pub struct FabricRepairer {
-    by_id: HashMap<u64, Arc<dyn FabricPeer>>,
+    peers: FabricPeers,
+    /// This node, if it is asked as the others are.
+    own: Option<(u64, Arc<dyn FabricPeer>)>,
 }
 
 impl FabricRepairer {
-    /// Build a repairer from the cluster's peer list. Same name
-    /// parsing as [`FabricAvailabilityOracle`].
+    /// Copy between these peers. Same names as for [`FabricAvailabilityOracle`].
     #[must_use]
     pub fn new(peers: &[Arc<dyn FabricPeer>]) -> Self {
-        let mut by_id = HashMap::with_capacity(peers.len());
-        for peer in peers {
-            let name = peer.name();
-            let id = name
-                .strip_prefix("node-")
-                .or_else(|| name.strip_prefix('p'))
-                .and_then(|s| s.parse::<u64>().ok());
-            if let Some(id) = id {
-                by_id.insert(id, Arc::clone(peer));
-            }
-        }
-        Self { by_id }
+        Self::following(FabricPeers::fixed(peers.to_vec()))
+    }
+
+    /// Copy between the nodes there are at the time of each call.
+    #[must_use]
+    pub fn following(peers: FabricPeers) -> Self {
+        Self { peers, own: None }
+    }
+
+    /// Also to and from this node, `me`, which `own` reaches.
+    #[must_use]
+    pub fn with_own(mut self, me: u64, own: Option<Arc<dyn FabricPeer>>) -> Self {
+        self.own = own.map(|own| (me, own));
+        self
+    }
+
+    fn peer(&self, node: u64) -> Option<Arc<dyn FabricPeer>> {
+        let own = self.own.as_ref().filter(|(me, _)| *me == node);
+        let own = own.map(|(_, own)| Arc::clone(own));
+        own.or_else(|| self.peers.now().get(node).map(Arc::clone))
     }
 }
 
@@ -143,12 +143,10 @@ impl Repairer for FabricRepairer {
         to_peer: u64,
     ) -> Result<(), String> {
         let src = self
-            .by_id
-            .get(&from_peer)
+            .peer(from_peer)
             .ok_or_else(|| format!("repair source peer {from_peer} unknown"))?;
         let dst = self
-            .by_id
-            .get(&to_peer)
+            .peer(to_peer)
             .ok_or_else(|| format!("repair destination peer {to_peer} unknown"))?;
 
         // Every peer has the whole copy; a simple GET+PUT is sufficient.
@@ -205,7 +203,7 @@ impl Repairer for FabricRepairer {
         // that is gone. What is copied is always of a set that can be read,
         // because enough sources of it are needed below.
         let asked = healthy_peers.iter().map(|(node, index)| async move {
-            match self.by_id.get(node) {
+            match self.peer(*node) {
                 Some(peer) => peer.fragment_sets(chunk_id, *index).await,
                 None => Ok(Vec::new()),
             }
@@ -221,7 +219,7 @@ impl Repairer for FabricRepairer {
             Vec::with_capacity(healthy_peers.len());
         let mut sealed: Option<kiseki_crypto::envelope::Envelope> = None;
         for ((peer_id, fragment_index), _) in healthy_peers.iter().zip(has).filter(|(_, h)| *h) {
-            let Some(peer) = self.by_id.get(peer_id) else {
+            let Some(peer) = self.peer(*peer_id) else {
                 continue;
             };
             match peer
@@ -271,8 +269,7 @@ impl Repairer for FabricRepairer {
 
         // PUT the recovered fragment to the destination peer.
         let dst = self
-            .by_id
-            .get(&missing.0)
+            .peer(missing.0)
             .ok_or_else(|| format!("ec repair: destination peer {} unknown", missing.0))?;
         let mut envelope = sealed.ok_or("ec repair: no source")?;
         envelope.ciphertext = route.bytes;
@@ -401,7 +398,7 @@ mod tests {
 
     /// Phase 16d step 4: oracle reports `[true, false, true]` when
     /// the corresponding peers report present / absent / present.
-    /// Uses `MockPeer`'s "p{N}" naming so the `by_id` parser hits.
+    /// Uses `MockPeer`'s "p{N}" naming so that their numbers are known.
     /// A replicated chunk held whole by this node and two peers
     /// reads as present on all three. Before, the local copy was never
     /// probed and the peers in slots 1 and 2 were asked for indexes 1
