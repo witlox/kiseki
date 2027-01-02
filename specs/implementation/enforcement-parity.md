@@ -22396,6 +22396,7 @@ One list, in the order of what it may cost. The details are in the entries of th
 2. *Missing features:* a backup of a cluster's data; rename across shards, which `mv` does by copying and so loses the list of rights and the owner; conditional DELETE and copy, DeleteBucket; placement on part of the nodes only (D28g, stage 2); quotas per tier, project and workload; precise reclaim under a hold set by hand; the cluster's own event stream to a receiver (#336); leases in the client library; moving data between the devices of a pool.
 3. *S3 and NFS details:* user metadata is dropped without a word; a PUT of 5 GiB is held in memory; `Content-MD5` is not looked at; an upload across a key rotation (D35b); an NFSv4 lock outlives a `write` right that was withdrawn; no reply cache for NFSv3.
 4. *Cost with many objects:* lists of a namespace read all rows of a shard; pages of the native `ListObjects`.
+   Also: scrub that reads and checks the bytes; recall of pNFS layouts (I-PN5); a shred that releases its references to chunks (ADR-017); fill levels by kind of disk (I-C5); checksum of the superblock (ADR-029).
 5. *Never run:* CXI hardware, RDMA, nodes of two versions, tlshd and rpc.gssd, real load on real machines since 2026-05.
 6. *Open issues on GitHub:* 53, each checked on 2027-01-01 (see below).
 
@@ -22425,6 +22426,18 @@ No commands for flavors, federation peers and compliance tags set later: there i
 - *15 escalations are fixed, and their Status lines are out of date.* They are corrected with the docs (step 7).
 
 **The end-to-end suite (2027-01-02).** It had not run on GitHub for half a year, and half of it asked for what the system no longer allows: a log that takes unsealed payloads, mounts over S3. It asks for what there is now. Run 53219045633: 67 passed, 7 skipped. Six of the skipped need a mount by a real kernel, or FUSE under load, and are run on a developer machine before the release; one needs `ListProjects`, which is not built. It found one fault in the code: `kiseki-client mount --cache-mode bypass` was refused without `--cache-dir`.
+
+**Scenarios and steps (2027-01-02).** 1,682 steps that no scenario reached are gone, and then the 159 steps of scenarios that looked at nothing. 30 scenarios had nothing else to check with, and 50 had such a line among others. Each has a check now, or went because a test that is named in its place covers it, or is marked `@deferred-feature` with the reason. So 397 scenarios run where 484 did, 99 are specified and not built, and both gates allow no exception any more. New tests were each seen to fail with the code or the expected value changed.
+
+What the work showed is not built, or does nothing. None is a safety lemma:
+- *I-PN5 (progress):* nothing recalls a pNFS layout when a shard splits or an object is deleted; `recall_all` and `recall_composition` have no caller. I-PN4 bounds how long the old one is used.
+- *Scrub and `RepairChunk` ask whether each piece is there, not whether its bytes are right.* A read notices wrong bytes, and nothing looks before.
+- *I-C5:* the names that PoolStatus gives a fill level are at 70, 85 and 95 % for every kind of disk.
+- *ADR-017:* a shred does not release the tenant's references to chunks, so their space stays used.
+- *ADR-029:* the superblock has no checksum. `Journal` and `TrimQueue` have no caller.
+- *ADR-042:* `KISEKI_NATIVE_PROBE_TIMEOUT_MS` is read by nothing, the metric of a probe's duration is not emitted, and a listener for framed TCP that ends is only logged.
+- `DiscoveryClient` of `kiseki-client` made its answer up and had no caller. Removed.
+- A client without a certificate that a server refuses waits for ever about once in 10,000 times (tonic or hyper, TLS 1.3), so every call needs a limit. The connection pool of `kiseki-client` for gRPC bindings sets none.
 
 **Found on the way, and added to the work:**
 - *A directory's NFSv4 `change` attribute never changes* (`nfs_ops.rs::directory_attrs`; #556). A kernel client goes by it, and so can show an old listing for as long as it likes. Step 1b, a bug.

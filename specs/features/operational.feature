@@ -76,8 +76,7 @@ Feature: Operational — Integrity monitoring, schema versioning, compression, o
   # made over NFS without a byte in it is on every node and outlasts a restart (I-V2)" and
   # "Read survives leader failure (D-1)".
 
-  # Not built: no shipped client asks for the shards (`DiscoveryClient::discover` in
-  # kiseki-client has no caller and makes its answer up). A client asks any node, and the
+  # Not built: no shipped client asks for the shards . A client asks any node, and the
   # node finds the shard.
   @library @deferred-feature
   Scenario: Native client discovery updates after shard split

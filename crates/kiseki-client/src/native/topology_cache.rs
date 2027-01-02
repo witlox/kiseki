@@ -263,8 +263,7 @@ pub fn snapshot_from_cluster_info(parsed: &crate::discovery::ClusterInfoResponse
     }
 }
 
-/// Same hex decoder as `discovery.rs`. Duplicated here so the two
-/// modules don't cross-import each other's internals.
+/// The 32 bytes that `/cluster/info` writes as `0x` and 64 hex digits.
 fn decode_hex_prefixed(s: &str) -> Option<Vec<u8>> {
     let stripped = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X"))?;
     if stripped.len() != 64 {
