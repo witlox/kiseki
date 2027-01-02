@@ -58,7 +58,7 @@ Details: `docs/architecture/formal-verification.md`, `verification/README.md`.
 |---|---|---|
 | Tier 1, fast | 5,875 tests and 130 smoke scenarios (2027-01-02) | `make` |
 | Slow tests | 87 marked `slow:` or for measuring | `cargo nextest run --profile slow --run-ignored=only` |
-| All scenarios | 397 run, all pass (CI run 53230824283, 2027-01-02); 99 more are specified and not built (`@deferred-feature`) | `gh workflow run bdd.yml --ref <branch>`, about 45 minutes |
+| All scenarios | 397 run, all pass (CI run 53230824283, 2027-01-02); 99 more do not run (98 `@deferred-feature`, specified and not built; 1 `@e2e-deferred`) | `gh workflow run bdd.yml --ref <branch>`, about 45 minutes |
 | End to end | 18 Python files over docker compose | `make e2e`, or push a branch `e2e/<name>`. On GitHub 2027-01-02 (run 53219045633): 67 passed, 7 skipped. Six of those need a mount by a real kernel or a FUSE mount under load, which only a developer machine has; last run there 2026-12-16, where #375 failed (an NFSv4.1 write that hangs) |
 
 - Most scenarios that matter start real `kiseki-server` processes, up to
