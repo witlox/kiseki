@@ -1,0 +1,12 @@
+--- a/crates/kiseki-client/src/files.rs
++++ b/crates/kiseki-client/src/files.rs
+@@ -446,8 +446,7 @@
+             ..How::default()
+         };
+         let file = self.open_file(path, how)?;
+-        file.write(at.unwrap_or(0), data)?;
+-        file.close()
++        file.write(at.unwrap_or(0), data).map(drop)
+     }
+ 
+     /// What is at `path`, or where a symbolic link leads that is there.

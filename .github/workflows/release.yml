@@ -379,7 +379,7 @@ jobs:
             with staging, C/C++ header for native integration.
             `kiseki-client` mounts a bucket, stages data before a job and
             shows or changes rights.
-            Python SDK via `maturin develop --features python`.
+            The Python library is built from source: see docs/clients/python-and-c.md.
 
             | Archive | Arch | Contents |
             |---------|------|----------|

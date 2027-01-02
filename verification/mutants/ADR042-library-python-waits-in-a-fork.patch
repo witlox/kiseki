@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/python/file.py
++++ b/crates/kiseki-client/src/python/file.py
+@@ -39,7 +39,7 @@
+             raise ValueError("I/O operation on closed file")
+         if self._file is not None:
+             # Before any lock: in a fork a thread that is not there may have it.
+-            self._file.check_process()
++            pass
+         return self._file
+ 
+     def _may(self, what, may):

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/files.rs
++++ b/crates/kiseki-client/src/files.rs
+@@ -317,7 +317,7 @@
+     }
+ 
+     fn is_forked(&self) -> Result<(), Failure> {
+-        if self.process == std::process::id() {
++        if self.process != 0 {
+             return Ok(());
+         }
+         let why = "it was opened before a fork, by the other process: open it again in this one";

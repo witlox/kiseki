@@ -1,0 +1,12 @@
+--- a/crates/kiseki-client/src/files.rs
++++ b/crates/kiseki-client/src/files.rs
+@@ -292,9 +292,6 @@
+         };
+         // As a mount: the tenant may have been shredded while the node still has its keys.
+         let confirmed = rt.wait(crate::key_watch::first_answer(ask.clone(), limits))?;
+-        if confirmed.is_none() {
+-            return Err(Failure::new(libc::EIO, key_is_gone(false)));
+-        }
+         let held = Arc::new(Held {
+             fs: Arc::new(fs),
+             is_destroyed: AtomicBool::new(false),

@@ -170,8 +170,10 @@ What to know when several machines use the same files:
   `O_DIRECT` is refused (`EINVAL`).
 - A file that is removed while a program has it open cannot be read on
   (`ESTALE`). There is no hidden copy, as an NFS client would keep one.
-- An error of `close` or `fsync` means that writes were lost. Every program
-  that had the file open then gets `EIO` until it opens it again.
+- After an error of `close` or `fsync` the writes since the last one that did
+  not fail may be stored, in whole or in part, or not at all. Look before you
+  write them again. Every program that had the file open then gets `EIO` until
+  it opens it again.
 - `write` and a truncation to a greater length fail with `EDQUOT` ("Disk quota exceeded") when the tenant or the bucket may not have
   more ([quota](../reference/cli.md#quota)). What was written before stays, and is stored.
 - When the tenant asks for more operations a second than [it may](../reference/cli.md#quota), everything on the mount waits its turn. Writing does not fail for it.

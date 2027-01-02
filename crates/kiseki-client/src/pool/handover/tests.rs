@@ -57,7 +57,10 @@ fn the_second_program_has_all_that_the_first_one_kept() {
         assert_eq!(pool.serve(&part).unwrap()[..], content(&part)[..]);
     }
     let own = pool.key.read().clone().unwrap();
-    assert!(*own.bytes != *key.bytes, "a number under it can come twice");
+    assert!(
+        own.bytes.as_bytes() != key.bytes.as_bytes(),
+        "a number under it can come twice"
+    );
     assert_eq!(own.next.load(Ordering::SeqCst), next, "a name of a file");
     // What it was given is pinned, until it is released.
     pool.release_others(&HashSet::from([(first.file, 5)]));

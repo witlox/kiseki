@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/fuse_fs.rs
++++ b/crates/kiseki-client/src/fuse_fs.rs
+@@ -1770,7 +1770,7 @@
+ pub(crate) fn goes_on(part: &np::ReadDirResponse, after: &mut String) -> Result<bool, i32> {
+     for entry in &part.entries {
+         let is_name = !["", ".", ".."].contains(&entry.name.as_str());
+-        if !is_name || entry.name.contains(['/', '\0']) || entry.name <= *after {
++        if !is_name || entry.name.contains(['/', '\0']) {
+             return Err(libc::EIO);
+         }
+         after.clone_from(&entry.name);

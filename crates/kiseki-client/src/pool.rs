@@ -10,14 +10,16 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use kiseki_crypto::aead::{random_key, Aead, GCM_NONCE_LEN, GCM_TAG_LEN};
+use kiseki_crypto::aead::{Aead, GCM_NONCE_LEN, GCM_TAG_LEN};
 use kiseki_crypto::chunk_id::digest_of;
+use kiseki_crypto::LockedSecret32;
 use parking_lot::{Mutex, RwLock};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use crate::client_cache_kernel::{
-    can_serve_chunk_from_cache, l2_entry_fits_capacity, CACHE_MODE_ORGANIC, CACHE_MODE_PINNED,
+    can_serve_chunk_from_cache, l1_needs_eviction, l2_entry_fits_capacity, CACHE_MODE_ORGANIC,
+    CACHE_MODE_PINNED,
 };
 
 mod dirs;
@@ -36,9 +38,11 @@ pub const PART: u64 = 1 << 20;
 const SHARE_PERCENT: u64 = 80;
 /// Nothing is written with less than this free.
 const FREE_PERCENT: u64 = 10;
-/// How many opened parts are remembered: a program that reads on in small steps wants the same one
-/// each time.
-const OPENED: usize = 8;
+/// How much of the opened parts is remembered: a program that reads on in small steps wants the
+/// same one each time.
+const OPENED_BYTES: u64 = 8 * PART;
+/// At most so many, as all are looked through for each read.
+const OPENED: usize = 64;
 /// How old the answer may be on how full the disk is.
 const LOOK_EVERY: Duration = Duration::from_secs(1);
 
@@ -70,16 +74,17 @@ pub struct Owner {
     pub whose: [u8; 16],
 }
 
-/// A key and which nonce comes next. It is never written anywhere.
+/// A key and which nonce comes next. It is never written anywhere: its page stays out of a swap and
+/// of core dumps, also in a program of somebody else (ADR-031 §12 K7).
 struct Key {
-    bytes: Zeroizing<[u8; 32]>,
+    bytes: LockedSecret32,
     next: AtomicU64,
 }
 
 impl Key {
     fn new() -> std::io::Result<Self> {
         Ok(Self {
-            bytes: random_key().map_err(std::io::Error::other)?,
+            bytes: LockedSecret32::random().map_err(std::io::Error::other)?,
             next: AtomicU64::new(0),
         })
     }
@@ -154,8 +159,14 @@ impl Index {
         if self.opened(&part).is_some() {
             return;
         }
-        if self.opened.len() >= OPENED {
-            self.opened.pop_front();
+        let len = |content: &Content| content.len() as u64;
+        let mut bytes: u64 = self.opened.iter().map(|(_, content)| len(content)).sum();
+        while self.opened.len() >= OPENED || l1_needs_eviction(bytes, len(content), OPENED_BYTES) {
+            let Some((_, first)) = self.opened.pop_front() else {
+                // It is larger than all that is remembered.
+                return;
+            };
+            bytes -= len(&first);
         }
         self.opened.push_back((part, Arc::clone(content)));
     }
@@ -352,7 +363,12 @@ impl Pool {
         text.extend_from_slice(plain);
         text.extend_from_slice(&crc32fast::hash(plain).to_le_bytes());
         let bound = self.bound(&part, plain.len());
-        let sealed = Aead::new().seal_with_nonce(&key.bytes, Key::nonce(number), &text, &bound);
+        let sealed = Aead::new().seal_with_nonce(
+            key.bytes.as_zeroizing(),
+            Key::nonce(number),
+            &text,
+            &bound,
+        );
         Ok(Sealed {
             part,
             number,
@@ -546,7 +562,12 @@ impl Pool {
         sealed: &[u8],
     ) -> Option<Zeroizing<Vec<u8>>> {
         let bound = self.bound(part, len);
-        let text = Aead::new().open(&key.bytes, &Key::nonce(number), sealed, &bound);
+        let text = Aead::new().open(
+            key.bytes.as_zeroizing(),
+            &Key::nonce(number),
+            sealed,
+            &bound,
+        );
         let mut text = Zeroizing::new(text.ok()?);
         let len = len.min(text.len());
         let crc = text.split_off(len);
@@ -629,7 +650,7 @@ impl Drop for Pool {
     }
 }
 
-/// What a process does that has a pool: it writes no core dump and lets no other process of its
+/// What a process of ours does that has a pool: it writes no core dump and lets no other process of its
 /// user look into its memory, and the memory does not go to a swap. Says so if that fails.
 pub fn guard_memory() {
     use rustix::mm::{mlockall, MlockAllFlags};

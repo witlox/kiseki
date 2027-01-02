@@ -1,0 +1,14 @@
+--- a/crates/kiseki-client/src/files/path.rs
++++ b/crates/kiseki-client/src/files/path.rs
+@@ -91,8 +91,9 @@
+     };
+     while let Some(name) = ahead.pop_front() {
+         if name == ".." {
+-            let left = place.directories.pop().ok_or(libc::EXDEV)?;
+-            fs.forget(left.ino, 1);
++            if let Some(left) = place.directories.pop() {
++                fs.forget(left.ino, 1);
++            }
+             continue;
+         }
+         let is_last = ahead.is_empty();

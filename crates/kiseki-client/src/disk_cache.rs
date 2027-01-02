@@ -251,6 +251,31 @@ struct Inner {
     hands_over: bool,
     /// How it ended with what this program staged.
     ended: watch::Sender<Option<Ended>>,
+    counts: Counts,
+}
+
+/// How reads were answered.
+#[derive(Default)]
+struct Counts {
+    from_disk: AtomicU64,
+    from_server: AtomicU64,
+    /// Reads that had no cache to ask.
+    aside: AtomicU64,
+}
+
+/// What a cache has done so far.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Counted {
+    /// Parts of reads that came from the disk.
+    pub from_disk: u64,
+    /// Parts of reads that came from a server.
+    pub from_server: u64,
+    /// Reads that went past the cache.
+    pub aside: u64,
+    /// How much is on the disk now.
+    pub bytes: u64,
+    /// How often all was dropped.
+    pub wipes: u64,
 }
 
 /// Counts what waits while it lives.
@@ -386,7 +411,22 @@ impl DiskCache {
             staging: tokio::sync::Mutex::default(),
             hands_over,
             ended: watch::Sender::new(None),
+            counts: Counts::default(),
         })))
+    }
+
+    /// For a library: a mount has nobody who asks.
+    #[cfg_attr(not(feature = "native"), allow(dead_code))]
+    pub(crate) fn counted(&self) -> Counted {
+        let counts = &self.0.counts;
+        let state = self.0.state.lock();
+        Counted {
+            from_disk: counts.from_disk.load(Ordering::Relaxed),
+            from_server: counts.from_server.load(Ordering::Relaxed),
+            aside: counts.aside.load(Ordering::Relaxed),
+            bytes: state.pool.as_ref().map_or(0, |pool| pool.bytes()),
+            wipes: state.wipes,
+        }
     }
 
     /// Asks for the policy, again and again. Ends if this mount keeps nothing whatever is said.
@@ -647,6 +687,19 @@ impl DiskCache {
         at: u64,
         size: u64,
     ) -> Result<Option<Zeroizing<Vec<u8>>>, i32> {
+        let read = self.read_if_kept(file, at, size).await;
+        if matches!(read, Ok(None)) {
+            self.0.counts.aside.fetch_add(1, Ordering::Relaxed);
+        }
+        read
+    }
+
+    async fn read_if_kept(
+        &self,
+        file: &OfFile<'_>,
+        at: u64,
+        size: u64,
+    ) -> Result<Option<Zeroizing<Vec<u8>>>, i32> {
         if is_before(*file.asking.restless.lock()) {
             return Ok(None);
         }
@@ -837,7 +890,10 @@ impl DiskCache {
         let mut way = way;
         if let Way::Opened(opened) = way {
             way = match tokio::time::timeout(DISK_WITHIN, opened).await {
-                Ok(Ok(Some(whole))) => return Ok(put(&whole)),
+                Ok(Ok(Some(whole))) => {
+                    self.0.counts.from_disk.fetch_add(1, Ordering::Relaxed);
+                    return Ok(put(&whole));
+                }
                 // It was worth keeping before.
                 Ok(_) => {
                     let again = self.fetch(file, using, piece);
@@ -850,6 +906,7 @@ impl DiskCache {
                 }
             };
         }
+        self.0.counts.from_server.fetch_add(1, Ordering::Relaxed);
         if let Way::Fetched(mut answer) = way {
             // An error: it was given up, since all is dropped.
             if let Ok(fetched) = answer.wait_for(Option::is_some).await.map(|f| f.clone()) {

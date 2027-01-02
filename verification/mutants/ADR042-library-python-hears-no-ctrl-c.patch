@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/python.rs
++++ b/crates/kiseki-client/src/python.rs
+@@ -32,7 +32,7 @@
+ fn is_interrupted() -> bool {
+     // SAFETY: this thread is attached, which is all that it needs.
+     let asked = Python::try_attach(|_| unsafe { pyo3::ffi::PyOS_InterruptOccurred() });
+-    asked.is_some_and(|asked| asked != 0)
++    asked.is_some_and(|asked| asked > 1)
+ }
+ 
+ /// Does `what` while other threads of Python run. Ctrl-C ends it if it waits.

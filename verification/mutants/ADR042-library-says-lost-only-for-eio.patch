@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/files.rs
++++ b/crates/kiseki-client/src/files.rs
+@@ -742,7 +742,7 @@
+         written.map_err(|e| {
+             // By itself it asks at most how long the file is, and takes nothing if that fails.
+             // `EIO`: also if earlier ones were lost before.
+-            if (is_sent && e.errno != libc::EINTR) || e.errno == libc::EIO {
++            if e.errno == libc::EIO {
+                 self.and_lost(e)
+             } else {
+                 e

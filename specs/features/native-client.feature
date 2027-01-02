@@ -144,4 +144,4 @@ Feature: Native Client — Client-side library with FUSE, encryption, and transp
 
   # What a client may keep: multi-node-raft.feature, "A client is told what it may keep" (I-CC9)
 
-  # @unit scenario "Per-node cache capacity enforcement" → kiseki-client/src/cache.rs::per_node_capacity_enforcement
+  # @unit scenario "Per-node cache capacity enforcement" → kiseki-client/src/pool/tests.rs::all_pools_take_four_fifths_of_the_disk_and_none_writes_when_it_is_full

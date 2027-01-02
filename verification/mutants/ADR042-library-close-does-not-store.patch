@@ -1,0 +1,15 @@
+--- a/crates/kiseki-client/src/files.rs
++++ b/crates/kiseki-client/src/files.rs
+@@ -809,11 +809,7 @@
+         }
+         let _quiet = Quiet::of_broken_pipes();
+         let fs = self.files.fs();
+-        let stored = if self.how.write {
+-            fs.flush_by(self.ino, fs.used(self.ino, self.handle))
+-        } else {
+-            Ok(())
+-        };
++        let stored = Ok::<(), i32>(());
+         fs.release(self.ino, self.handle);
+         fs.forget(self.ino, 1);
+         self.files.opened.lock().files -= 1;

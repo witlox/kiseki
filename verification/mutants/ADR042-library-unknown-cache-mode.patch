@@ -1,0 +1,13 @@
+--- a/crates/kiseki-client/src/files/options.rs
++++ b/crates/kiseki-client/src/files/options.rs
+@@ -66,9 +66,7 @@
+         "organic" => Ok(CACHE_MODE_ORGANIC),
+         "pinned" => Ok(CACHE_MODE_PINNED),
+         "bypass" => Ok(CACHE_MODE_BYPASS),
+-        other => Err(wrong(format!(
+-            "the cache mode {other:?} is unknown: it is organic, pinned or bypass"
+-        ))),
++        _ => Ok(CACHE_MODE_ORGANIC),
+     }
+ }
+ 

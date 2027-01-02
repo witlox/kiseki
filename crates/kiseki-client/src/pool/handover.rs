@@ -17,8 +17,8 @@ use serde::{Deserialize, Serialize};
 use zeroize::Zeroize as _;
 
 use super::{
-    dirs, Arc, AtomicU64, Duration, Instant, Kept, Key, Ordering, Owner, Part, Pool, Uuid,
-    Zeroizing,
+    dirs, Arc, AtomicU64, Duration, Instant, Kept, Key, LockedSecret32, Ordering, Owner, Part,
+    Pool, Uuid, Zeroizing,
 };
 
 /// How long one side waits for the other to say all that it has to say.
@@ -183,7 +183,7 @@ impl Pool {
             files.extend(now);
         }
         Some(Handed {
-            key: *key.bytes,
+            key: *key.bytes.as_bytes(),
             next: key.next.load(Ordering::SeqCst),
             files,
         })
@@ -213,7 +213,7 @@ impl Pool {
         };
         let this = Self::with(dirs, Box::new(disk), own, owner, max_bytes);
         let key = Arc::new(Key {
-            bytes: Zeroizing::new(handed.key),
+            bytes: LockedSecret32::new(handed.key),
             next: AtomicU64::new(u64::MAX),
         });
         let mut index = this.index.lock();

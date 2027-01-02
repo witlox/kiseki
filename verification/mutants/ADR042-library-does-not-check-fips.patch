@@ -1,0 +1,10 @@
+--- a/crates/kiseki-client/src/files/options.rs
++++ b/crates/kiseki-client/src/files/options.rs
+@@ -134,7 +134,6 @@
+     /// Connects to the first node that takes this program.
+     pub(super) async fn connected(&self) -> Result<(NativeRemoteGateway, OrgId), Failure> {
+         // What `main` does for a program of ours.
+-        kiseki_crypto::approved::module(kiseki_transport::config::tls_is_fips()).map_err(wrong)?;
+         let nodes = self.nodes()?;
+         let pool = self.connections.unwrap_or(CONNECTIONS);
+         if !(1..=MOST_CONNECTIONS).contains(&pool) {

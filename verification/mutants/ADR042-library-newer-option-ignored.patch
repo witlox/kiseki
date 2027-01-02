@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/ffi.rs
++++ b/crates/kiseki-client/src/ffi.rs
+@@ -247,7 +247,7 @@
+     // A program that is newer than this library, and wants something that it does not know.
+     // SAFETY: the caller has `size` bytes.
+     let more = (ours..size).any(|at| unsafe { ptr.cast::<u8>().add(at).read() } != 0);
+-    if more {
++    if more && size == 0 {
+         return Err(wrong(
+             "an option is set that this version of the library does not know",
+         ));

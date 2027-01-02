@@ -1,11 +1,11 @@
 --- a/crates/kiseki-client/src/pool.rs
 +++ b/crates/kiseki-client/src/pool.rs
-@@ -152,7 +152,7 @@
-         if self.opened(&part).is_some() {
-             return;
+@@ -161,7 +161,7 @@
          }
--        if self.opened.len() >= OPENED {
-+        if self.opened.len() >= OPENED * 100 {
-             self.opened.pop_front();
-         }
-         self.opened.push_back((part, Arc::clone(content)));
+         let len = |content: &Content| content.len() as u64;
+         let mut bytes: u64 = self.opened.iter().map(|(_, content)| len(content)).sum();
+-        while self.opened.len() >= OPENED || l1_needs_eviction(bytes, len(content), OPENED_BYTES) {
++        while self.opened.len() >= OPENED * 100 || l1_needs_eviction(bytes, len(content), OPENED_BYTES) {
+             let Some((_, first)) = self.opened.pop_front() else {
+                 // It is larger than all that is remembered.
+                 return;

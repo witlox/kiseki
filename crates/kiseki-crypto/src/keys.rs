@@ -43,6 +43,17 @@ impl LockedSecret32 {
         Self { material, mlocked }
     }
 
+    /// A new key from the CSPRNG, which is nowhere else first.
+    ///
+    /// # Errors
+    /// The CSPRNG failed.
+    pub fn random() -> Result<Self, crate::CryptoError> {
+        let mut secret = Self::new([0; 32]);
+        aws_lc_rs::rand::fill(&mut **secret.material)
+            .map_err(|_| crate::CryptoError::NonceGenerationFailed)?;
+        Ok(secret)
+    }
+
     /// The key bytes. Caller must not log, persist, or transmit them (I-K8).
     #[must_use]
     pub fn as_bytes(&self) -> &[u8; 32] {
@@ -278,6 +289,12 @@ mod locked_secret_tests {
                 .parse()
                 .ok()
         }
+        let secret = LockedSecret32::random().unwrap();
+        assert_ne!(secret.as_bytes(), &[0; 32]);
+        assert_ne!(
+            secret.as_bytes(),
+            LockedSecret32::random().unwrap().as_bytes()
+        );
         let secret = LockedSecret32::new([1u8; 32]);
         if secret.mlocked() {
             assert!(

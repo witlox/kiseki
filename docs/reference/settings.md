@@ -324,12 +324,13 @@ Options on the command line win over these.
 | `KISEKI_KEY_HEALTH_INTERVAL_MS` | `30000`, also the most | How often a mount asks whether the tenant's key is still there |
 | `KISEKI_MAX_DISCONNECT_SECONDS` | `300`, also the most | Without an answer for so long, a mount drops its cache and its unsent writes, and answers `EIO` |
 
-## The C library
+## The C and Python libraries
+
+What the program says itself wins over these ([Python and C](../clients/python-and-c.md)).
 
 | Variable | Default | What |
 |---|---|---|
-| `KISEKI_CACHE_MODE` | `organic` | `organic`, `pinned` or `bypass` |
-| `KISEKI_CACHE_DIR` | `/tmp/kiseki-cache` | Where the cache is |
-| `KISEKI_CACHE_L2_MAX` | 50 GiB | Its size, in bytes |
-
-Files of certificates and the endpoint are given in the program ([Python and C](../clients/python-and-c.md)).
+| `KISEKI_CA_PATH`, `KISEKI_CERT_PATH`, `KISEKI_KEY_PATH`, `KISEKI_TOKEN_FILE`, `KISEKI_CACHE_POOL_ID`, `KISEKI_KEY_HEALTH_INTERVAL_MS`, `KISEKI_MAX_DISCONNECT_SECONDS` | | As for [kiseki-client](#kiseki-client) |
+| `KISEKI_CACHE_DIR` | none: no cache | The directory of the cache |
+| `KISEKI_CACHE_MODE` | what the tenant's policy says | `organic`, `pinned` or `bypass`. Any other word is an error |
+| `KISEKI_CACHE_L2_MAX` | what the tenant's policy says | Its size, in bytes |

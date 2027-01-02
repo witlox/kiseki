@@ -42,7 +42,7 @@ use kiseki_proto::native_contract::wire_tcp_framed::WireStatus;
 use kiseki_proto::v1::native::{GetNfsPassRequest, GetNfsPassResponse};
 
 use crate::native::{TcpFramedClient, TcpFramedClientError};
-use crate::posix::{CallError, PosixServer};
+use crate::posix::{CallError, PosixServer, Trouble};
 use crate::token_file::TokenFile;
 
 mod pins;
@@ -77,6 +77,8 @@ pub struct NativeRemoteGateway {
     /// The turn of the last token that was refused, so that each is told of
     /// once.
     refused: Arc<AtomicU64>,
+    /// See [`PosixServer::trouble`].
+    trouble: Arc<parking_lot::RwLock<Trouble>>,
 }
 
 type Connecting = std::pin::Pin<
@@ -101,6 +103,7 @@ impl Clone for NativeRemoteGateway {
             next: Arc::clone(&self.next),
             tokens: self.tokens.clone(),
             refused: Arc::clone(&self.refused),
+            trouble: Arc::clone(&self.trouble),
         }
     }
 }
@@ -259,6 +262,7 @@ impl NativeRemoteGateway {
             next: Arc::new(AtomicUsize::new(0)),
             tokens,
             refused: Arc::default(),
+            trouble: Arc::default(),
         })
     }
 
@@ -284,11 +288,21 @@ impl NativeRemoteGateway {
     fn note_refusal(&self, status: WireStatus, reason: &str) {
         let Some(tokens) = &self.tokens else { return };
         let turn = tokens.turn();
+        let refused = status == WireStatus::Unauthenticated;
+        self.note(|now| &mut now.token, refused.then_some(reason));
         if status == WireStatus::Unauthenticated
             && self.refused.swap(turn, Ordering::Relaxed) != turn
         {
             tracing::error!(reason, ?tokens, "the cluster refuses this client's token");
         }
+    }
+
+    /// Keeps in mind what is wrong, or that it is not any more.
+    fn note(&self, which: impl Fn(&mut Trouble) -> &mut Option<String>, wrong: Option<&str>) {
+        if wrong.is_none() && *self.trouble.read() == Trouble::default() {
+            return;
+        }
+        *which(&mut self.trouble.write()) = wrong.map(str::to_owned);
     }
 
     /// The next connection of the pool, opened anew if it has died or its
@@ -307,7 +321,10 @@ impl NativeRemoteGateway {
             return Ok(c);
         }
         let old = Arc::clone(&slot.client.read());
-        let c = match (self.connect)().await {
+        let made = (self.connect)().await;
+        let wrong = made.as_ref().err().map(ToString::to_string);
+        self.note(|now| &mut now.connection, wrong.as_deref());
+        let c = match made {
             Ok(c) => c,
             // The files may be half replaced. Until its certificate expires it will do.
             Err(_) if old.is_usable() => return Ok(old),
@@ -425,6 +442,9 @@ impl PosixServer for NativeRemoteGateway {
         let given_up = GiveUp(&client, CHANGES.contains(&verb));
         let answer = client.call_ok(verb, meta, bulk).await;
         std::mem::forget(given_up);
+        if answer.is_ok() {
+            self.note(|now| &mut now.token, None);
+        }
         answer.map_err(|e| match e {
             TcpFramedClientError::ServerError { status, reason } => {
                 self.note_refusal(status, &reason);
@@ -437,6 +457,16 @@ impl PosixServer for NativeRemoteGateway {
 
     async fn tenant_key_state(&self, tenant: OrgId) -> Result<TenantKeyState, GatewayError> {
         GatewayOps::tenant_key_state(self, &Requester::unidentified(tenant)).await
+    }
+
+    fn trouble(&self) -> Trouble {
+        let mut trouble = self.trouble.read().clone();
+        let newer = self.tokens.as_ref().and_then(|tokens| tokens.wrong());
+        if let (Some(why), Some(newer)) = (&mut trouble.token, newer) {
+            why.push_str("; and no other could be read: ");
+            why.push_str(&newer);
+        }
+        trouble
     }
 
     fn let_go(&self) {
@@ -790,6 +820,10 @@ mod tests {
         client.note_refusal(WireStatus::Unauthenticated, "it has expired");
         client.note_refusal(WireStatus::Unauthenticated, "it has expired");
         assert_eq!(lines(), 1);
+        // A library has no log, and says it with the error.
+        assert_eq!(client.trouble().token.as_deref(), Some("it has expired"));
+        client.note_refusal(WireStatus::PermissionDenied, "not theirs");
+        assert_eq!(client.trouble(), Trouble::default());
         tokens.becomes(&crate::token_file::tests::of("alice", "two"), 2);
         client.note_refusal(WireStatus::Unauthenticated, "it has expired");
         assert_eq!(lines(), 2);
