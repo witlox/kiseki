@@ -1,0 +1,11 @@
+--- a/crates/kiseki-keymanager/src/bin/kiseki-keyserver.rs
++++ b/crates/kiseki-keymanager/src/bin/kiseki-keyserver.rs
+@@ -7,7 +7,7 @@
+ fn main() -> std::process::ExitCode {
+     // I-O7, before anything else: a file on this process's memory that is opened now can be read
+     // later on. If this fails, the watch says so.
+-    if Profile::from_env().is_ok_and(|profile| profile != Profile::Dev) {
++    if Profile::from_env().is_ok_and(|profile| profile == Profile::Dev) {
+         let _ = kiseki_crypto::onlookers::shut_out();
+     }
+     serve()

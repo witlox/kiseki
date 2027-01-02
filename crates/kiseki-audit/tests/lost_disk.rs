@@ -221,6 +221,63 @@ fn a_member_stands_for_election_on_its_own_disk_only() {
     node.stop();
 }
 
+/// A node that was evicted (ADR-035) keeps its vote until it ends: only a voter may hand over
+/// records. Then its seat is gone: of four members two can be down, if one of them was evicted.
+/// One that was cut off meanwhile hears of it, as a learner, and never votes again.
+#[test]
+#[ignore = "slow: 4-node Raft with members that end"]
+fn a_member_that_left_the_cluster_loses_its_seat() {
+    let free: Vec<_> = (0..4)
+        .map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap())
+        .collect();
+    let addrs = free.iter().map(|l| l.local_addr().unwrap().to_string());
+    let peers: BTreeMap<u64, String> = (1..).zip(addrs).collect();
+    drop(free);
+    let dirs: Vec<_> = (0..4).map(|_| tempfile::tempdir().unwrap()).collect();
+    let start = |id: u64| {
+        let node = Node::start(id, &peers, dirs[usize::try_from(id).unwrap() - 1].path());
+        (id, node)
+    };
+    let mut up: BTreeMap<u64, Node> = (1..=4).map(start).collect();
+    eventually("a record", || up.values().any(Node::append));
+    let note = |up: &BTreeMap<u64, Node>| {
+        for node in up.values() {
+            node.store.left().note([4].into());
+        }
+    };
+    note(&up);
+    std::thread::sleep(Duration::from_secs(5));
+    assert!(up.values().all(|n| n.voters() == [1, 2, 3, 4]), "it is up");
+
+    up.remove(&4).unwrap().stop();
+    eventually("its seat is gone", || {
+        up.values().all(|n| n.voters() == [1, 2, 3])
+    });
+    let had = up[&1].store.total_events();
+    up.extend([start(4)]);
+    eventually("it has what was decided", || {
+        up[&4].voters() == [1, 2, 3] && up[&4].store.total_events() >= had
+    });
+    std::thread::sleep(Duration::from_secs(5));
+    assert!(
+        up.values().all(|n| n.voters() == [1, 2, 3]),
+        "no vote again"
+    );
+
+    up.remove(&4).unwrap().stop();
+    up.remove(&3).unwrap().stop();
+    eventually("a record of two", || up.values().any(Node::append));
+    // A restart with the list of nodes as it was, and with the shorter one.
+    let shorter: BTreeMap<u64, String> = peers.clone().into_iter().filter(|n| n.0 != 4).collect();
+    for list in [&peers, &shorter] {
+        up.remove(&2).unwrap().stop();
+        up.insert(2, Node::start(2, list, dirs[1].path()));
+        let stored = up[&2].store.stored_membership(Duration::from_secs(10));
+        let stored = up[&2].rt.block_on(stored);
+        assert_eq!(stored, StoredMembership::Voters(list.clone()));
+    }
+}
+
 /// I-A1: the lowest member, which began the group, comes back with an empty
 /// disk. It must not begin the group again, nor vote for a member that lacks a
 /// record. It is taken in again, and then counts as a voter.

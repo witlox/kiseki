@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/integrity.rs
++++ b/crates/kiseki-server/src/integrity.rs
+@@ -91,7 +91,7 @@
+             let news = told.entry(Some(tenant.0)).or_default().news(now, there);
+             for sign in news {
+                 let what = audit_text![
+-                    "a storage node that holds your key: ",
++                    "storage node ", self.node, ": ",
+                     sign.text(),
+                     " (I-O7)"
+                 ];

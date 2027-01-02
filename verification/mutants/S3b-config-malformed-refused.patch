@@ -1,11 +1,10 @@
-diff --git a/crates/kiseki-server/src/config.rs b/crates/kiseki-server/src/config.rs
 --- a/crates/kiseki-server/src/config.rs
 +++ b/crates/kiseki-server/src/config.rs
-@@ -529,7 +529,7 @@
+@@ -450,7 +450,7 @@
          .map(|entry| {
              let (id, addr) = entry
                  .split_once('=')
--                .ok_or_else(|| format!("invalid KISEKI_RAFT_PEERS entry {entry:?}: no `=`"))?;
+-                .ok_or_else(|| format!("invalid {name} entry {entry:?}: no `=`"))?;
 +                .unwrap_or(("0", entry));
              let id: u64 = id
                  .trim()

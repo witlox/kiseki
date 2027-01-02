@@ -1,12 +1,11 @@
-diff --git a/crates/kiseki-server/src/runtime.rs b/crates/kiseki-server/src/runtime.rs
 --- a/crates/kiseki-server/src/runtime.rs
 +++ b/crates/kiseki-server/src/runtime.rs
-@@ -393,7 +393,7 @@
-         }
-         StoredMembership::Voters(v) => v,
-     };
--    if stored == configured {
-+    if true { // MUTANT
+@@ -495,7 +495,7 @@
+     if stored
+         .iter()
+         .filter(stays)
+-        .eq(configured.iter().filter(stays))
++        .eq(stored.iter().filter(stays))
+     {
          return Ok(None);
      }
-     let why = format!(

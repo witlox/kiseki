@@ -1,0 +1,11 @@
+--- a/crates/kiseki-crypto/src/onlookers.rs
++++ b/crates/kiseki-crypto/src/onlookers.rs
+@@ -119,7 +119,7 @@
+ fn is_traced() -> std::io::Result<bool> {
+     for thread in std::fs::read_dir("/proc/self/task")? {
+         match std::fs::read_to_string(thread?.path().join("status")) {
+-            Ok(status) if names_a_tracer(&status) => return Ok(true),
++            Ok(status) if status.is_empty() => return Ok(true),
+             Ok(_) => {}
+             // It has ended meanwhile.
+             Err(e)

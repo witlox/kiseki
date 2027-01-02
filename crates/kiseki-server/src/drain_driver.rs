@@ -29,8 +29,8 @@
 //!
 //! Only so many shards change their voters for a drain at a time: [`DrainQueue`].
 //!
-//! The control plane keeps its voters, but a draining node does not lead it
-//! ([`control_heir`]).
+//! A draining node does not lead the control plane ([`control_heir`]), and votes in it until it
+//! has ended ([`spawn_self_eviction_watch`]).
 
 use crate::cluster_control::state_machine::ControlStateMachine;
 use kiseki_audit::{audit_text, AuditText, Reported};
@@ -226,6 +226,20 @@ fn hold_removal(step: DrainStep, min_acks: Option<usize>) -> DrainStep {
 /// A voter that has been silent for longer is not given the control plane.
 const HEIR_ANSWERED_WITHIN: Duration = Duration::from_secs(3);
 
+/// Whether a voter of the control plane is there, `age` after its last answer.
+fn answers(age: Option<Duration>) -> bool {
+    age.is_some_and(|age| age < HEIR_ANSWERED_WITHIN)
+}
+
+/// F-O8: whether `node` may be evicted, as far as a group with fixed voters is concerned. It ends
+/// then, and its seat is given up a little later, by a majority of `voters` of which it is no part
+/// any more. `here` are those that answer. An evicted one that still has its seat (`gone`) comes
+/// first: two seats at once may be the majority.
+fn may_lose(node: u64, voters: &BTreeSet<u64>, here: &BTreeSet<u64>, gone: &BTreeSet<u64>) -> bool {
+    let stay = voters.iter().filter(|v| **v != node && here.contains(v));
+    !voters.contains(&node) || (voters.is_disjoint(gone) && stay.count() * 2 > voters.len())
+}
+
 /// To whom a draining leader of the control plane hands it. A drained node
 /// has left the shards, and the leader of the control plane has to see in a
 /// shard's log how its split went (ADR-033 §3a). Among the voters that
@@ -239,7 +253,6 @@ fn control_heir(
     if !draining.contains(&local) {
         return None;
     }
-    let answers = |age: Option<Duration>| age.is_some_and(|age| age < HEIR_ANSWERED_WITHIN);
     let others = others.into_iter().filter(|(v, _, _)| *v != local);
     let staying = others.filter(|(v, _, age)| !draining.contains(v) && answers(*age));
     staying
@@ -939,13 +952,48 @@ fn left_on(target: u64, slots: &Slots, rows_by_shard: &[Option<ChunkRows>]) -> O
     Some(left)
 }
 
+/// What `action` proposes for `node`, and what the record of it says. `None`: nothing yet.
+fn transition(
+    action: EvictorAction,
+    node: kiseki_common::ids::NodeId,
+    timeout: Duration,
+) -> Option<(crate::cluster_control::ControlCommand, AuditText)> {
+    use crate::cluster_control::ControlCommand;
+    Some(match action {
+        EvictorAction::Wait => return None,
+        EvictorAction::Evict => (
+            ControlCommand::SetNodeEvicted { node_id: node },
+            audit_text![
+                "node ",
+                node,
+                ": Draining -> Evicted (no shard or chunk holds it)"
+            ],
+        ),
+        EvictorAction::Abort => (
+            ControlCommand::SetNodeDraining {
+                node_id: node,
+                draining: false,
+            },
+            audit_text![
+                "node ",
+                node,
+                ": Draining -> Active (drain aborted: no progress within ",
+                timeout.as_secs(),
+                "s)"
+            ],
+        ),
+    })
+}
+
 /// Run the evictor: on the control-plane leader, propose `SetNodeEvicted`
 /// for each draining node no shard holds any more. Every node hosts every
-/// shard (D28g stage 1), so the leader's local views cover them all.
+/// shard (D28g stage 1), so the leader's local views cover them all. `recorders` are the voters of
+/// the audit log.
 pub(crate) fn spawn_evictor(
     store: Arc<RaftShardStore>,
     control: Arc<crate::cluster_control::OpenRaftControlStore>,
     audit: Arc<dyn kiseki_audit::AuditOps + Send + Sync>,
+    recorders: impl Fn() -> BTreeSet<u64> + Send + 'static,
 ) {
     let handle = store.raft_runtime_handle();
     let timeout = drain_timeout();
@@ -953,6 +1001,8 @@ pub(crate) fn spawn_evictor(
         // Local, not replicated: a new control leader restarts the clock,
         // which only lengthens the bound.
         let mut stands = StandsSince::new();
+        // Whose eviction waits, and was told.
+        let mut held = BTreeSet::new();
         loop {
             tokio::time::sleep(DRAIN_TICK).await;
             let m = {
@@ -974,6 +1024,9 @@ pub(crate) fn spawn_evictor(
                 let age = at.map(|at| openraft::Instant::elapsed(&**at));
                 (*v, matched.as_ref().map_or(0, |l| l.index), age)
             });
+            let others: Vec<_> = others.collect();
+            let here = others.iter().filter(|(_, _, age)| answers(*age));
+            let here: BTreeSet<u64> = here.map(|o| o.0).chain([m.id]).collect();
             if let Some(heir) = control_heir(m.id, &leaving, others) {
                 tracing::info!(heir, "this node drains: handing the control plane over");
                 if let Err(e) = control.raft().trigger().transfer_leader(heir).await {
@@ -999,39 +1052,34 @@ pub(crate) fn spawn_evictor(
                 let stands_for = stands_for(&mut stands, node.0, left, asked.contains(&node));
                 let done = drain_complete(node.0, &slots, &rows);
                 let action = evictor_action(done, stands_for, timeout);
-                let cmd = match action {
-                    EvictorAction::Wait => continue,
-                    EvictorAction::Evict => {
-                        crate::cluster_control::ControlCommand::SetNodeEvicted { node_id: node }
-                    }
-                    EvictorAction::Abort => {
+                let gone = evicted.iter().map(|n| n.0).collect();
+                let may_go = [&voters, &recorders()]
+                    .iter()
+                    .all(|group| may_lose(node.0, group, &here, &gone));
+                if action == EvictorAction::Evict && !may_go {
+                    if held.insert(node.0) {
                         tracing::warn!(
                             node = node.0,
-                            timeout_secs = timeout.as_secs(),
-                            ?left,
-                            "drain made no progress within the bound: aborting (ADR-035)"
+                            ?voters,
+                            ?here,
+                            "drained, and not evicted yet: the control plane or the audit log \
+                             would be without a majority, or still counts a node evicted before"
                         );
-                        crate::cluster_control::ControlCommand::SetNodeDraining {
-                            node_id: node,
-                            draining: false,
-                        }
                     }
+                    continue;
+                }
+                held.remove(&node.0);
+                let Some((cmd, description)) = transition(action, node, timeout) else {
+                    continue;
                 };
-                let description = if action == EvictorAction::Evict {
-                    audit_text![
-                        "node ",
-                        node,
-                        ": Draining -> Evicted (no shard or chunk holds it)"
-                    ]
-                } else {
-                    audit_text![
-                        "node ",
-                        node,
-                        ": Draining -> Active (drain aborted: no progress within ",
-                        timeout.as_secs(),
-                        "s)"
-                    ]
-                };
+                if action == EvictorAction::Abort {
+                    tracing::warn!(
+                        node = node.0,
+                        timeout_secs = timeout.as_secs(),
+                        ?left,
+                        "drain made no progress within the bound: aborting (ADR-035)"
+                    );
+                }
                 let applied = recorded_transition(audit.as_ref(), m.id, &description, async {
                     control
                         .submit(cmd)
@@ -1042,6 +1090,8 @@ pub(crate) fn spawn_evictor(
                 .await;
                 if applied && matches!(action, EvictorAction::Evict) {
                     tracing::info!(node = node.0, "drained node evicted (ADR-035 phase 3)");
+                    // The next one is judged anew.
+                    break;
                 }
             }
         }
@@ -1097,16 +1147,24 @@ where
 /// Status 0: eviction is the intended end of a node, so a supervisor set
 /// to restart on failure leaves it down. Before that `evicted` is told, and the node has a
 /// moment to hand over its records of operations (I-NG7): nobody else has them.
+///
+/// The groups with fixed voters hear of every evicted node here (`seats`), and take its vote once
+/// it does not answer: a seat of a node that is gone for good would count against the majority.
 pub(crate) fn spawn_self_eviction_watch(
     node_id: u64,
     control: Arc<crate::cluster_control::OpenRaftControlStore>,
     handle: &tokio::runtime::Handle,
     evicted: tokio::sync::watch::Sender<bool>,
+    seats: Vec<kiseki_raft::Left>,
 ) {
     let me = kiseki_common::ids::NodeId(node_id);
     handle.spawn(async move {
         loop {
-            if control.state().evicted_nodes().await.contains(&me) {
+            let gone = control.state().evicted_nodes().await;
+            for group in &seats {
+                group.note(gone.iter().map(|node| node.0).collect());
+            }
+            if gone.contains(&me) {
                 tracing::warn!(
                     node = node_id,
                     "this node is Evicted (ADR-035): it serves no traffic; exiting"
@@ -1531,6 +1589,24 @@ mod tests {
             None,
             "nobody answers"
         );
+    }
+
+    /// F-O8: two nodes that end at once can be one too many.
+    #[test]
+    fn a_node_is_evicted_when_the_others_are_a_majority_without_it() {
+        let six = set(&[1, 2, 3, 4, 5, 6]);
+        assert!(may_lose(6, &six, &six, &set(&[])));
+        assert!(!may_lose(5, &six, &six, &set(&[6])), "6 has its seat still");
+        let five = set(&[1, 2, 3, 4, 5]);
+        assert!(may_lose(5, &five, &five, &set(&[6])), "6 has given it up");
+        // Two are down for another reason.
+        assert!(!may_lose(3, &five, &set(&[1, 2, 3]), &set(&[])));
+        assert!(
+            may_lose(5, &five, &set(&[1, 2, 3]), &set(&[])),
+            "down itself"
+        );
+        assert!(may_lose(7, &five, &set(&[1, 2, 3]), &set(&[])), "no voter");
+        assert!(!may_lose(2, &set(&[1, 2]), &set(&[1, 2]), &set(&[])));
     }
 
     #[test]

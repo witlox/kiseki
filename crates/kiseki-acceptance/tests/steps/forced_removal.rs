@@ -33,9 +33,10 @@ async fn is_a_voter(w: &KisekiWorld, node: u64) -> bool {
     voters.contains(&node.into())
 }
 
-#[given("a 5-node mTLS kiseki cluster of its own")]
-async fn given_five(w: &mut KisekiWorld) {
-    let cluster = ClusterHarness::start_mtls(5).await.expect("a cluster");
+#[given(regex = r"^a ([45])-node mTLS kiseki cluster of its own$")]
+async fn given_a_cluster(w: &mut KisekiWorld, nodes: u64) {
+    let cluster = ClusterHarness::start_mtls(nodes).await;
+    let cluster = cluster.expect("a cluster");
     let cluster = std::sync::Arc::new(tokio::sync::Mutex::new(cluster));
     w.cluster.cluster_guard = Some(cluster.lock_owned().await);
 }
@@ -166,5 +167,64 @@ async fn then_a_gap(w: &mut KisekiWorld, seconds: u64, node: u64) {
             told => assert!(Instant::now() < deadline, "{told:?}"),
         }
         tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+}
+
+#[then(
+    regex = r"^within (\d+) seconds nodes 1, 2 and 3 alone vote in the control plane and the audit log$"
+)]
+async fn then_three_vote(w: &mut KisekiWorld, secs: u64) {
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    for node in [1, 2, 3] {
+        loop {
+            let one = cluster(w).node(node);
+            let asked = one.http.get(one.admin_url("admin/test/control/leader"));
+            let now: Value = asked.send().await.expect("GET").json().await.expect("JSON");
+            let three = serde_json::json!([1, 2, 3]);
+            if now["voters"] == three && now["audit_voters"] == three {
+                break;
+            }
+            assert!(Instant::now() < deadline, "node-{node}: {now}");
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    }
+}
+
+#[when(regex = r"^node-(\d+) is killed for good$")]
+async fn when_killed(w: &mut KisekiWorld, node: u64) {
+    let cluster = w.cluster.cluster_guard.as_mut().expect("a cluster");
+    cluster.kill_node(node).await.expect("killed");
+}
+
+/// The control plane has to take the change, and the audit log the record of it.
+#[then(
+    regex = r"^within (\d+) seconds a cluster admin can change the cluster's settings, and it is on record$"
+)]
+async fn then_it_goes_on(w: &mut KisekiWorld, secs: u64) {
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    let admin = cluster(w).mtls_certs().expect("an mTLS cluster");
+    let admin = admin.mint_admin_cert("dora");
+    // Whoever leads the control plane takes it. Nodes 3 and 4 are gone.
+    let mut asked = [1, 2].into_iter().cycle();
+    while let Err(e) = admin_with(
+        w,
+        &admin,
+        asked.next().expect("endless"),
+        &["shards", "by-itself", "off"],
+    ) {
+        assert!(Instant::now() < deadline, "{e}");
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    let now = admin_with(w, &admin, 1, &["shards", "by-itself", "show"]).expect("shown");
+    assert_eq!(now["on"], false, "{now}");
+    loop {
+        let events = audit_events_on_node(cluster(w).node(1)).await;
+        let text = |e: &Value| e["description"].as_str().unwrap_or_default().to_owned();
+        let of_her = |e: &Value| e.to_string().contains("dora") && text(e).contains("applied");
+        if events.iter().any(of_her) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "{events:?}");
+        tokio::time::sleep(Duration::from_millis(500)).await;
     }
 }

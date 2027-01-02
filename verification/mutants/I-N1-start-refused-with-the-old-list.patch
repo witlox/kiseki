@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/runtime.rs
++++ b/crates/kiseki-server/src/runtime.rs
+@@ -491,7 +491,7 @@
+         }
+         StoredMembership::Voters(v) => v,
+     };
+-    let stays = |(id, _): &(&u64, &String)| !evicted.contains(*id);
++    let stays = |(id, _): &(&u64, &String)| !evicted.contains(*id) || production;
+     if stored
+         .iter()
+         .filter(stays)

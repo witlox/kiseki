@@ -195,7 +195,7 @@ fsync hits the device queue independently. Coalesce N fsync requests
 within a small window (500 µs / 32 entries) into **one** physical
 `Database::persist(SyncAll)` call. **Benefits every protocol equally**
 because all of NFS / S3 / pNFS / native / FUSE land on the same
-`emit_chunk_and_delta` → openraft `client_write` →
+`emit_chunk_and_delta_forwarding_to` → openraft `client_write` →
 `FjallRaftLogStore::append` path.
 
 ~~Expected lift: 8 ms server floor → ~3 ms (replication RTT alone with

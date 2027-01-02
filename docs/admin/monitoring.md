@@ -89,6 +89,7 @@ each `ServerMetrics` field.
 | `kiseki_merged_shards_closed_total` | Counter | (none) | Merged shards that this node has closed as leader of the control plane. |
 | `kiseki_clock_skew_seconds` | Gauge | `peer` | How far the clock of each other node was from this node's at its last answer; it is asked every 10 s, and a node that never answered has no value. Over 0.5 the node logs a warning. Over 5, the slower node refuses the tokens that the faster one gave its clients (`503`), and over 20 also its writes. |
 | `kiseki_clock_unsync` | Gauge | — | 1 while this node's clock differs by more than 0.5 s from those of more than half of the others, down ones included: look at its time service. |
+| `kiseki_memory_exposed` | Gauge | `sign` | 1 while somebody may get at the keys in the memory of this server: `debugger`, `core_dumps`, `readable`, `preloaded`. 0 is the only good value; see [Key management](key-management.md) |
 | `kiseki_replaced_objects_waiting` | Gauge | (none) | Objects that another one has replaced, in the shards that this node leads, and that have not left yet ([why space does not come back](../operations/troubleshooting.md)). It falls by itself; if it does not, look for a retention hold. What [HIPAA keeps](key-management.md#what-hipaa-keeps) for six years is not in it. |
 | `kiseki_replaced_objects_removed_total` | Counter | (none) | Such objects that this node has removed. |
 | `kiseki_small_objects_freed_total` | Counter | (none) | Small objects whose bytes this node has freed, because no object has them any more. |

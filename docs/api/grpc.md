@@ -25,14 +25,12 @@ it (`crates/kiseki-server/src/runtime.rs`).
 |---|---|---|
 | `LogService` | `log.proto` | Yes, 9100 |
 | `KeyManagerService` | `key.proto` | Yes, 9100 |
-| `TenantKeyService` | `key.proto` | **No** — defined, not registered |
 | `ControlService` | `control.proto` | Yes, 9100 |
 | `AdminService` | `admin.proto` | Yes, 9100 |
 | `StorageAdminService` | `storage_admin.proto` | Yes, 9100 |
 | `ClusterChunkService` | `cluster_chunks.proto` | Yes, 9100 |
 | `GatewayDataService` (`kiseki.v1.native`) | `gateway_data.proto` | Yes, gRPC on 9100 and TCP-framed on 9103 |
 | `WorkflowAdvisoryService` | `advisory.proto` | Yes, 9101 |
-| `AuditExportService` | `audit.proto` | **No** — defined, not registered |
 
 ---
 
@@ -71,15 +69,6 @@ Split and merge are exposed through `StorageAdminService`
 
 The key manager never sees individual chunk IDs (ADR-003). System DEK
 derivation is local (HKDF, no RPC).
-
-## TenantKeyService (not served)
-
-Defined in `key.proto`, not registered by `kiseki-server`:
-`RotateTenantKey`, `CryptoShred`, `FullReEncrypt`, `CheckKmsHealth`.
-`kiseki-admin keys shred` calls the keyserver's `TenantKeyStoreService`
-instead (see [CLI](cli.md)).
-
----
 
 ## ControlService
 
@@ -278,8 +267,6 @@ mutations through the cluster control shard is a follow-up documented in
   `Write`, `Fsync`; an error's message is the name of an errno), [`ReadVersion` and `GetCachePolicy`](#keeping-what-was-read),
   [leases](#leases-on-files), `ReadSealed` (an object sealed, with the keys
   of its pieces: [only where both admins allow it](../security/model.md#native-client-encryption)), and `GetTopology`.
-- **AuditExportService** (`audit.proto`, **not served**):
-  `StreamTenantAudit`, `GetAuditConfig`, `SetAuditConfig`.
 
 ### Keeping what was read
 

@@ -123,6 +123,22 @@ If the operator decides the node is permanently lost:
 identity (new `NodeId`). This prevents stale state from a previously
 evicted node from contaminating the cluster.
 
+**The groups with fixed voters (amendment, 2027-01-02).** The control plane and the
+audit log have every node that the cluster began with as a voter. No node is left
+that could take an evicted one's place, so their membership shrinks: once the
+evicted node has not answered for 15 seconds, the group's leader removes it
+(`crates/kiseki-raft/src/tend.rs`). Until then it keeps its vote, as it hands over
+its last audit records in its last seconds and only a voter may; one that is started
+again and again keeps it for a minute. An evicted
+node that was cut off when it lost its vote becomes a learner when it answers
+again, so that it learns of its eviction and ends; it gets no vote. That needs its
+address, so it stays in `KISEKI_RAFT_PEERS` until it has ended.
+
+A group shrinks only by a majority of the voters that it has. So a drained node is
+evicted only when the voters that answer are a majority without it, and no node that
+was evicted before has its seat still. Until then the drain waits, and the leader
+of the control plane says so in its log.
+
 ### 2. Node state storage
 
 Node state is stored in the control plane's Raft group alongside the

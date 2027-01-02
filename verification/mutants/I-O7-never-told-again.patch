@@ -1,0 +1,11 @@
+--- a/crates/kiseki-crypto/src/onlookers.rs
++++ b/crates/kiseki-crypto/src/onlookers.rs
+@@ -214,7 +214,7 @@
+                         news.push(sign);
+                     }
+                     // One that is back too soon counts as new until it has been told.
+-                    last.there = is && (last.there || over);
++                    last.there = is;
+                 }
+             }
+         }

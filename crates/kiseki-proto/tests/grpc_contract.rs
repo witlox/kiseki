@@ -237,20 +237,6 @@ fn grpc_status_to_application_error_mapping_documented() {
             "EpochNotFound",
             GRPC_NOT_FOUND,
         ),
-        // AuditExportService — non-existent shard / out-of-range
-        // sequence.
-        (
-            "AuditExportService",
-            "ExportRange",
-            "ShardNotFound",
-            GRPC_NOT_FOUND,
-        ),
-        (
-            "AuditExportService",
-            "ExportRange",
-            "RangeOutOfBounds",
-            GRPC_OUT_OF_RANGE,
-        ),
         // WorkflowAdvisoryService — every error path uses
         // PERMISSION_DENIED for cross-tenant attempts (I-WA3) and
         // NOT_FOUND for unknown workflow scope.
@@ -290,7 +276,6 @@ fn grpc_status_to_application_error_mapping_documented() {
         "LogService",
         "ControlService",
         "KeyManagerService",
-        "AuditExportService",
         "WorkflowAdvisoryService",
     ];
     for svc in expected_services {

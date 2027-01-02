@@ -145,35 +145,3 @@ fn chunk_envelope_constructs() {
     assert_eq!(decoded, envelope);
     assert_eq!(decoded.algorithm, EncryptionAlgorithm::Aes256Gcm as i32);
 }
-
-#[test]
-fn view_descriptor_constructs() {
-    use kiseki_proto::v1::{
-        consistency_model, AffinityPoolId, ConsistencyModel, ProtocolSemantics, ReadYourWrites,
-        ViewDescriptor,
-    };
-    let descriptor = ViewDescriptor {
-        view_id: Some(ViewId {
-            value: "v-0001".into(),
-        }),
-        tenant_id: Some(OrgId {
-            value: "acme".into(),
-        }),
-        source_shards: vec![ShardId {
-            value: "s-0001".into(),
-        }],
-        protocol: ProtocolSemantics::Posix as i32,
-        consistency: Some(ConsistencyModel {
-            model: Some(consistency_model::Model::ReadYourWrites(ReadYourWrites {})),
-        }),
-        affinity_pool: Some(AffinityPoolId {
-            value: vec![0x01; 16],
-        }),
-        discardable: true,
-        version: 1,
-        created_at: Some(sample_timestamp()),
-    };
-    let bytes = descriptor.encode_to_vec();
-    let decoded = ViewDescriptor::decode(&*bytes).expect("decode ViewDescriptor");
-    assert_eq!(decoded, descriptor);
-}

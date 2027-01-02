@@ -1,0 +1,11 @@
+--- a/crates/kiseki-raft/src/tend.rs
++++ b/crates/kiseki-raft/src/tend.rs
+@@ -186,7 +186,7 @@
+         if (votes && (ended || seen.overdue.contains(node))) || (learns && ended) {
+             return Some(Change::Remove(*node));
+         }
+-        if !votes && !learns && seen.answered.contains(node) {
++        if !votes && !learns && seen.answered.is_empty() {
+             return Some(Change::Add(*node));
+         }
+     }

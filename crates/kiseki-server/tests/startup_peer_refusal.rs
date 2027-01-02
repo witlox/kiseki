@@ -107,6 +107,46 @@ fn a_malformed_peer_entry_stops_the_node_in_dev() {
     );
 }
 
+/// The same for the lists that stand beside it: an entry that was dropped left
+/// one node out, and only its clients or its repairs would have noticed.
+#[test]
+fn a_malformed_entry_in_any_other_list_of_nodes_stops_the_node() {
+    for name in [
+        "KISEKI_MGMT_PEERS",
+        "KISEKI_FABRIC_PEERS",
+        "KISEKI_DS_PEERS",
+    ] {
+        let out = exits_with(&[
+            ("KISEKI_PROFILE", "dev"),
+            (name, "1=n1.example:9100,n2.example:9100"),
+        ]);
+        assert!(
+            out.contains(&format!("invalid {name} entry")),
+            "{name}: stopped for another reason:\n{out}"
+        );
+    }
+}
+
+/// A misspelt node id made a cluster of one node of it.
+#[test]
+fn a_node_id_that_cannot_be_read_stops_the_node() {
+    let out = exits_with(&[("KISEKI_PROFILE", "dev"), ("KISEKI_NODE_ID", "node2")]);
+    assert!(out.contains("invalid KISEKI_NODE_ID"), "{out}");
+}
+
+/// The switch that opens the admin routes to everybody is for development.
+#[test]
+fn production_refuses_open_admin_routes_at_startup() {
+    let out = exits_with(&[
+        ("KISEKI_PROFILE", "production"),
+        ("KISEKI_ADMIN_AUTH_DISABLED", "true"),
+    ]);
+    assert!(
+        out.contains("KISEKI_ADMIN_AUTH_DISABLED=true is refused"),
+        "{out}"
+    );
+}
+
 /// 2d-3c review F7: a node whose stored audit membership differs from its
 /// configured peers says so at startup (it would refuse under production).
 /// The data directory is seeded with a three-voter audit group; the node is

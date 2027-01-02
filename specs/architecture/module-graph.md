@@ -61,12 +61,13 @@ proto/
 ├── kiseki/v1/
 │   ├── common.proto              ← HLC, WallTime, TenantId, ChunkId, etc.
 │   ├── log.proto                 ← Delta, DeltaEnvelope, ShardInfo
-│   ├── chunk.proto               ← ChunkWriteRequest, ChunkReadResponse
-│   ├── key.proto                 ← KeyWrapRequest, KeyRotateRequest
-│   ├── composition.proto         ← CompositionMutation, NamespaceOps
-│   ├── view.proto                ← ViewDescriptor, ViewStatus
-│   ├── control.proto             ← TenantOps, PolicyOps, FederationOps
-│   ├── audit.proto               ← AuditEvent, AuditExportStream
+│   ├── chunk.proto               ← Envelope, AffinityPoolId
+│   ├── cluster_chunks.proto      ← ClusterChunkService (ADR-042)
+│   ├── key.proto                 ← KeyManagerService, TenantKeyStoreService
+│   ├── control.proto             ← ControlService
+│   ├── admin.proto               ← AdminService (snapshots)
+│   ├── storage_admin.proto       ← StorageAdminService (ADR-025)
+│   ├── gateway_data.proto        ← GatewayDataService (ADR-042)
 │   └── advisory.proto            ← WorkflowAdvisoryService (ADR-021)
 ```
 

@@ -18,7 +18,6 @@ ADR-027). gRPC is used for inter-process and network boundaries.
 | Service | Provider | Consumer | Transport |
 |---|---|---|---|
 | `ControlService` | Rust control plane (kiseki-control) | Rust server, CLI | Management network |
-| `AuditExportService` | Rust control plane | Tenant SIEM | Tenant VLAN |
 | `KeyManagerService` | Rust keyserver (kiseki-keymanager) | Rust server | Internal network |
 | `DiscoveryService` | Rust server | Rust client | Data fabric |
 | `WorkflowAdvisoryService` | Rust server (kiseki-advisory) | Rust client (and any tenant-authorized caller) | Data fabric (separate listener, ADR-021 §1) |
@@ -94,11 +93,11 @@ that carries them is `LogCommandSet` in `data-models/log.rs`.
 | Local | `DeriveSystemDek(chunk_id, epoch) → dek` | kiseki-server (local HKDF, no RPC) | ADR-003, ADV-ARCH-01 |
 | Command | `RotateSystemKey() → new_epoch` | Admin | key-management.feature#SystemKEKRotation |
 | Command | `RetireSystemKeys(up_to, reason) → id`, `CancelRetirement(id, reason)` | Admin | key-management.feature, the scenarios on a retired system key (#365) |
-| Command | `RotateTenantKey(tenant) → new_epoch` | Tenant Admin | key-management.feature#EpochRotation |
+| Command | `RotateTenantKey(tenant) → new_epoch`: no RPC, not built | Tenant Admin | key-management.feature#EpochRotation |
 | Command | `CryptoShred(tenant) → result` | Tenant Admin | key-management.feature#CryptoShred |
-| Command | `FullReEncrypt(tenant, reason)` | Tenant Admin | key-management.feature#FullReEncrypt |
+| Command | `FullReEncrypt(tenant, reason)`: no RPC, not built | Tenant Admin | key-management.feature#FullReEncrypt |
 | Query | `FetchTenantKek(tenant, epoch) → kek` | Gateway, Client, View | key-management.feature#TenantKEKWrap |
-| Query | `CheckKmsHealth(tenant) → bool` | Monitor | key-management.feature#KMSConnectivity |
+| Query | `CheckKmsHealth(tenant) → bool`: no RPC, not built | Monitor | key-management.feature#KMSConnectivity |
 | Query | `KeyManagerHealth() → state` | Admin | key-management.feature |
 | Event | `KeyRotated(scope, old, new)` | → Audit | key-management.feature#AllEventsAudited |
 | Event | `CryptoShredComplete(tenant, result)` | → Audit, Chunk, View | key-management.feature#CryptoShred |

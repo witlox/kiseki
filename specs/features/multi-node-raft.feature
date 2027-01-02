@@ -1269,6 +1269,18 @@ Feature: Multi-node Raft — replication, failover, and consistency (ADR-026)
     Then within 120 seconds node-5 is evicted
     And within 120 seconds the audit log says from when on the records of node-5 are missing
 
+  # ADR-035, 2027-01-02: a node that is gone for good gives up its votes in the control plane and the audit
+  # log too. Of four voters two can be down if one of them was evicted, and the cluster goes on.
+  @integration @multi-node @cross-node
+  Scenario: A node that was evicted no longer counts for the majority of the control plane (F-O8)
+    Given a 4-node mTLS kiseki cluster of its own
+    When the operator drains node-4
+    Then within 120 seconds node-4 is evicted
+    And node-4's server process exits on its own
+    And within 60 seconds nodes 1, 2 and 3 alone vote in the control plane and the audit log
+    When node-3 is killed for good
+    Then within 60 seconds a cluster admin can change the cluster's settings, and it is on record
+
   # ADR-033 §4 (Phase B): the control-plane Raft group's apply hook
   # creates the new shard's per-shard Raft group locally on every
   # node — leader explicitly initializes membership after the

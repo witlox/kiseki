@@ -1,0 +1,11 @@
+--- a/crates/kiseki-raft/src/tend.rs
++++ b/crates/kiseki-raft/src/tend.rs
+@@ -289,7 +289,7 @@
+         C: RaftTypeConfig<NodeId = u64, Node = KisekiNode, SnapshotData = Cursor<Vec<u8>>>,
+         SM: RaftStateMachine<C>,
+     {
+-        let mut left = self.left.nodes();
++        let mut left: BTreeSet<u64> = BTreeSet::new();
+         // It ends by itself, and another one leads.
+         left.remove(&self.node);
+         let now = raft.metrics().borrow_watched().clone();

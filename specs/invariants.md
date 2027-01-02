@@ -247,7 +247,7 @@ before (`theorem.md` clause (Z), §7 G52).
 
 | ID | Invariant | Status |
 |---|---|---|
-| I-O7 | Runtime integrity monitor detects ptrace, /proc/pid/mem access, debugger attachment, core dump attempts on kiseki processes. Alerts cluster admin + tenant admin. Optional auto-rotate of keys on detection. | Confirmed |
+| I-O7 | No other program of its user can attach to a server or a keyserver or read its memory (root can). Each watches itself for a debugger, for time in which it stood still (a debugger that holds it stops the watch as well; five seconds or more are seen), for core dumps or reading allowed again, and for a library from outside, and on a sign tells the cluster's admins and the admin of each tenant whose key is in that server's memory. Nothing is rotated by itself (ADR-018 amendment 2027-01-02; the `dev` profile does neither). | Confirmed |
 | I-A5 | Data does not wait for a tenant's audit export. No shard's GC looks at it. What a stalled receiver has not got stays in the audit log past its time, as long as there is room (I-A8); without room new records have no place, and a documented gap says so (amended 2026-12-29, G58: before, GC waited 24 h for the export). Per-tenant configurable: backpressure mode throttles writes instead (and, for its data-plane records, refuses any operation that cannot be recorded: `I-NG7`). | Confirmed |
 | I-K15 | Crypto-shred cache TTL configurable per tenant within [5s, 300s], default 60s. Minimum 5s is hard engineering limit. | Confirmed |
 | I-O8 | Writable shared mmap returns ENOTSUP with clear error message. Read-only mmap supported. | Confirmed |

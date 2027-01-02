@@ -1,0 +1,11 @@
+--- a/crates/kiseki-crypto/src/onlookers.rs
++++ b/crates/kiseki-crypto/src/onlookers.rs
+@@ -95,7 +95,7 @@
+     let traced = is_traced();
+     [
+         (matches!(traced, Ok(true)), Sign::Debugger),
+-        (traced.is_err(), Sign::Blind),
++        (false, Sign::Blind),
+         (crate::mem_protect::dumps_core(), Sign::CoreDumps),
+         (crate::mem_protect::is_readable(), Sign::Readable),
+         (is_preloaded(), Sign::Preloaded),

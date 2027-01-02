@@ -333,15 +333,18 @@ backpressure mode never gets a gap; its writes are throttled instead.
 
 ## Runtime integrity
 
-A runtime integrity monitor runs on every storage node (I-O7, ADR-018).
-It detects attempts to reach Kiseki process memory: ptrace,
-`/proc/pid/mem` access, debugger attachment and core dump attempts.
-On detection it:
+No other program of the same user can attach to a server or a keyserver, or read its memory
+(I-O7, ADR-018). Root can: whoever is root on a storage node can have its keys.
 
-- alerts both the cluster admin and the affected tenant admins;
-- records an audit event;
-- can optionally rotate the system master key and evict cached tenant
-  KEKs.
+Each also watches itself for a debugger, for core dumps or reading that somebody allowed again,
+and for a library from outside (`LD_PRELOAD`). When it sees one it goes on serving, and
+
+- records it in the cluster's audit log, and a server also in that of each tenant whose key it
+  has in memory;
+- shows it in `kiseki_memory_exposed{sign}` and in its log.
+
+Nothing is rotated by itself. `kiseki-admin keys rotate` gives a new system key; nothing rotates a
+tenant's key today, except one that is at the tenant's own provider.
 
 The master key cached on a storage node is the highest-value target
 there. ADR-003 accepts this risk with mitigations: memory locking,
@@ -412,7 +415,7 @@ define no stronger NFS credential.
 | Cross-tenant data leak | Multi-tenant | Isolation modulo D12. Per-tenant keys. Per-tenant keyed chunk IDs by default. No cluster admin access without approval | I-T1, I-T3, I-K10, I-T4 |
 | Telemetry leaks tenant info | Advisory | Telemetry says what the tenant uses itself, and is computed from nothing else; all events have one size, one a second | I-WA5, I-WA15 |
 | Existence oracle | Advisory | Unauthorized and absent targets return identical responses | I-WA6 |
-| Key exposure in memory | Server, client | Keys never logged, printed, transmitted in the clear or stored in configuration. Runtime integrity monitor watches for memory access | I-K8, I-O7 |
+| Key exposure in memory | Server, client | Keys never logged, printed, transmitted in the clear or stored in configuration. The server and the keyserver shut other programs of their user out and watch for a debugger; a client does neither | I-K8, I-O7 |
 | Log messages leak data | Structured logging | No keys in logs; cluster-admin views are tenant-anonymous | I-K8, I-A3 |
 
 ### Denial of service (availability)

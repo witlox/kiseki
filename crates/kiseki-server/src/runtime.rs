@@ -374,6 +374,18 @@ fn fake_rtt_verdict(production: bool, fake_rtt: bool) -> Result<(), String> {
     Ok(())
 }
 
+/// The admin pages and routes show data of the whole cluster.
+fn open_admin_verdict(production: bool, open: bool) -> Result<(), String> {
+    if production && open {
+        return Err(
+            "KISEKI_ADMIN_AUTH_DISABLED=true is refused under the production profile: everybody \
+             who reaches the metrics port could use the admin routes. Set KISEKI_ADMIN_TOKEN"
+                .to_owned(),
+        );
+    }
+    Ok(())
+}
+
 /// D29a 2d-3c, following D39a: a production leader refuses a plaintext
 /// audit forward, so a production multi-node cluster without TLS could
 /// commit no follower's audit record, and every audited action on a
@@ -458,9 +470,13 @@ fn configured_audit_members(
 /// warns in every profile and is not refused: a node that saved a vote
 /// before any membership reached it holds state with no membership, and
 /// refusing it would stop a legitimate restart (add-voter review F4).
+///
+/// A node that was evicted may be in either and not in the other (ADR-035): it gave up its vote,
+/// or the list of peers is the new one.
 fn audit_membership_verdict(
     stored: &kiseki_audit::raft::StoredMembership,
     configured: &std::collections::BTreeMap<u64, String>,
+    evicted: &std::collections::BTreeSet<u64>,
     production: bool,
 ) -> Result<Option<String>, String> {
     use kiseki_audit::raft::StoredMembership;
@@ -475,7 +491,12 @@ fn audit_membership_verdict(
         }
         StoredMembership::Voters(v) => v,
     };
-    if stored == configured {
+    let stays = |(id, _): &(&u64, &String)| !evicted.contains(*id);
+    if stored
+        .iter()
+        .filter(stays)
+        .eq(configured.iter().filter(stays))
+    {
         return Ok(None);
     }
     let why = format!(
@@ -489,6 +510,34 @@ fn audit_membership_verdict(
         Err(why)
     } else {
         Ok(Some(why))
+    }
+}
+
+/// [`audit_membership_verdict`], once this node knows who was evicted. One that was away when that
+/// happened, or whose disk is new, hears of it only after its start.
+async fn audit_membership_check(
+    group: &kiseki_audit::raft::OpenRaftAuditStore,
+    configured: &std::collections::BTreeMap<u64, String>,
+    control: Option<&crate::cluster_control::OpenRaftControlStore>,
+    production: bool,
+) -> Result<Option<String>, String> {
+    const HEARS_WITHIN: std::time::Duration = std::time::Duration::from_secs(15);
+    let began = std::time::Instant::now();
+    loop {
+        let stored = group.stored_membership(std::time::Duration::from_secs(5));
+        let stored = stored.await;
+        let evicted = match control {
+            Some(control) => control.state().evicted_nodes().await,
+            None => std::collections::BTreeSet::new(),
+        };
+        let evicted = evicted.iter().map(|node| node.0).collect();
+        let verdict = audit_membership_verdict(&stored, configured, &evicted, production);
+        let differs = matches!(stored, kiseki_audit::raft::StoredMembership::Voters(_))
+            && verdict != Ok(None);
+        if !differs || control.is_none() || began.elapsed() >= HEARS_WITHIN {
+            return verdict;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     }
 }
 
@@ -919,12 +968,14 @@ pub async fn run_main(
     cfg: ServerConfig,
     advisory: AdvisoryLinks,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    test_knob_verdict(
-        kiseki_common::profile::Profile::from_env()?.is_production(),
-        crate::web::api::test_knobs_enabled(),
+    let production = kiseki_common::profile::Profile::from_env()?.is_production();
+    test_knob_verdict(production, crate::web::api::test_knobs_enabled())?;
+    open_admin_verdict(
+        production,
+        crate::web::auth::AuthConfig::from_env().admin_auth_disabled,
     )?;
     fake_rtt_verdict(
-        kiseki_common::profile::Profile::from_env()?.is_production(),
+        production,
         std::env::var_os("KISEKI_RAFT_FAKE_RTT_US").is_some_and(|us| us != "0"),
     )?;
     // GH #339: Raft (control plane, shard groups, aux channels) runs over
@@ -1425,13 +1476,6 @@ pub async fn run_main(
             Arc::clone(&ctrl_store),
             &store_arc.raft_runtime_handle(),
         );
-        // ADR-035, D28k exit: an Evicted node serves no traffic.
-        crate::drain_driver::spawn_self_eviction_watch(
-            cfg.node_id,
-            Arc::clone(&ctrl_store),
-            &store_arc.raft_runtime_handle(),
-            evicted.clone(),
-        );
         // D29a 2d-3c: the audit group, on the same Raft runtime and the same
         // multiplexed listener as the control-plane group (ADR-041; mixing
         // runtimes deadlocks openraft).
@@ -1440,23 +1484,30 @@ pub async fn run_main(
         let data_dir_for_audit = cfg.data_dir.clone();
         let audit_rt = store_arc.raft_runtime_handle();
         let node_for_audit = cfg.node_id;
-        audit_group = Some(
-            std::thread::spawn(move || {
-                audit_rt.block_on(async move {
-                    kiseki_audit::raft::OpenRaftAuditStore::open(
-                        node_for_audit,
-                        &peers_for_audit,
-                        data_dir_for_audit.as_deref(),
-                        Some(&registry_for_audit),
-                    )
-                    .await
-                    .map(Arc::new)
-                })
+        let audit = std::thread::spawn(move || {
+            audit_rt.block_on(async move {
+                kiseki_audit::raft::OpenRaftAuditStore::open(
+                    node_for_audit,
+                    &peers_for_audit,
+                    data_dir_for_audit.as_deref(),
+                    Some(&registry_for_audit),
+                )
+                .await
+                .map(Arc::new)
             })
-            .join()
-            .map_err(|_| "audit raft thread panicked".to_owned())?
-            .map_err(|e| format!("audit raft init: {e}"))?,
+        })
+        .join()
+        .map_err(|_| "audit raft thread panicked".to_owned())?
+        .map_err(|e| format!("audit raft init: {e}"))?;
+        // ADR-035, D28k exit: an Evicted node serves no traffic.
+        crate::drain_driver::spawn_self_eviction_watch(
+            cfg.node_id,
+            Arc::clone(&ctrl_store),
+            &store_arc.raft_runtime_handle(),
+            evicted.clone(),
+            vec![ctrl_store.left().clone(), audit.left().clone()],
         );
+        audit_group = Some(audit);
         tracing::info!(
             node_id = cfg.node_id,
             peers = cfg.raft_peers.len(),
@@ -1765,13 +1816,14 @@ pub async fn run_main(
                 .map_err(|e| format!("audit raft init: {e}"))?,
         )
     };
-    if let Some(warning) = audit_membership_verdict(
-        &audit_group
-            .stored_membership(std::time::Duration::from_secs(5))
-            .await,
-        &configured_audit_members(cfg.node_id, &cfg.raft_peers),
+    let configured_audit = configured_audit_members(cfg.node_id, &cfg.raft_peers);
+    let membership = audit_membership_check(
+        &audit_group,
+        &configured_audit,
+        cluster_control_store.as_deref(),
         audit_production,
-    )? {
+    );
+    if let Some(warning) = membership.await? {
         tracing::warn!(target: "kiseki::audit", "{warning}");
     }
     let audit_origin = crate::audit_forward::ForwardOrigin {
@@ -1830,6 +1882,13 @@ pub async fn run_main(
     // I-WA8: the advisory runtime records lifecycle events in this log,
     // and refuses them until it is set.
     let _ = advisory.audit.set(Arc::clone(&audit_for_ui));
+    let keys = Arc::clone(&tenant_key_cache);
+    crate::integrity::Watch {
+        node: cfg.node_id,
+        audit: Arc::clone(&audit_for_ui),
+        residents: Arc::new(move || keys.residents()),
+    }
+    .start(kiseki_common::profile::Profile::from_env()?);
     tracing::info!(
         events = audit_for_ui.total_events(),
         "audit log: replicated (D29a)",
@@ -2527,7 +2586,7 @@ pub async fn run_main(
                 // fsync rather than waiting up to `interval_ms` for
                 // the periodic task.
                 comp_flusher_for_fsync = Some(flusher.clone());
-                let interval_ms = flush_interval_ms.unwrap_or(100);
+                let interval_ms = flush_interval_ms.unwrap_or(100).max(1);
                 // Periodic WAL fsync. The LSM memtable + WAL append
                 // happens inline on every write (cheap, in-memory);
                 // this task drives the durability barrier at a bounded
@@ -3963,6 +4022,10 @@ pub async fn run_main(
                     Arc::clone(shard_store),
                     Arc::clone(ctrl),
                     Arc::clone(&audit_for_ui),
+                    {
+                        let group = Arc::clone(&audit_group);
+                        move || group.voters().into_iter().map(|v| v.0).collect()
+                    },
                 );
             }
             if let (Some(control), Some(registry)) =
@@ -5257,9 +5320,13 @@ fn slowest_flush(interval: impl Fn(&str) -> std::time::Duration) -> std::time::D
 }
 
 fn flush_interval(setting: &str) -> std::time::Duration {
-    let set = std::env::var(setting).ok();
-    let ms = set.and_then(|s| s.parse().ok()).unwrap_or(100);
-    std::time::Duration::from_millis(ms)
+    flush_interval_of(std::env::var(setting).ok().as_deref())
+}
+
+/// A timer of no length ends the process, so 0 is as soon as it can be.
+fn flush_interval_of(set: Option<&str>) -> std::time::Duration {
+    let ms: u64 = set.and_then(|s| s.parse().ok()).unwrap_or(100);
+    std::time::Duration::from_millis(ms.max(1))
 }
 
 /// Put the tenant of the caller's workload certificate into the request
@@ -5557,6 +5624,13 @@ mod startup_peer_verdict_tests {
     }
 
     #[test]
+    fn production_refuses_open_admin_routes() {
+        assert!(super::open_admin_verdict(true, true).is_err());
+        assert!(super::open_admin_verdict(true, false).is_ok());
+        assert!(super::open_admin_verdict(false, true).is_ok());
+    }
+
+    #[test]
     fn production_refuses_a_made_up_delay() {
         assert!(super::fake_rtt_verdict(true, true).is_err());
         assert!(super::fake_rtt_verdict(true, false).is_ok());
@@ -5621,6 +5695,7 @@ mod startup_peer_verdict_tests {
     #[test]
     fn a_changed_audit_membership_is_refused_in_production() {
         use kiseki_audit::raft::StoredMembership;
+        let none = std::collections::BTreeSet::new();
         let three: std::collections::BTreeMap<u64, String> = (1..=3)
             .map(|i| (i, format!("n{i}.example.org:9300")))
             .collect();
@@ -5629,30 +5704,42 @@ mod startup_peer_verdict_tests {
         let voters =
             |m: &std::collections::BTreeMap<u64, String>| StoredMembership::Voters(m.clone());
         assert_eq!(
-            audit_membership_verdict(&StoredMembership::FirstBoot, &three, true),
+            audit_membership_verdict(&StoredMembership::FirstBoot, &three, &none, true),
             Ok(None)
         );
         assert_eq!(
-            audit_membership_verdict(&voters(&three), &three, true),
+            audit_membership_verdict(&voters(&three), &three, &none, true),
             Ok(None)
         );
-        let refused = audit_membership_verdict(&voters(&one), &three, true)
+        let refused = audit_membership_verdict(&voters(&one), &three, &none, true)
             .expect_err("production refuses a changed membership");
         assert!(refused.contains("differ from the configured"), "{refused}");
         assert!(matches!(
-            audit_membership_verdict(&voters(&one), &three, false),
+            audit_membership_verdict(&voters(&one), &three, &none, false),
             Ok(Some(_))
         ));
         // The other direction: a multi-node group restarted single-node.
-        assert!(audit_membership_verdict(&voters(&three), &one, true).is_err());
+        assert!(audit_membership_verdict(&voters(&three), &one, &none, true).is_err());
         // Same ids, moved hosts (review F6).
         let moved: std::collections::BTreeMap<u64, String> = (1..=3)
             .map(|i| (i, format!("m{i}.example.org:9300")))
             .collect();
-        assert!(audit_membership_verdict(&voters(&moved), &three, true).is_err());
+        assert!(audit_membership_verdict(&voters(&moved), &three, &none, true).is_err());
+        // A node that was evicted is in one of them only. One that was not is missed still.
+        let gone = [3].into();
+        let two: std::collections::BTreeMap<u64, String> =
+            three.clone().into_iter().filter(|n| n.0 != 3).collect();
+        for (stored, configured) in [(&two, &three), (&three, &two)] {
+            let verdict =
+                |evicted| audit_membership_verdict(&voters(stored), configured, evicted, true);
+            assert_eq!(verdict(&gone), Ok(None));
+            assert!(verdict(&none).is_err());
+            assert!(verdict(&[2].into()).is_err());
+        }
+        assert!(audit_membership_verdict(&voters(&one), &three, &gone, true).is_err());
         // Unread warns and is not refused, even in production (review F4).
         assert!(matches!(
-            audit_membership_verdict(&StoredMembership::Unread, &three, true),
+            audit_membership_verdict(&StoredMembership::Unread, &three, &none, true),
             Ok(Some(_))
         ));
     }
@@ -6315,5 +6402,13 @@ mod tests {
                 "{slow}"
             );
         }
+    }
+
+    /// The timer's `interval` panics for zero, and the server ends with it.
+    #[test]
+    fn no_flush_interval_is_zero() {
+        let ms = |set| super::flush_interval_of(set).as_millis();
+        assert_eq!((ms(None), ms(Some("7")), ms(Some("often"))), (100, 7, 100));
+        assert_eq!(ms(Some("0")), 1);
     }
 }

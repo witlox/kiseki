@@ -1,8 +1,6 @@
-diff --git a/crates/kiseki-server/src/drain_driver.rs b/crates/kiseki-server/src/drain_driver.rs
-index dfcf9fd7..cf4574c7 100644
 --- a/crates/kiseki-server/src/drain_driver.rs
 +++ b/crates/kiseki-server/src/drain_driver.rs
-@@ -162,7 +162,7 @@ fn control_heir(
+@@ -250,7 +250,7 @@
      draining: &BTreeSet<u64>,
      others: impl IntoIterator<Item = (u64, u64, Option<Duration>)>,
  ) -> Option<u64> {
@@ -10,4 +8,4 @@ index dfcf9fd7..cf4574c7 100644
 +    if !draining.contains(&local) || draining.len() == 1 {
          return None;
      }
-     let answers = |age: Option<Duration>| age.is_some_and(|age| age < HEIR_ANSWERED_WITHIN);
+     let others = others.into_iter().filter(|(v, _, _)| *v != local);

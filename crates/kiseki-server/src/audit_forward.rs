@@ -47,12 +47,13 @@ pub const MAX_DESCRIPTION_BYTES: usize = 4096;
 /// names are far shorter).
 pub const MAX_TIMEZONE_BYTES: usize = 64;
 
-/// The event types a keyserver may record: the key lifecycle it runs, and what a tenant decides
-/// on a key of its own (ADR-028).
-pub const KEYSERVER_EVENTS: [AuditEventType; 3] = [
+/// The event types a keyserver may record: the key lifecycle it runs, what a tenant decides
+/// on a key of its own (ADR-028), and that somebody may get at the keys in its memory (I-O7).
+pub const KEYSERVER_EVENTS: [AuditEventType; 4] = [
     AuditEventType::KeyRotation,
     AuditEventType::KeyDestruction,
     AuditEventType::PolicyChange,
+    AuditEventType::SecurityDowngradeEnabled,
 ];
 
 /// Who forwarded an event, as the leader authenticated and bound it.
@@ -402,7 +403,8 @@ impl AuditForwardHandler {
             if !event_type_from_wire(req.event_type).is_some_and(|t| KEYSERVER_EVENTS.contains(&t))
             {
                 return Err(denied(
-                    "a keyserver may record key rotation and destruction, and policy changes only"
+                    "a keyserver may record key rotation and destruction, policy changes, and who \
+                     may read its memory only"
                         .into(),
                 ));
             }
@@ -2617,6 +2619,7 @@ mod transport_tests {
             tenant: Some(OrgId(uuid::Uuid::from_u128(7))),
             actor: "CN=alice".into(),
             description: "requested: shred".into(),
+            at_ms: 1,
         }
     }
 

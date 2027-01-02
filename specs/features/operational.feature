@@ -8,10 +8,17 @@ Feature: Operational — Integrity monitoring, schema versioning, compression, o
 
   # --- Runtime integrity monitor (ADR-018, I-O7) ---
 
-  # @unit scenarios moved to crate-level unit tests:
-  # "ptrace attachment detected" → kiseki-server/src/integrity.rs::ptrace_detection_status_variant
-  # "Core dump attempt blocked" → kiseki-server/src/integrity.rs::core_dumps_blocked_status_variant
-  # "Integrity monitor in development mode" → kiseki-server/src/integrity.rs::dev_mode_integrity_monitor_disabled
+  # A debugger that is attached to a server, and one that holds it, are seen in
+  # `kiseki-crypto/tests/onlookers.rs`, on a process that lets it: a running server refuses it,
+  # except to root. Who is told is shown in `kiseki-server/src/integrity.rs`. That a keyserver's
+  # memory is closed is shown in `keyserver_binary.rs`, and that it tells in `keyserver.rs`.
+  # Mutants: verification/mutants/I-O7-memory-stays-open.patch, I-O7-not-recorded.patch.
+  @integration @multi-node
+  Scenario: Nobody else reads a server's memory, and a library from outside is on record
+    Given a 3-node kiseki cluster whose second node was started with a library from outside
+    Then no other program of their user can read the memory of the servers
+    And the cluster's audit log says once that the second node runs a library from outside
+    And only the second node's metrics show it
 
   # --- Schema versioning (ADR-004) ---
 

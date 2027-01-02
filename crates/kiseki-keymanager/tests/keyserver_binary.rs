@@ -11,6 +11,7 @@
 //!   does not name it a keyserver.
 //! - Restarted on the same data dir, it delivers the same key bytes.
 
+use std::os::unix::fs::MetadataExt as _;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -946,7 +947,8 @@ async fn keyserver_delivers_tenant_keys_to_storage_nodes_only() {
 }
 
 /// A keyserver of which one group has stopped destroys nothing any more and would answer from its
-/// last state. So it ends. It also writes no core file, and says when it has its votes.
+/// last state. So it ends. It also writes no core file, lets nobody else read its memory, and says
+/// when it has its votes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_keyserver_ends_when_one_of_its_groups_has_stopped() {
     use kiseki_keymanager::keyserver_client::ensure_tenant_keys;
@@ -964,6 +966,12 @@ async fn a_keyserver_ends_when_one_of_its_groups_has_stopped() {
         let core = limits.lines().find(|l| l.starts_with("Max core file size"));
         let core: Vec<&str> = core.unwrap().split_whitespace().collect();
         assert_eq!(core[4..6], ["0", "0"], "{core:?}");
+        // Root may read every process.
+        if std::fs::metadata("/proc/self").unwrap().uid() != 0 {
+            let memory = std::fs::File::open(format!("/proc/{}/mem", ks.0.id()));
+            let refused = memory.expect_err("its keys are in there (I-O7)");
+            assert_eq!(refused.kind(), std::io::ErrorKind::PermissionDenied);
+        }
         let deadline = Instant::now() + Duration::from_secs(10);
         while !output_of(&data).contains("has a vote in both key groups") {
             assert!(Instant::now() < deadline, "{}", output_of(&data));

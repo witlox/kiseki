@@ -1190,10 +1190,12 @@ async fn admin_test_control_leader(State(state): State<UiState>) -> impl IntoRes
         }
         None => (None, Vec::new(), false),
     };
+    let audit_voters = state.audit.map(|audit| audit.voters());
     (
         axum::http::StatusCode::OK,
         axum::Json(serde_json::json!({
             "leader_id": leader, "voters": voters, "voters_change": change,
+            "audit_voters": audit_voters,
         })),
     )
 }

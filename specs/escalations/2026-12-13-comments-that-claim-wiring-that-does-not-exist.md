@@ -1,8 +1,9 @@
 # Comments that claim wiring that does not exist
 
-**Status** (2027-01-02): **partly open.** Findings 1 and 4 are met. Left, finding 3:
-`slab_store.rs::delete_owners` has no caller in production, and neither has
-`emit_chunk_and_delta_with_forwarding`.
+**Status** (2027-01-02): **closed.** Findings 1 and 4 were met earlier. The dead functions of
+findings 2 and 3 are removed (Phase 31, step 6): `delete_owners`, and of `log_bridge`
+`emit_chunk_and_delta_with_forwarding` and `emit_chunk_and_delta`, which only tests called.
+`emit_delta` has two callers in its own file and is private now.
 
 **Earlier status** (triaged 2026-12-15 against `specs/theorem.md`, from this file's own text; not re-verified against code): **open** — finding 1 (decrypt cache not wiped after crypto-shred) violates clause (N)'s shred condition, corollary C2; the mechanism is decided by ADR-057 R4 (Accepted) and unbuilt. Findings 2–4 are documentation-level.
 

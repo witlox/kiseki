@@ -38,6 +38,60 @@ pub(crate) fn disable_core_dumps() -> std::io::Result<()> {
     Err(std::io::ErrorKind::Unsupported.into())
 }
 
+/// Whether the kernel would write a core file of this process.
+#[cfg(target_os = "linux")]
+pub(crate) fn dumps_core() -> bool {
+    let mut now = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: a valid `rlimit`, which the kernel only writes.
+    let asked = unsafe { libc::getrlimit(libc::RLIMIT_CORE, std::ptr::from_mut(&mut now)) };
+    asked == 0 && now.rlim_cur != 0
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn dumps_core() -> bool {
+    false
+}
+
+/// Whether other programs of this process's user may attach to it and read its memory.
+#[cfg(target_os = "linux")]
+pub(crate) fn set_readable(readable: bool) -> std::io::Result<()> {
+    // SAFETY: takes a number, and reads and writes no memory.
+    if unsafe {
+        libc::prctl(
+            libc::PR_SET_DUMPABLE,
+            libc::c_ulong::from(readable),
+            0,
+            0,
+            0,
+        )
+    } == 0
+    {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn set_readable(_readable: bool) -> std::io::Result<()> {
+    Err(std::io::ErrorKind::Unsupported.into())
+}
+
+/// As [`set_readable`] left it.
+#[cfg(target_os = "linux")]
+pub(crate) fn is_readable() -> bool {
+    // SAFETY: takes no argument, and reads and writes no memory.
+    unsafe { libc::prctl(libc::PR_GET_DUMPABLE, 0, 0, 0, 0) == 1 }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn is_readable() -> bool {
+    false
+}
+
 fn page_size() -> usize {
     static PAGE: OnceLock<usize> = OnceLock::new();
     *PAGE.get_or_init(|| {

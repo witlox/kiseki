@@ -65,7 +65,8 @@ pub(crate) fn now_ms() -> u64 {
 ///
 /// `quality` is `Ntp` because that is what every other production site
 /// asserts; nothing here measures it. See the I-T6 escalation.
-pub(crate) fn stamped_now() -> kiseki_common::time::DeltaTimestamp {
+#[must_use]
+pub fn stamped_now() -> kiseki_common::time::DeltaTimestamp {
     let ms = now_ms();
     kiseki_common::time::DeltaTimestamp {
         hlc: kiseki_common::time::HybridLogicalClock {
@@ -114,6 +115,11 @@ pub trait AuditOps {
     /// reads one replica rather than fanning out to every node.
     fn is_replicated(&self) -> bool {
         false
+    }
+
+    /// The nodes that vote on what is recorded. None if there is no group.
+    fn voters(&self) -> Vec<u64> {
+        Vec::new()
     }
 
     /// Query audit events for a tenant or system shard.

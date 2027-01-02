@@ -53,6 +53,7 @@ pub mod native_posix;
 pub mod nfs_integration;
 pub mod nfs_multi_node;
 pub mod once;
+pub mod onlookers;
 pub mod operational;
 pub mod organizations;
 pub mod own_key;

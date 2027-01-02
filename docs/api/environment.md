@@ -210,7 +210,7 @@ where R-3/EC-4+2 replicas + scrub recover per-node loss windows.
 | Variable | Type | Default | Description |
 |---|---|---|---|
 | `KISEKI_COMPOSITION_FLUSH_INTERVAL_MS` | `u64` | (unset = per-write fsync) | When set, composition-store writes commit with fjall `PersistMode::Buffer` and a background task drives a `SyncAll` barrier every N ms. See the note below on what `fsync(2)` does and does not drain. |
-| `KISEKI_CHUNK_FLUSH_INTERVAL_MS` | `u64` | `100` | Block-device fsync cadence. Lower = smaller loss window, more device sync overhead. |
+| `KISEKI_CHUNK_FLUSH_INTERVAL_MS` | `u64` | `100` | Block-device fsync cadence. Lower = smaller loss window, more device sync overhead. 0 counts as 1. |
 
 On the server, these windows are drained early by `gateway.fsync_pending()`.
 An NFS COMMIT, and an NFS WRITE that asks to be stable, call it before they

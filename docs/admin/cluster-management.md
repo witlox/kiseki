@@ -161,8 +161,10 @@ kiseki-admin drain force refuse 118
   each removal ended. "Not finished" means that the writes may be lost and the node
   is not out yet; it is tried again while the approval holds. The trail of the
   tenant whose shard it is says what happened, without the names and the reason.
-- The evicted node keeps its seat in the control plane's own group. Do not take
-  out so many nodes that this group has no majority.
+- The evicted node votes in the control plane and in the audit log until it no
+  longer answers, and a few seconds later not any more. That needs a majority of
+  the nodes that vote now. So of four nodes evict one, wait until it has ended, and
+  only then is the failure of another one survived. No other node takes its place.
 
 ## Key rotation (ADR-007)
 
@@ -254,9 +256,15 @@ Drain it: see [Drain](#drain-adr-035-5). That moves its voter slots and its
 chunks. If the node is dead and another one is missing as well, see
 [Forcing a dead node out](#forcing-a-dead-node-out).
 
-Leave it in `KISEKI_RAFT_PEERS`. The members of the audit log's group are fixed
-at the first start, and a production node whose list differs from them does not
-start.
+It gives up its votes in the control plane and the audit log about 15 seconds after
+it has ended. If you drain several nodes, the next one is evicted after that, and
+only if the voters that answer are a majority without it. A drain that waits for
+this says so in the log of the control plane's leader.
+
+Leave it in `KISEKI_RAFT_PEERS` until its process has ended. Then take it out of
+the list on every node, whenever that suits; until you do, nothing is wrong. Any
+other difference between the list and the nodes that the cluster began with stops a
+production node at its start.
 
 ### Cluster sizing
 

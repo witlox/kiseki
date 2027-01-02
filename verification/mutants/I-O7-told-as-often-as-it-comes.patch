@@ -1,0 +1,11 @@
+--- a/crates/kiseki-crypto/src/onlookers.rs
++++ b/crates/kiseki-crypto/src/onlookers.rs
+@@ -208,7 +208,7 @@
+                 }
+                 None => {}
+                 Some(last) => {
+-                    let over = now.saturating_duration_since(last.told) >= AGAIN_AFTER;
++                    let over = now >= last.told;
+                     if is && !last.there && over {
+                         last.told = now;
+                         news.push(sign);

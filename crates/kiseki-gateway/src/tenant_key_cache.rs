@@ -646,6 +646,12 @@ impl TenantKeyCache {
         Ok(answered.saturating_duration_since(asked))
     }
 
+    /// The tenants whose keys are in memory.
+    #[must_use]
+    pub fn residents(&self) -> Vec<OrgId> {
+        self.lock().keys().copied().collect()
+    }
+
     /// Whether `tenant`'s keys are in memory (tests, I-K15).
     #[must_use]
     pub fn is_resident(&self, tenant: OrgId) -> bool {

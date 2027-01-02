@@ -1,7 +1,7 @@
 --- a/crates/kiseki-raft/src/tend.rs
 +++ b/crates/kiseki-raft/src/tend.rs
-@@ -115,7 +115,7 @@
-     let missing = || seats.difference(&seen.voters);
+@@ -197,7 +197,7 @@
+     };
      let add = missing().find(|n| !seen.learners.contains(n) && seen.answered.contains(n));
      // One whose disk is not known now may have lost it: it would vote as the member it was.
 -    let may_vote = |n: &u64| seen.caught_up.contains(n) && seen.answered.contains(n);

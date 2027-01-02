@@ -22464,7 +22464,32 @@ Four tests were missing. The code was right each time:
 
 **Escalations.** The Status line of 30 files in `specs/escalations/` was brought up to date; 15 of them are closed.
 
-**Without a caller, found on the way:** `check_integrity` and `lock_memory_pages` (`kiseki-server/src/integrity.rs`), `delete_owners` (`kiseki-chunk-cluster/src/slab_store.rs`), `emit_chunk_and_delta_with_forwarding` (`kiseki-composition/src/log_bridge.rs`). None is proven. Each is called or removed in step 6.
+**Without a caller, found on the way:** `check_integrity` and `lock_memory_pages` (`kiseki-server/src/integrity.rs`), `delete_owners` (`kiseki-chunk-cluster/src/slab_store.rs`), `emit_chunk_and_delta_with_forwarding` (`kiseki-composition/src/log_bridge.rs`). None is proven. Each is called or removed in step 6. *Done in step 6.*
+
+**The votes of an evicted node, built (2027-01-02).** *Lemma:* none of the 52; it serves progress (F-O8) and `I-N1`. *Unit or bridge:* none moved. ADR-035, amendment of 2027-01-02.
+- The control plane and the audit log remove an evicted node from their voters once it does not answer. Before, it counted for the majority for ever: of four nodes with one evicted, the next failure stopped both groups, and with them every write.
+- *The escalation's default could not be built:* it wanted another node to take the seat, and there is none. All nodes that a cluster began with are voters already, and production refuses one that is added later.
+- *Not at once,* as first written: an evicted node hands over its last audit records in its last ten seconds, and only a voter may.
+- *Also repaired by it:* a node under production refused to start once the evicted node was taken out of `KISEKI_RAFT_PEERS`.
+
+**Step 6, built (2027-01-02): who reads a server's memory, and what nobody called.** `I-O7` is a policy obligation, no lemma, so no row of the gate moves.
+- *Servers and keyservers let no other program of their own user read their memory* (`kiseki-crypto/src/onlookers.rs`), and look every second whether that still holds: a debugger, core dumps, a memory that is readable again, a library from outside, time in which the process stood still. What they see goes into the log, the audit log and the metric `kiseki_memory_exposed`. Nothing is done by itself. `I-O7` says now what is detected and what is not; its "optional auto-rotate" is gone (analyst default). ADR-018, amendment.
+- *Removed:* `audit.proto`, `composition.proto`, `view.proto` and `TenantKeyService`, which no program ever served; messages that nobody used; `delete_owners`, `emit_chunk_and_delta` and `emit_chunk_and_delta_with_forwarding`.
+- *`KISEKI_CHUNK_FLUSH_INTERVAL_MS=0`* ended the server at its start. It counts as 1 now.
+- *An adversary read step 6 and the votes of an evicted node:* three high findings, six medium, eight low. Built after it:
+  - A debugger stops the watch together with the process, and was never seen. Now the time that is missing is a sign of its own.
+  - A tenant whose key came into memory after the sign was never told. Each tenant is told now of what is still there.
+  - After an eviction, a node that got a new disk refused to start under `production`, as the audit group no longer had the evicted voter. The check leaves evicted nodes out.
+  - One question without an answer cost an evicted node its seat while it handed over its last audit records. It has to be silent for 15 seconds; one that is started again and again keeps the seat for a minute.
+  - No node is evicted while one evicted before has its seat, or while the voters that answer are no majority without it: two at once could have closed the control plane and the audit log for good.
+  - The memory is closed in the first line of `main`, and the install makes the two programs unreadable for their user. A record says when a thing was seen, and not when it was written.
+- *Left from it (low):* a leader that has just begun can give an evicted node its vote back for a moment, and takes it again; an older storage node refuses a keyserver's record of an onlooker until it is upgraded; a client's memory is not watched.
+- *Settings:* a node id, address or list of peers that cannot be read stops the node (a misspelt `KISEKI_NODE_ID` made a cluster of its own). `KISEKI_ADMIN_AUTH_DISABLED=true` is refused under `production`. `KISEKI_COMPOSITION_FLUSH_INTERVAL_MS=0` counts as 1; it had ended the task that syncs the store. `/tmp` and `/var/tmp` are never chosen as a disk for metadata or small files without a tag: systemd empties them for a service with `PrivateTmp`. All four were found by who rewrote the docs. A malformed entry in the other lists of nodes (`KISEKI_MGMT_PEERS`, `KISEKI_FABRIC_PEERS`, `KISEKI_DS_PEERS`) stopped the node already, and no test held that.
+- *Planted bugs (2027-01-02):* 53, each caught by the test that is meant for it; four of them on servers that run (`I-N6`, `I-WA8-slot-never-set`, `I-O7-memory-stays-open`, `I-O7-not-recorded`). One survived at first and showed the missing test for the other lists.
+- *Followed as written (2027-01-02):* the pages that install three keyservers and three storage nodes, make a tenant and mount its bucket, on one machine in a name space of its own, with the addresses of the examples and debug builds. Not run: the systemd units, separate disks, containers.
+
+- *The end-to-end suite failed once (run 53254757562), and the test was at fault.* `test_leader_failover` looks for a delta in the log of the node that came back. A delta leaves every log once all nodes have worked it off (`I-L4`, a round each 5 s), and a round came first. Seen again on one machine: the old test fails with a round each 0.3 s and passes with no rounds. The test now asks that the node has come as far as the delta, that it lacks nothing that the leader has, and that it serves both objects.
+- *The defaults of `LogOps::append_chunk_and_delta` and its sibling drop the list of new chunks.* A log that forgets to override one of them loses it without a word; the test log of `log_bridge.rs` did. No log in a program does. To do after this step: no default.
 
 **Found on the way, and added to the work:**
 - *A directory's NFSv4 `change` attribute never changes* (`nfs_ops.rs::directory_attrs`; #556). A kernel client goes by it, and so can show an old listing for as long as it likes. Step 1b, a bug.
@@ -22498,3 +22523,4 @@ Four tests were missing. The code was right each time:
   - *No bucket's name in the trail* (`I-L7`): an access request and a hold keep the id of the namespace, also when they are asked for with its name.
   - Each tag that can be given is tested from its number to the retention that it implies (`I-K5`). An approval is looked at again right before the list is read. The id of a hold has 128 bytes at most, and the name of an organization nothing that cannot be seen. A hold by the HIPAA tag is described as it is: six years from the end of each object.
   - *Left, in the backlog:* a storage node may pass on an admin's approval, and is believed (D26c: nodes are within the boundary of trust); nothing stops one `create-org` in a cluster that is upgraded by half.
+  - *Planted bugs (2027-01-02):* 28, each caught by the test that is meant for it. One survived at first: no quick test held that `access request` asks to read only.

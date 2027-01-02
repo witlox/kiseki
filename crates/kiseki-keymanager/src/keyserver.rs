@@ -24,10 +24,11 @@
 //! | `KISEKI_KEYSERVER_AUDIT_CA_PATH`, `…_CERT_PATH`, `…_KEY_PATH` | TLS material for those connections if the storage cluster has another CA; all three or none |
 //! | `KISEKI_SPIFFE_SOCKET` | Optional node-identity source, as on storage nodes |
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Instant;
 
 use kiseki_proto::v1::key_manager_service_server::KeyManagerServiceServer;
 use kiseki_proto::v1::tenant_key_store_service_server::TenantKeyStoreServiceServer;
@@ -37,13 +38,17 @@ use tonic::transport::Server;
 
 use crate::destruction;
 use crate::grpc::KeyManagerGrpc;
-use crate::key_audit::{ForwardedKeyAudit, KeyAudit, LogOnlyKeyAudit};
+use crate::key_audit::{
+    now_ms, ForwardedKeyAudit, KeyAudit, KeyEventKind, KeyRecord, LogOnlyKeyAudit,
+};
 use crate::keyserver_client::KeyserverClientConfig;
 use crate::node_identity::{select_node_identity, NodeIdentityInputs};
 use crate::raft::openraft_store::GroupKind;
 use crate::raft::{KeyGroupStorage, KeyGroupTls, OpenRaftKeyStore};
 use crate::tenant_grpc::TenantKeyStoreGrpc;
 use crate::tenant_keys::TenantKeyGroup;
+use kiseki_common::profile::Profile;
+use kiseki_crypto::onlookers::{watch, Sign, Told};
 
 /// Default `KeyManagerService` listener.
 pub const DEFAULT_GRPC_ADDR: &str = "0.0.0.0:9400";
@@ -491,6 +496,7 @@ pub async fn run(
         .await
         .map_err(|e| KeyserverError::Serve(format!("bind {}: {e}", config.grpc_addr)))?;
     let audit = key_audit(&config);
+    let onlookers = tells_of_onlookers(Arc::clone(&audit), config.profile);
     let retention = crate::retention::asks(config.audit.clone());
     // Only under the test and dev profiles the quiet days can be fewer, and then so is this.
     let knows_after = destruction::KNOWS_AFTER.min(config.retired_keep);
@@ -522,6 +528,7 @@ pub async fn run(
         why = store.has_ended() => Err(KeyserverError::Ended("system", why)),
         why = tenants.has_ended() => Err(KeyserverError::Ended("tenant", why)),
         never = tells_of_its_votes(&store, &tenants) => match never {},
+        never = onlookers => match never {},
     };
 
     if let Some(h) = raft_listener {
@@ -534,6 +541,52 @@ pub async fn run(
         tenants.shutdown().await;
     }
     result
+}
+
+/// I-O7, ADR-018: says in the log and in the cluster's audit log when somebody may get at the keys
+/// in this process's memory. It goes on serving. Under the `dev` profile a debugger is welcome.
+async fn tells_of_onlookers(
+    audit: Arc<dyn KeyAudit>,
+    profile: Profile,
+) -> std::convert::Infallible {
+    let (seen, looks) = tokio::sync::mpsc::unbounded_channel();
+    if profile != Profile::Dev {
+        if let Err(e) = watch(move |now, there| seen.send((now, there)).is_ok()) {
+            tracing::error!(error = %e, "keyserver: nobody watches who reads its memory (I-O7)");
+        }
+    }
+    tells_of(looks, audit.as_ref()).await;
+    // Nobody watches: a debugger is welcome, or there is no thread for it.
+    std::future::pending().await
+}
+
+/// Until there are no more `looks`.
+async fn tells_of(
+    mut looks: tokio::sync::mpsc::UnboundedReceiver<(Instant, BTreeSet<Sign>)>,
+    audit: &dyn KeyAudit,
+) {
+    let (mut told, mut owed) = (Told::default(), std::collections::BTreeMap::new());
+    while let Some((now, there)) = looks.recv().await {
+        for sign in told.news(now, &there) {
+            tracing::error!(sign = sign.label(), "keyserver: {} (I-O7)", sign.text());
+            owed.insert(sign, now_ms());
+        }
+        // What cannot be recorded now is tried again at the next look.
+        while let Some((sign, at_ms)) = owed.first_key_value().map(|(s, at)| (*s, *at)) {
+            let record = KeyRecord {
+                at_ms,
+                kind: KeyEventKind::Exposed,
+                tenant: None,
+                actor: "keyserver".into(),
+                description: kiseki_audit::audit_text!["a keyserver: ", sign.text(), " (I-O7)"],
+            };
+            if let Err(e) = audit.commit(&record).await {
+                tracing::error!(error = %e, "keyserver: I-O7: not in the audit log yet");
+                break;
+            }
+            owed.remove(&sign);
+        }
+    }
 }
 
 /// Logs whenever it changes whether this member counts for what the groups commit. One whose data
@@ -581,6 +634,48 @@ mod tests {
         ("KISEKI_CERT_PATH", "/etc/kiseki/ks.pem"),
         ("KISEKI_KEY_PATH", "/etc/kiseki/ks.key"),
     ];
+
+    /// Refuses the first record.
+    #[derive(Default)]
+    struct Recorder {
+        asked: std::sync::atomic::AtomicU32,
+        kept: std::sync::Mutex<Vec<KeyRecord>>,
+    }
+
+    #[tonic::async_trait]
+    impl KeyAudit for Recorder {
+        async fn commit(&self, record: &KeyRecord) -> Result<(), String> {
+            let before = self.asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if before == 0 {
+                return Err("no quorum".into());
+            }
+            self.kept.lock().unwrap().push(record.clone());
+            Ok(())
+        }
+    }
+
+    /// I-O7: who may have read the keys is on record, with the time at which it was seen, also if
+    /// the audit log did not take it at first and the sign is gone by then.
+    #[tokio::test]
+    async fn a_sign_of_an_onlooker_is_recorded_once() {
+        let (seen, looks) = tokio::sync::mpsc::unbounded_channel();
+        let held = BTreeSet::from([Sign::StoodStill]);
+        for there in [held.clone(), BTreeSet::new(), held, BTreeSet::new()] {
+            seen.send((Instant::now(), there)).unwrap();
+        }
+        drop(seen);
+        let (audit, before) = (Recorder::default(), now_ms());
+        tells_of(looks, &audit).await;
+        let kept = audit.kept.lock().unwrap();
+        assert_eq!(kept.len(), 1, "{kept:?}");
+        assert_eq!(kept[0].kind, KeyEventKind::Exposed);
+        assert!(kept[0].at_ms >= before && kept[0].at_ms <= now_ms());
+        let said = kept[0].description.as_str();
+        assert!(
+            said.starts_with("a keyserver: the process did not run"),
+            "{said}"
+        );
+    }
 
     #[test]
     fn parses_a_three_member_config() {

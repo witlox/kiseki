@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/runtime.rs
++++ b/crates/kiseki-server/src/runtime.rs
+@@ -376,7 +376,7 @@
+ 
+ /// The admin pages and routes show data of the whole cluster.
+ fn open_admin_verdict(production: bool, open: bool) -> Result<(), String> {
+-    if production && open {
++    if production && open && false {
+         return Err(
+             "KISEKI_ADMIN_AUTH_DISABLED=true is refused under the production profile: everybody \
+              who reaches the metrics port could use the admin routes. Set KISEKI_ADMIN_TOKEN"

@@ -483,8 +483,8 @@ there at that time.
 other events; the system's own pipeline is not built.)
 
 - *The receiver fetches.* No node connects to an address that a tenant gave: it would let a tenant make the servers speak
-  to anything that they can reach, and need the tenant's secrets on every node. `AuditExportService` in `audit.proto` is
-  not used: its events have no place for what a record of an operation says.
+  to anything that they can reach, and need the tenant's secrets on every node. The old service for it had no place for
+  what a record of an operation says; nobody served it, and it is removed (2027-01-02).
 - *Who it is.* Whoever holds the tenant's certificate for it, with `OU=audit-receiver` (`I-Auth6`; the owner's decision, 2027-01-01, G75). It
   can fetch, confirm, and see how far the pipeline is, and nothing else: no data, no giving up of a segment, no switch. It has a name, by which the
   pipeline says who confirmed last. A certificate that has the OU of an admin too is neither. One whose OU is written in other letters, or cannot be read, has no rights at
