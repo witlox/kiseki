@@ -4,18 +4,24 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use kiseki_common::ids::OrgId;
 use kiseki_common::tenancy::KeyEpoch;
+use kiseki_crypto::aead::Aead;
 use kiseki_keymanager::epoch::KeyManagerOps;
-use kiseki_keymanager::node_identity::TestIdentitySource;
+use kiseki_keymanager::node_identity::{derive_at_rest_key, TestIdentitySource};
 use kiseki_keymanager::retirement::Retirement;
-use kiseki_keymanager::tenant_keys::TenantKeyGroup;
+use kiseki_keymanager::tenant_keys::{TenantKeyGroup, TenantKeys};
 use kiseki_keymanager::{KeyGroupStorage, KeyManagerError, OpenRaftKeyStore};
+use kiseki_raft::{FjallLogStore, RecordSealer};
 
 mod common;
 use common::{member_tls, test_ca};
+
+/// Long, as these tests sync a lot: on a disk that is full of work one of them took 21 s, and not 0.6 s.
+const LIMIT: Duration = Duration::from_secs(60);
 
 fn tenant(n: u128) -> OrgId {
     OrgId(uuid::Uuid::from_u128(n))
@@ -30,8 +36,8 @@ async fn alone(dir: &Path) -> Result<TenantKeyGroup, KeyManagerError> {
     };
     let nobody = BTreeMap::new();
     let start = TenantKeyGroup::start(1, &nobody, Some(storage), None, None);
-    let started = tokio::time::timeout(Duration::from_secs(20), start).await;
-    started.expect("it neither started nor refused within 20s")
+    let started = tokio::time::timeout(LIMIT, start).await;
+    started.expect("it neither started nor refused in time")
 }
 
 fn copy(from: &Path, to: &Path) {
@@ -63,6 +69,68 @@ fn slot_files(dir: &Path) -> Vec<PathBuf> {
     files.map(|file| file.unwrap().path()).collect()
 }
 
+/// What is sealed with the identity of a keyserver alone, as it is read.
+struct Opened {
+    key: zeroize::Zeroizing<[u8; 32]>,
+    records: Mutex<Vec<Vec<u8>>>,
+}
+
+impl RecordSealer for Opened {
+    fn seal(&self, _: &[u8], _: &[u8]) -> std::io::Result<Vec<u8>> {
+        unreachable!("nothing is written here")
+    }
+
+    fn open(&self, aad: &[u8], sealed: &[u8]) -> std::io::Result<Vec<u8>> {
+        let (nonce, text) = sealed.split_first_chunk().unwrap();
+        let record = Aead::new().open(&self.key, nonce, text, aad).unwrap();
+        self.records.lock().unwrap().push(record);
+        Err(std::io::Error::other("it is only looked at"))
+    }
+}
+
+fn has(text: &[u8], what: &[u8]) -> bool {
+    text.windows(what.len()).any(|part| part == what)
+}
+
+/// Whoever has the files of member `id` in `dir` and its identity finds none of `keks`, which are
+/// all that `of` ever had. Its slot is erased, and nothing is there that does not need it.
+fn assert_none_left(dir: &Path, id: u64, of: OrgId, keks: &[[u8; 32]]) {
+    let identity = TestIdentitySource::new(vec![5u8; 32]);
+    let salt = [
+        b"kiseki-keyserver/tenant-raft-log/v2/",
+        &id.to_be_bytes()[..],
+    ]
+    .concat();
+    let opened = Arc::new(Opened {
+        key: derive_at_rest_key(&identity, &salt).unwrap(),
+        records: Mutex::default(),
+    });
+    // Of a copy: a member that has just ended may still hold its own.
+    let copied = tempfile::tempdir().unwrap();
+    copy(dir, copied.path());
+    let log = FjallLogStore::open(&copied.path().join("raft").join("tenantkeys")).unwrap();
+    let log = log.with_sealer(Arc::clone(&opened) as Arc<dyn RecordSealer>);
+    for index in 0..200 {
+        let _ = log.get::<()>(index);
+    }
+    let records = opened.records.lock().unwrap();
+    let of_the_tenant = records.iter().filter(|r| has(r, of.0.as_bytes()));
+    // Each epoch came with an entry.
+    assert!(of_the_tenant.count() >= keks.len(), "the log is not read");
+    for (epoch, kek) in (1..).zip(keks) {
+        let found = records.iter().any(|record| has(record, kek));
+        assert!(!found, "the key of epoch {epoch} is in the log");
+    }
+    let slots = slot_files(dir);
+    let erased = |slot: &PathBuf| std::fs::read(slot).unwrap()[8] == 2;
+    assert_eq!(slots.iter().filter(|slot| erased(slot)).count(), 1);
+}
+
+async fn keks(group: &TenantKeyGroup, of: OrgId) -> Vec<[u8; 32]> {
+    let keys = group.fetch(of).await.unwrap();
+    keys.keks().map(|(_, kek)| *kek).collect()
+}
+
 /// Whoever gets the disk and the keyserver's identity after a shred finds no key of the tenant,
 /// even in an earlier state of the log: what the store wrote once it can still have somewhere.
 #[tokio::test]
@@ -72,6 +140,9 @@ async fn after_a_shred_an_old_log_opens_no_key_of_the_tenant() {
     let group = alone(dir.path()).await.unwrap();
     group.ensure(gone).await.unwrap();
     group.rotate_kek(gone).await.unwrap();
+    group.rotate_kek(gone).await.unwrap();
+    let all = keks(&group, gone).await;
+    assert_eq!(all.len(), 3);
     let kept = *group.ensure(stays).await.unwrap().current_kek();
     group.shutdown().await;
     copy(dir.path(), old.path());
@@ -93,6 +164,7 @@ async fn after_a_shred_an_old_log_opens_no_key_of_the_tenant() {
         assert!(matches!(shredded, Err(KeyManagerError::TenantShredded)));
         assert_eq!(*group.fetch(stays).await.unwrap().current_kek(), kept);
         group.shutdown().await;
+        assert_none_left(dir, 1, gone, &all);
     }
 }
 
@@ -157,8 +229,8 @@ async fn a_member_that_was_away_erases_when_it_is_back() {
                 identity: &identity,
             };
             let start = TenantKeyGroup::start(id, &peers, Some(storage), Some(tls), None);
-            let started = tokio::time::timeout(Duration::from_secs(20), start).await;
-            started.expect("no group within 20s").unwrap()
+            let started = tokio::time::timeout(LIMIT, start).await;
+            started.expect("no group in time").unwrap()
         }
     };
     let erased = |id: usize| {
@@ -167,17 +239,26 @@ async fn a_member_that_was_away_erases_when_it_is_back() {
         slots.filter(|mark| *mark == 2).count()
     };
     let (a, b, c) = tokio::join!(start(1), start(2), start(3));
+    let mut all = Vec::new();
     let wait = Duration::from_millis(50);
-    tokio::time::timeout(Duration::from_secs(20), async {
+    tokio::time::timeout(LIMIT, async {
         while a.ensure(tenant(1)).await.is_err()
             && b.ensure(tenant(1)).await.is_err()
             && c.ensure(tenant(1)).await.is_err()
         {
             tokio::time::sleep(wait).await;
         }
-        while c.fetch(tenant(1)).await.is_err() {
+        while a.rotate_kek(tenant(1)).await.is_err()
+            && b.rotate_kek(tenant(1)).await.is_err()
+            && c.rotate_kek(tenant(1)).await.is_err()
+        {
             tokio::time::sleep(wait).await;
         }
+        let has_both = |keys: Result<TenantKeys, _>| keys.is_ok_and(|k| k.current_epoch() == 2);
+        while !has_both(c.fetch(tenant(1)).await) {
+            tokio::time::sleep(wait).await;
+        }
+        all = keks(&c, tenant(1)).await;
         c.shutdown().await;
         while a.shred(tenant(1)).await.is_err() && b.shred(tenant(1)).await.is_err() {
             tokio::time::sleep(wait).await;
@@ -190,19 +271,22 @@ async fn a_member_that_was_away_erases_when_it_is_back() {
         assert_eq!(erased(3), 0);
     })
     .await
-    .expect("no shred within 20s");
+    .expect("no shred in time");
     let c = start(3).await;
-    tokio::time::timeout(Duration::from_secs(20), async {
+    tokio::time::timeout(LIMIT, async {
         while erased(3) == 0 {
             tokio::time::sleep(wait).await;
         }
     })
     .await
-    .expect("the member that was away did not erase within 20s");
+    .expect("the member that was away did not erase in time");
     let shredded = c.fetch(tenant(1)).await;
     assert!(matches!(shredded, Err(KeyManagerError::TenantShredded)));
     for group in [a, b, c] {
         group.shutdown().await;
+    }
+    for (id, dir) in (1..).zip(&dirs) {
+        assert_none_left(dir.path(), id, tenant(1), &all);
     }
 }
 
@@ -318,9 +402,9 @@ async fn a_shred_that_the_disk_does_not_take_is_not_answered_as_done() {
     let kept = std::fs::read(&slot).unwrap();
     std::fs::remove_file(&slot).unwrap();
     std::fs::create_dir(&slot).unwrap();
-    let shred = tokio::time::timeout(Duration::from_secs(20), group.shred(tenant(1)));
-    assert!(shred.await.expect("no answer within 20s").is_err());
-    let ended = tokio::time::timeout(Duration::from_secs(20), group.has_ended());
+    let shred = tokio::time::timeout(LIMIT, group.shred(tenant(1)));
+    assert!(shred.await.expect("no answer in time").is_err());
+    let ended = tokio::time::timeout(LIMIT, group.has_ended());
     assert_ne!(ended.await.expect("it goes on"), "");
     group.shutdown().await;
 

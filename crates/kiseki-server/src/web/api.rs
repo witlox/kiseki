@@ -767,6 +767,14 @@ fn find_composition(
         .ok())
 }
 
+/// Under which of the tenant's keys each chunk's secret is. `None`: it has none.
+fn tenant_key_epochs(chunks: &[kiseki_common::ids::ChunkRef]) -> Vec<Option<u64>> {
+    let epoch = |r: &kiseki_common::ids::ChunkRef| {
+        kiseki_crypto::object_key::wrapped_secret_epoch(&r.wrapped_secret).ok()
+    };
+    chunks.iter().map(|r| epoch(r).map(|e| e.0)).collect()
+}
+
 fn composition_row(
     state: &UiState,
     comp: &kiseki_composition::composition::Composition,
@@ -781,6 +789,7 @@ fn composition_row(
         "version": comp.version,
         "has_inline_data": comp.has_inline_data,
         "chunk_ids": comp.chunks.iter().map(|r| hex_chunk_id(&r.chunk_id)).collect::<Vec<_>>(),
+        "tenant_key_epochs": tenant_key_epochs(&comp.chunks),
     })
 }
 
@@ -1664,6 +1673,20 @@ mod admin_inspect_composition_tests {
             drain: None,
             auth: AuthConfig::default(),
         }
+    }
+
+    #[test]
+    fn each_chunk_is_shown_with_the_epoch_of_the_tenants_key() {
+        use kiseki_common::ids::ChunkRef;
+        use kiseki_crypto::object_key::{wrap_object_secret, ObjectSecret};
+        let id = ChunkId([7; 32]);
+        let epoch = kiseki_common::tenancy::KeyEpoch(3);
+        let kek = kiseki_crypto::keys::TenantKek::new([1; 32], epoch);
+        let secret = ObjectSecret::random().unwrap();
+        let aead = kiseki_crypto::aead::Aead::new();
+        let wrapped = wrap_object_secret(&aead, &kek, &id.0, &secret).unwrap();
+        let chunks = [ChunkRef::new(id, wrapped), ChunkRef::without_secret(id)];
+        assert_eq!(tenant_key_epochs(&chunks), [Some(3), None]);
     }
 
     #[tokio::test]

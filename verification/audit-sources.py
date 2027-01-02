@@ -105,6 +105,10 @@ ACCEPTED: dict[str, dict[str, int]] = {
         "Typed(reason)": 1,
         "Typed(&proposed.reason)": 1,
     },
+    "crates/kiseki-keymanager/src/tenant_grpc/rotation.rs": {
+        # Why a tenant's key is rotated, in that tenant's trail.
+        "Typed(reason)": 1,
+    },
     "crates/kiseki-server/src/audit_forward.rs": {
         "of_record(req.actor)": 1,
         "of_record(req.description)": 1,

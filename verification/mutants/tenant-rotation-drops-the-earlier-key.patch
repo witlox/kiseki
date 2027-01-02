@@ -1,0 +1,10 @@
+--- a/crates/kiseki-keymanager/src/raft/state_machine.rs
++++ b/crates/kiseki-keymanager/src/raft/state_machine.rs
+@@ -176,6 +176,7 @@
+                 if next <= current || *epoch != next {
+                     return KeyResponse::RotationRefused { current };
+                 }
++                entry.keks.clear();
+                 entry.keks.push((*epoch, locked(kek)));
+                 entry.wrapped_root.clone_from(wrapped_root);
+                 KeyResponse::Epoch(*epoch)

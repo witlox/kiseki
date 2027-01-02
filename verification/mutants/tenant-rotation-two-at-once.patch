@@ -1,0 +1,11 @@
+--- a/crates/kiseki-keymanager/src/tenant_grpc/rotation.rs
++++ b/crates/kiseki-keymanager/src/tenant_grpc/rotation.rs
+@@ -92,7 +92,7 @@
+             return Err(crate::grpc::not_leader());
+         }
+         // Whoever asks, and not in the way of a shred.
+-        let slot = self.in_flight.enter(format!("rotation/{}", tenant.0));
++        let slot = self.in_flight.enter(format!("rotation/{}/{}", tenant.0, uuid::Uuid::new_v4()));
+         let slot = slot.map_err(|_| to_status(&KeyManagerError::RotationInProgress))?;
+         let may = self.group.may_rotate(tenant).await;
+         may.map_err(|e| not_begun(&e))?;

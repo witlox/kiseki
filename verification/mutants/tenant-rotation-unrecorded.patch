@@ -1,0 +1,11 @@
+--- a/crates/kiseki-keymanager/src/tenant_grpc/rotation.rs
++++ b/crates/kiseki-keymanager/src/tenant_grpc/rotation.rs
+@@ -116,7 +116,7 @@
+             rotated.map_err(|e| to_status(&e))
+         };
+         let applied = |epoch: &u64| audit_text!["applied, epoch ", *epoch];
+-        let new_epoch = audited(self.audit.clone(), action, rotate, applied).await?;
++        let new_epoch = rotate().await?;
+         Ok(pb::RotateTenantKeyResponse { new_epoch })
+     }
+ 

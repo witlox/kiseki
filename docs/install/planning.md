@@ -139,7 +139,7 @@ Know this before you plan around it:
 |---|---|
 | Backup and restore | No program copies the data elsewhere. See [Backup](../operate/backup.md). |
 | Adding a node to a production cluster | Begin with as many as you will need. |
-| Renewing a tenant's key | Only a key that is at the tenant's own provider can be changed. See [Keys](../secure/keys.md#rotation-of-a-tenants-key). |
+| Sealing older data again under a new key of its tenant | A tenant's key can be rotated, and what was stored before stays under the earlier one. See [Keys](../secure/keys.md#rotation-of-a-tenants-key). |
 | A second site, or federation between clusters | One cluster is one site. |
 | RDMA (InfiniBand, RoCE, Slingshot) | There is code for it, and no program that is shipped uses it. All traffic is TCP. |
 | GPU-direct reads | Data goes through the client's memory. |

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-keymanager/src/tenant_keys.rs
++++ b/crates/kiseki-keymanager/src/tenant_keys.rs
+@@ -45,7 +45,7 @@
+ /// A node fetches all KEKs of a tenant each time, and every member keeps them for good. A tenant's
+ /// admin may rotate, so this is what one tenant can cost the others. At one rotation a week it
+ /// lasts for 19 years.
+-const MOST_KEKS: u64 = 1000;
++const MOST_KEKS: u64 = 100_000;
+ 
+ /// Its key opens the audit log's segments of every tenant, and no tenant could ask for it
+ /// to be destroyed.

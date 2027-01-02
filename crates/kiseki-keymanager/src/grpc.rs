@@ -345,6 +345,7 @@ fn to_status(e: &KeyManagerError) -> Status {
         | KeyManagerError::TenantShredded
         | KeyManagerError::ShredRefused(_)
         | KeyManagerError::RetirementRefused(_)
+        | KeyManagerError::RotationRefused(_)
         | KeyManagerError::OwnKeyRefused(_) => Status::failed_precondition(e.to_string()),
     }
 }

@@ -22519,6 +22519,23 @@ Four tests were missing. The code was right each time:
 
 1. *Adding a node to a production cluster.* The owner asked why it is not possible, and what happens if one has to grow. Built before the release: the join of ADR-035. Design first (architect), adversary, then code.
 2. *Rotating a tenant's key:* "wire up the rotate".
+   *Built (2027-01-02).* *Lemmas:* `I-K6` and `I-A7`, verdicts unchanged. *Unit or bridge:* none moved; the verified `next_rotated_epoch` in the key group's state machine now runs for an operator too.
+   - *New:* `RotateTenantKey` and `GetTenantKeyEpochs` on the keyserver; `kiseki-admin keys rotate-tenant <tenant-id> --reason TEXT` and `keys status --tenant <tenant-id>`. Only the tenant's own admin may, as api-contracts has it (`I-T4`); a cluster admin is refused. Recorded first, in the tenant's own trail.
+   - *Refused:* for the cluster's own tenant (audit log), a shredded tenant, one without a key, a second one at the same time, a follower, without a record, without a reason, after 24 in a day (counted in the leader's memory), and after 1000 keys.
+   - *What it protects* is what is stored later. New object secrets are wrapped under the new KEK, by each node within `KISEKI_TENANT_KEY_TTL_SECS`. The earlier KEKs are kept, and who has one, with the system key and the disks, opens all from before. The tenant's root does not change, and with it names, dedup and credentials. The command, the docs and ADR-003 say so.
+   - *Not built, a future feature by the owner's decision of 2027-01-02 (GH #718; the release does not wait for it):* to re-wrap older secrets, and to erase one KEK. F-K3 in `specs/failure-modes.md` still promises it, and says that it is not built. The first needs changes through the logs of the shards (objects, kept versions, snapshots, uploads), the second a slot per epoch on the keyservers. Retiring and destroying the system key shuts out who has both old keys, as the chunks are sealed again under a new one.
+   - *The gate `absent-producers`* had a row for this rotation. It is gone.
+   - *The Python stubs* for `key.proto` and `log.proto` were older than the protos and are made again.
+   - *Review (2027-01-02, read only): no hole in shred or delivery.* Repaired:
+     - *No test held that a rotated key leaves the log with a shred.* Now the files of a keyserver are read with its own identity, as a thief would, and hold no key of any epoch; also those of a member that was away.
+     - *One stolen certificate could use up the 1000 keys at once.* 24 a day now.
+     - *A cluster admin could rotate.* It is refused, as the spec has it.
+     - Key commands are wiped from memory when they are dropped. The answer that carries the keys to a node is not: gRPC and TLS copy it into buffers of their own.
+     - The tests of erased keys wait 60 s and not 20 s: on a full disk one took 21 s.
+   - *The admin's CN is in the record,* as in those of shreds, rights and access keys. The owner's "on admins, only ids, no names" (2026-12-31) is about the names of objects.
+   - *Planted bugs (2027-01-02):* 13, `verification/mutants/tenant-rotation-*.patch`, each caught by the test that is meant for it; the one of a node that goes on with the oldest key by the scenario.
+   - *Shown on real servers:* three nodes and a keyserver over mTLS: the same content is the same chunk after the rotation, an upload that began before it ends with a part under each key, all is read on every node, also after all nodes start again, and a shred takes both epochs.
+   - *Not run:* the rotation of a tenant with a key at its own provider, on real servers.
 3. *C and Python libraries:* "wire up python and c libs".
 4. *Backup:* "a future feature, file it as such": GH #715. The release does not wait for it.
 6. *Three nodes per shard, and no more (D28g, stage 2).* The owner, 2027-01-02: "Every node holds the names and the small files of the whole cluster?? that is wrong". It is: ADR-026 says 3 of N, and the owner confirmed it on 2026-12-18 in two stages. Stage 2 ("later") was in no list of open work. It comes before the release, and is designed together with item 1: without it a new node gives no room for names or small files.

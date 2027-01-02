@@ -74,6 +74,7 @@ pub mod smoke;
 pub mod split;
 pub mod staging;
 pub mod telemetry;
+pub mod tenant_rotation;
 pub mod view;
 pub mod votes;
 pub mod web_page;

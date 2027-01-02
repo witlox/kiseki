@@ -1,0 +1,11 @@
+--- a/crates/kiseki-keymanager/src/tenant_grpc/rotation.rs
++++ b/crates/kiseki-keymanager/src/tenant_grpc/rotation.rs
+@@ -95,7 +95,7 @@
+         let slot = self.in_flight.enter(format!("rotation/{}", tenant.0));
+         let slot = slot.map_err(|_| to_status(&KeyManagerError::RotationInProgress))?;
+         let may = self.group.may_rotate(tenant).await;
+-        may.map_err(|e| not_begun(&e))?;
++        drop(may);
+         if self.rotations.in_the_last_day(tenant, Instant::now()) >= A_DAY {
+             return Err(Status::resource_exhausted(format!(
+                 "a tenant's key can be rotated {A_DAY} times in a day: try again later"
