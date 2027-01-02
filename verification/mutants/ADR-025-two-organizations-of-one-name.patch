@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/organizations.rs
++++ b/crates/kiseki-server/src/cluster_control/organizations.rs
+@@ -75,7 +75,7 @@
+             Some(_) => return refused("the tenant has another name already".into()),
+             None => {}
+         }
+-        if self.organizations.values().any(|there| there.name == *name) {
++        if false && self.organizations.values().any(|there| there.name == *name) {
+             return ControlResponse::OrganizationExists;
+         }
+         if self.organizations.len() >= MAX_ORGANIZATIONS {

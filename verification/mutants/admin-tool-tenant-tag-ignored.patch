@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/bin/admin/tenant.rs
++++ b/crates/kiseki-server/src/bin/admin/tenant.rs
+@@ -83,7 +83,7 @@
+         let word = rest[i].as_str();
+         if word == "--tag" {
+             let tag = super::flag_value(rest, &mut i)?;
+-            tags.push(tag_of(&tag).ok_or_else(|| format!("`{tag}` is no tag; {TAKES}"))?);
++            let _: Tag = (tag_of(&tag).ok_or_else(|| format!("`{tag}` is no tag; {TAKES}"))?);
+         } else if word == "--access-request" {
+             if approval.is_some() {
+                 return Err("--access-request is there twice".into());

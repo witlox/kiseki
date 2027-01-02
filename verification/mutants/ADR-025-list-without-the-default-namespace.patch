@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/organizations.rs
++++ b/crates/kiseki-server/src/cluster_control/organizations.rs
+@@ -133,7 +133,7 @@
+         });
+         let mut all: Vec<_> = made.collect();
+         // It has no map, and one shard.
+-        if tenant == BOOTSTRAP_NAMESPACE.1 {
++        if false && tenant == BOOTSTRAP_NAMESPACE.1 {
+             all.push(Listed {
+                 id: bootstrap_namespace(),
+                 shards: 1,

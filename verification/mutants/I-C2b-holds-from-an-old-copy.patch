@@ -1,0 +1,10 @@
+--- a/crates/kiseki-server/src/cluster_control/hold_registry.rs
++++ b/crates/kiseki-server/src/cluster_control/hold_registry.rs
+@@ -462,7 +462,6 @@
+     }
+ 
+     async fn holds(&self) -> Result<Vec<KnownHold>, Status> {
+-        self.caught_up().await?;
+         Ok(self.store.state().known_holds().await)
+     }
+ 

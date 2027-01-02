@@ -1,0 +1,10 @@
+--- a/crates/kiseki-control/src/grpc/organizations.rs
++++ b/crates/kiseki-control/src/grpc/organizations.rs
+@@ -109,7 +109,6 @@
+         &self,
+         request: Request<pb::CreateOrganizationRequest>,
+     ) -> Result<Response<pb::CreateOrganizationResponse>, Status> {
+-        require_admin(&request)?;
+         let actor = control_actor(&request);
+         let (name, tags) = asked(request.into_inner())?;
+         let recorder = Arc::clone(self.require_audit("CreateOrganization")?);

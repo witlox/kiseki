@@ -1,0 +1,14 @@
+--- a/crates/kiseki-server/src/storage_admin.rs
++++ b/crates/kiseki-server/src/storage_admin.rs
+@@ -2807,10 +2807,10 @@
+         | C::ProposeForcedRemoval { .. }
+         | C::AnswerForcedRemoval { .. }
+         // So is the name of a tenant, with its tags (ADR-025).
+-        | C::CreateOrganization { .. }
+         // Tags and read bounds are set at the leader, by an admin.
+         | C::RecordTenantTags { .. }
+         | C::SetReadStaleness { .. } => false,
++        C::CreateOrganization { .. } => true,
+     }
+ }
+ 

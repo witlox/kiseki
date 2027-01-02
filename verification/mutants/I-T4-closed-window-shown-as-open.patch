@@ -1,0 +1,11 @@
+--- a/crates/kiseki-control/src/iam.rs
++++ b/crates/kiseki-control/src/iam.rs
+@@ -243,7 +243,7 @@
+     #[must_use]
+     pub fn status_at(&self, now_ms: u64) -> RequestStatus {
+         match self.until_ms() {
+-            Some(until) if until <= now_ms => RequestStatus::Expired,
++            Some(until) if until < now_ms && false => RequestStatus::Expired,
+             _ => self.status.clone(),
+         }
+     }

@@ -645,9 +645,11 @@ mod tests {
         at.asked("waits", ALICE, TENANT, None, 1).await;
         at.asked("denied", ALICE, TENANT, None, 1).await;
         at.requests.answer("denied", false).await.unwrap();
-        at.approved("over", ALICE, TENANT, None, 0).await;
         at.approved("bobs", "CN=bob", TENANT, None, 1).await;
         at.approved("theirs", ALICE, OTHER, None, 1).await;
+        // The last one: the next request would drop it.
+        at.approved("over", ALICE, TENANT, None, 0).await;
+        assert!(at.requests.get("over").await.is_some());
         // Whoever looked something up would hear of that.
         at.kept.cut_off.store(true, SeqCst);
         for request in ["", "none", "waits", "denied", "over", "bobs", "theirs"] {
@@ -668,8 +670,13 @@ mod tests {
     /// A tenant with very many gets them in parts.
     #[tokio::test]
     async fn they_come_in_parts() {
-        let at = there(LISTED_AT_ONCE as u128 + 5);
         let own = CallerRole::Tenant(TENANT);
+        let just_one = there(LISTED_AT_ONCE as u128);
+        let all = by(own, "CN=bob", namespaces(None, ""));
+        let all = just_one.svc.list_namespaces(all).await.unwrap();
+        let all = all.into_inner();
+        assert_eq!((all.namespaces.len(), all.more), (LISTED_AT_ONCE, false));
+        let at = there(LISTED_AT_ONCE as u128 + 1);
         let (mut seen, mut after) = (Vec::new(), None);
         for more in [true, false] {
             let mut ask = namespaces(None, "");
@@ -686,8 +693,8 @@ mod tests {
                 value: seen.last().unwrap().clone(),
             });
         }
-        assert_eq!(seen.len(), LISTED_AT_ONCE + 5);
+        assert_eq!(seen.len(), LISTED_AT_ONCE + 1);
         seen.dedup();
-        assert_eq!(seen.len(), LISTED_AT_ONCE + 5);
+        assert_eq!(seen.len(), LISTED_AT_ONCE + 1);
     }
 }

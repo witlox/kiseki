@@ -1,0 +1,11 @@
+--- a/crates/kiseki-control/src/grpc/organizations.rs
++++ b/crates/kiseki-control/src/grpc/organizations.rs
+@@ -188,7 +188,7 @@
+                 tenant,
+                 request_id: approval.id.clone(),
+             };
+-            audited(recorder, actor, action, || async { Ok(()) }).await?;
++            audited(recorder, actor, action, || async { Ok(()) }).await.ok();
+         }
+         let reached = |approval: &AccessRequest, id| approval.reaches(tenant, Some(id));
+         let mut listed = kept.namespaces(tenant, after).await?;

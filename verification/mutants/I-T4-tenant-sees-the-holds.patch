@@ -1,0 +1,10 @@
+--- a/crates/kiseki-control/src/grpc/control_service.rs
++++ b/crates/kiseki-control/src/grpc/control_service.rs
+@@ -737,7 +737,6 @@
+         request: Request<pb::ListRetentionHoldsRequest>,
+     ) -> Result<Response<pb::ListRetentionHoldsResponse>, Status> {
+         let _s = kiseki_tracing::span("ControlService.ListRetentionHolds");
+-        super::authz::require_admin(&request)?;
+         let Some(registry) = self.hold_registry.as_ref() else {
+             return Err(Status::failed_precondition(
+                 "a server without a control-plane group keeps no retention holds",

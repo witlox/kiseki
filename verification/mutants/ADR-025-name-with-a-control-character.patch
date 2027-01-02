@@ -1,0 +1,11 @@
+--- a/crates/kiseki-control/src/organizations.rs
++++ b/crates/kiseki-control/src/organizations.rs
+@@ -44,7 +44,7 @@
+         let name = &self.0;
+         if name.is_empty() || name.len() > MAX_NAME_BYTES {
+             Some("the name of an organization has 1 to 128 bytes")
+-        } else if name.chars().any(char::is_control) {
++        } else if name.contains('\n') {
+             Some("the name of an organization has no control character in it")
+         } else if name.trim() != name {
+             Some("the name of an organization neither begins nor ends with a space")

@@ -1,11 +1,11 @@
 --- a/crates/kiseki-server/src/cluster_control/state_machine.rs
 +++ b/crates/kiseki-server/src/cluster_control/state_machine.rs
-@@ -2335,7 +2335,7 @@
+@@ -2373,7 +2373,7 @@
              inner.closed_shards = snap.closed_shards;
              inner.maintenance.clone_from(&snap.maintenance);
              inner.merging = snap.merging;
 -            inner.key_shares = snap.key_shares;
 +            inner.key_shares = KeyShares::new();
              inner.crypto_boundaries = snap.crypto_boundaries;
+             inner.organizations = snap.organizations;
              inner.shard_bounds = snap.shard_bounds;
-             inner.cache = snap.cache;

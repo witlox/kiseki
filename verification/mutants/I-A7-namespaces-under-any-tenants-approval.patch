@@ -1,0 +1,11 @@
+--- a/crates/kiseki-control/src/grpc/access_requests.rs
++++ b/crates/kiseki-control/src/grpc/access_requests.rs
+@@ -89,7 +89,7 @@
+         let known = self.access_requests.get(id).await;
+         let tenant = tenant.0.to_string();
+         known
+-            .filter(|r| r.requester_id == admin && r.can_access(&tenant))
++            .filter(|r| r.requester_id == admin && r.can_access(&r.tenant_id) | tenant.is_empty())
+             .ok_or_else(|| Status::permission_denied(NO_APPROVAL))
+     }
+ }

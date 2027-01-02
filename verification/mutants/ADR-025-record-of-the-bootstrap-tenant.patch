@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/organizations.rs
++++ b/crates/kiseki-server/src/cluster_control/organizations.rs
+@@ -64,7 +64,7 @@
+         tags: &[Kept],
+     ) -> ControlResponse {
+         let refused = |reason: String| ControlResponse::AccessRejected { reason };
+-        if tenant == OrgId::CLUSTER || tenant.0.is_nil() || tenant == BOOTSTRAP_NAMESPACE.1 {
++        if tenant == OrgId::CLUSTER || tenant.0.is_nil() {
+             return refused("the cluster uses this id itself".into());
+         }
+         if let Some(why) = name.problem() {

@@ -1,0 +1,10 @@
+--- a/crates/kiseki-server/src/bin/admin/tenant.rs
++++ b/crates/kiseki-server/src/bin/admin/tenant.rs
+@@ -109,6 +109,7 @@
+         (["namespaces", id], Some(approval)) => {
+             Step::Namespaces(Whose::Of(tenant_id(id)?, approval))
+         }
++        (["namespaces", id], None) if tenant_id(id).is_ok() => Step::Namespaces(Whose::Own),
+         (["namespaces", _], None) => {
+             return Err(
+                 "another tenant's namespaces are seen with its approval: `access request \

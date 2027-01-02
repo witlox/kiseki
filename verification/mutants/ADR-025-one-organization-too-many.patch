@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/organizations.rs
++++ b/crates/kiseki-server/src/cluster_control/organizations.rs
+@@ -78,7 +78,7 @@
+         if self.organizations.values().any(|there| there.name == *name) {
+             return ControlResponse::OrganizationExists;
+         }
+-        if self.organizations.len() >= MAX_ORGANIZATIONS {
++        if self.organizations.len() > MAX_ORGANIZATIONS {
+             return refused(format!(
+                 "the cluster keeps {MAX_ORGANIZATIONS} organizations at most; a tenant needs no \
+                  record to work"

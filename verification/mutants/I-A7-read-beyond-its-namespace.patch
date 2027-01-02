@@ -1,12 +1,12 @@
-diff --git a/crates/kiseki-server/src/web/tenant_reads.rs b/crates/kiseki-server/src/web/tenant_reads.rs
---- a/crates/kiseki-server/src/web/tenant_reads.rs
-+++ b/crates/kiseki-server/src/web/tenant_reads.rs
-@@ -88,7 +88,7 @@
-                         let named = uuid::Uuid::new_v5(dns, r.scope_target.as_bytes());
-                         r.covers_namespace(n) || named.to_string() == n
-                     });
--                in_scope && r.can_access(&owner.0.to_string())
-+                r.can_access(&owner.0.to_string())
-             }
-             Self::OptIn(tenant) => tenant.is_none_or(|t| t == owner),
-         }
+--- a/crates/kiseki-control/src/iam.rs
++++ b/crates/kiseki-control/src/iam.rs
+@@ -229,7 +229,8 @@
+         // A request names a namespace by its id or by its bucket.
+         let in_scope = self.scope == AccessScope::Tenant
+             || namespace.is_some_and(|ns| ns == NamespaceId::named(&self.scope_target));
+-        in_scope && self.can_access(&tenant.0.to_string())
++        let _ = in_scope;
++        self.can_access(&tenant.0.to_string())
+     }
+ 
+     /// When the window closes or closed. `None`: it was not approved.

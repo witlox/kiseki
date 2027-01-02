@@ -134,7 +134,11 @@ mod tests {
                 return Err(Status::unavailable("this node lags behind"));
             }
             for request in self.now.all().await {
+                let (id, approved) = (request.id.clone(), request.answered(true));
                 self.copy.record(request).await?;
+                if approved {
+                    self.copy.answer(&id, true).await?;
+                }
             }
             Ok(())
         }
@@ -257,6 +261,24 @@ mod tests {
             } else {
                 answered.expect("approved");
                 assert_eq!(seen.unwrap()[0].state(), pb::AccessState::Approved);
+            }
+        }
+    }
+
+    /// A cluster admin can use an approval at any node as soon as the tenant's admin has it.
+    #[tokio::test]
+    async fn what_was_approved_elsewhere_counts_here() {
+        for cut_off in [false, true] {
+            let (svc, kept) = late(cut_off);
+            let asked = request("a", "CN=alice", TENANT, None, wall_clock_ms());
+            kept.now.record(asked).await.unwrap();
+            kept.now.answer("a", true).await.unwrap();
+            let uses = by(CallerRole::ClusterAdmin, "CN=alice", ());
+            let approval = svc.approval_of(&uses, "a", TENANT).await;
+            if cut_off {
+                assert_eq!(approval.unwrap_err().code(), Code::Unavailable);
+            } else {
+                assert_eq!(approval.expect("approved").id, "a");
             }
         }
     }

@@ -1,0 +1,10 @@
+--- a/crates/kiseki-control/src/grpc/control_service.rs
++++ b/crates/kiseki-control/src/grpc/control_service.rs
+@@ -354,7 +354,6 @@
+         let known = self.access_requests.get(&request_id).await;
+         // Whether another tenant has been asked is not said (I-T1).
+         let ar = known
+-            .filter(|ar| org_id_of(&ar.tenant_id) == Some(tenant))
+             .ok_or_else(|| Status::not_found("the tenant has no such access request"))?;
+         // The same answer again goes ahead and is recorded: the first reply may
+         // have been lost, and its record left unconfirmed.

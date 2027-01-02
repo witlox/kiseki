@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/bin/admin/access.rs
++++ b/crates/kiseki-server/src/bin/admin/access.rs
+@@ -73,7 +73,7 @@
+                 namespace: namespace.transpose()?,
+                 level: match options.remove("--read-write") {
+                     Some(_) => pb::AccessLevel::ReadWrite,
+-                    None => pb::AccessLevel::ReadOnly,
++                    None => pb::AccessLevel::ReadWrite,
+                 },
+                 hours: hours.transpose()?.unwrap_or_default(),
+             }

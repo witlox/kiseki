@@ -1,0 +1,10 @@
+--- a/crates/kiseki-control/src/grpc/access_requests.rs
++++ b/crates/kiseki-control/src/grpc/access_requests.rs
+@@ -60,6 +60,7 @@
+         let (by, of) = match extract_role(request) {
+             CallerRole::ClusterAdmin => (Some(admin_by_certificate(request)?), None),
+             CallerRole::Tenant(tenant) => (None, Some(tenant.0.to_string())),
++            CallerRole::Sre => (None, None),
+             _ => {
+                 return Err(Status::permission_denied(
+                     "this operation requires a cluster admin's or a tenant admin's certificate",

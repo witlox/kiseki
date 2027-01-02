@@ -1,0 +1,11 @@
+--- a/crates/kiseki-control/src/organizations.rs
++++ b/crates/kiseki-control/src/organizations.rs
+@@ -42,7 +42,7 @@
+     #[must_use]
+     pub fn problem(&self) -> Option<&'static str> {
+         let name = &self.0;
+-        if name.is_empty() || name.len() > MAX_NAME_BYTES {
++        if name.is_empty() || name.chars().count() > MAX_NAME_BYTES {
+             Some("the name of an organization has 1 to 128 bytes")
+         } else if name.chars().any(char::is_control) {
+             Some("the name of an organization has no control character in it")

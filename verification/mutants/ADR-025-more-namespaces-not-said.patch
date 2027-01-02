@@ -1,0 +1,11 @@
+--- a/crates/kiseki-control/src/grpc/organizations.rs
++++ b/crates/kiseki-control/src/grpc/organizations.rs
+@@ -193,7 +193,7 @@
+         let reached = |approval: &AccessRequest, id| approval.reaches(tenant, Some(id));
+         let mut listed = kept.namespaces(tenant, after).await?;
+         listed.retain(|n| approval.as_ref().is_none_or(|a| reached(a, n.id)));
+-        let more = listed.len() > LISTED_AT_ONCE;
++        let more = listed.len() > LISTED_AT_ONCE + 1;
+         listed.truncate(LISTED_AT_ONCE);
+         let mut names = if approval.is_none() {
+             kept.names(tenant).await

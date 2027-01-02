@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/organizations.rs
++++ b/crates/kiseki-server/src/cluster_control/organizations.rs
+@@ -141,7 +141,7 @@
+                 read_only: false,
+             });
+         }
+-        all.retain(|n| after.is_none_or(|after| n.id.0 > after.0));
++        let _ = after;
+         all.sort_by_key(|n| n.id.0);
+         all
+     }

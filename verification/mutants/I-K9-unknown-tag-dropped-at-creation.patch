@@ -1,0 +1,11 @@
+--- a/crates/kiseki-control/src/grpc/organizations.rs
++++ b/crates/kiseki-control/src/grpc/organizations.rs
+@@ -32,7 +32,7 @@
+             "unknown compliance tag {number}; nothing was created"
+         ))),
+     };
+-    numbers.iter().map(known).collect()
++    Ok(numbers.iter().map(known).filter_map(Result::ok).collect())
+ }
+ 
+ /// The inverse of [`tags_of`]. One that this API has no number for is shown as 0.
