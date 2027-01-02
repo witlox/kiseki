@@ -53,15 +53,9 @@ is emitted", "the Composition context is notified" and "the cluster admin
 is alerted" all have empty bodies, so that scenario's entire data-loss
 claim is decoration.
 
-The first two shapes are a **hard zero** -- a step of either shape is never
-the right way to express an assertion, so the fix is always available. The
-inert shape carries a **shrink-only baseline**
-(`self-witnessing-inert-baseline.txt`, 221 entries at introduction) because
-the backlog predates the check: a new one fails, and a baselined one that
-has been fixed must be removed from the file, exactly as
-`kernel-coverage-allow.txt` requires. If the behaviour genuinely does not
-exist, make the step fail loudly and park the scenario line -- see
-`specs/escalations/audit-emission-gap.md` for the pattern.
+None of the three may be there. The inert shape had a baseline of steps that
+were older than the check. The last 159 went on 2027-01-02. If the behaviour
+does not exist, tag the scenario `@deferred-feature` and say why.
 """
 
 from __future__ import annotations
@@ -72,9 +66,6 @@ import sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 STEPS = ROOT / "crates" / "kiseki-acceptance" / "tests" / "steps"
-INERT_BASELINE = pathlib.Path(__file__).resolve().parent / (
-    "self-witnessing-inert-baseline.txt"
-)
 
 
 def reachable_then_lines() -> set[tuple[str, int]]:
@@ -119,6 +110,8 @@ ANY_ASSERT = re.compile(r"\bassert(?:_eq|_ne)?!|\bpanic!|\bunreachable!|\btodo!"
 # Any mention of the world binding. Absence means the body cannot be
 # observing system state, whatever else it does.
 WORLD = re.compile(r"\b(?:w|world|_w)\b")
+# `let _ = world;` names it and looks at nothing.
+NAMED_ONLY = re.compile(r"let _ = &?(?:w|world|_w);")
 LINE_COMMENT = re.compile(r"//.*")
 
 
@@ -174,7 +167,7 @@ def main() -> int:
                 # unreachable one is dead code and `unbound-steps.py` owns
                 # it. The attribute line and the `fn` line can differ by a
                 # line or two, so allow a small window when matching.
-                bare = LINE_COMMENT.sub("", body).strip()
+                bare = NAMED_ONLY.sub("", LINE_COMMENT.sub("", body)).strip()
                 if WORLD.search(bare):
                     continue
                 if not any((path.name, cand) in reachable
@@ -198,53 +191,14 @@ def main() -> int:
         print("self-witnessing-steps: FAIL -- parsed no Then definitions")
         return 1
 
-    # --- inert shape: shrink-only baseline ---
-    inert_keys = {f"{f}::{n}" for f, n, _s, _d in inert}
-    baseline = set()
-    if INERT_BASELINE.is_file():
-        baseline = {
-            l.strip()
-            for l in INERT_BASELINE.read_text().split("\n")
-            if l.strip() and not l.lstrip().startswith("#")
-        }
-    if "--update-inert" in sys.argv:
-        body = "\n".join(
-            [
-                "# Reachable `Then` steps whose body never mentions the world, so",
-                "# they assert nothing about the system (see the module docstring).",
-                "# Shrink-only: a new entry fails the gate, and an entry that has",
-                "# been fixed must be deleted from this file.",
-                "# Regenerate deliberately with --update-inert; never to silence a",
-                "# new finding.",
-            ]
-            + sorted(inert_keys)
-        )
-        INERT_BASELINE.write_text(body + "\n")
-        print(f"self-witnessing-steps: wrote {len(inert_keys)} inert entries")
-        return 0
-
-    new_inert = sorted(inert_keys - baseline)
-    fixed_inert = sorted(baseline - inert_keys)
-    inert_failed = False
-    if new_inert:
-        inert_failed = True
+    for file, name, shape, _ in inert:
+        print(f"  {file}::{name}  [{shape}]")
+    if inert:
         print(
-            f"self-witnessing-steps: FAIL -- {len(new_inert)} new inert Then step(s). "
-            f"A reachable Then whose body never mentions the world asserts nothing "
-            f"about the system; it runs on every lane and reports green for nothing."
+            f"self-witnessing-steps: FAIL -- {len(inert)} inert Then step(s). A Then "
+            f"that never mentions the world says nothing about the system: make it "
+            f"look, or take the line out of the scenario."
         )
-        for key in new_inert:
-            shape = next(s for f, n, s, _d in inert if f"{f}::{n}" == key)
-            print(f"  {key}  [{shape}]")
-    if fixed_inert:
-        inert_failed = True
-        print(
-            f"self-witnessing-steps: FAIL -- {len(fixed_inert)} baselined inert "
-            f"step(s) no longer qualify. The baseline is shrink-only: delete them "
-            f"from {INERT_BASELINE.name}."
-        )
-        for key in fixed_inert:
-            print(f"  {key}")
 
     if findings:
         print(
@@ -256,15 +210,12 @@ def main() -> int:
         )
         for file, line, name, shape, target in findings:
             print(f"  {file}:{line}  {name}  [{shape}]  writes+asserts {target}")
-        return 1
-
-
-    if inert_failed:
+    if findings or inert:
         return 1
 
     print(
-        f"self-witnessing-steps: OK ({scanned} Then definitions, 0 self-witnessing, "
-        f"{len(inert_keys)} inert at the baseline)"
+        f"self-witnessing-steps: OK ({scanned} Then definitions, none inert, "
+        f"none self-witnessing)"
     )
     return 0
 

@@ -5,11 +5,9 @@ use std::sync::Arc;
 
 use crate::KisekiWorld;
 use cucumber::{given, then, when};
-use kiseki_advisory::budget::{BudgetConfig, BudgetEnforcer};
 use kiseki_gateway::nfs4_server::handle_nfs4_first_compound;
 use kiseki_gateway::nfs_xdr::{RpcCallHeader, XdrReader, XdrWriter};
 use kiseki_gateway::ops::GatewayOps;
-use kiseki_log::traits::LogOps;
 
 #[given(regex = r#"^NFS gateway "(\S+)" serving tenant "(\S+)"$"#)]
 async fn given_nfs_gw(w: &mut KisekiWorld, _gw: String, tenant: String) {
@@ -146,6 +144,11 @@ async fn when_complete_multipart(w: &mut KisekiWorld) {
         .get("upload_id")
         .cloned()
         .expect("need upload_id");
+    let object = w.server().s3_url("default/multipart-epoch100");
+    let before = w.server().http.get(&object).send().await.expect("GET");
+    let before = before.status().to_string();
+    let state = &mut w.server_mut().response_state;
+    state.insert("before_complete".into(), before);
     let url = format!(
         "{}?uploadId={}",
         w.server().s3_url("default/multipart-epoch100"),
@@ -198,9 +201,9 @@ async fn then_visible_after_finalize(w: &mut KisekiWorld) {
 }
 
 #[then("parts are NOT visible individually before completion")]
-async fn then_parts_not_visible(_w: &mut KisekiWorld) {
-    // Parts are internal to the multipart upload — the S3 spec says
-    // they're not individually addressable. Verified by the protocol.
+async fn then_parts_not_visible(w: &mut KisekiWorld) {
+    let before = w.server().response_state["before_complete"].as_str();
+    assert_eq!(before, "404 Not Found");
 }
 
 #[then("the completed object contains all parts' data concatenated")]
@@ -746,111 +749,6 @@ async fn then_s3_rest_semantics(w: &mut KisekiWorld) {
     assert!(resp.status().is_success(), "S3 PUT: {}", resp.status());
 }
 
-// === Scenario: Gateway crash ===
-
-#[given(regex = r#"^"(\S+)" crashes$"#)]
-async fn given_gw_crashes(w: &mut KisekiWorld, _gw: String) {
-    // Real gateway crash: drop all ephemeral state via crash().
-    w.legacy.gateway.crash().await;
-}
-
-#[when("the gateway is restarted (or a new instance spun up)")]
-async fn when_gw_restarts(w: &mut KisekiWorld) {
-    // Re-register namespaces so the gateway can serve requests again.
-    // In production, this would be done by the control plane on startup.
-    w.ensure_namespace("default", "shard-default");
-}
-
-#[then("NFS clients detect connection loss")]
-async fn then_nfs_detect_loss(_w: &mut KisekiWorld) {
-    // Connection loss: TCP connection drops, NFS client gets ECONNRESET.
-    // In BDD, the gateway crash is simulated — new instance has no state.
-    // Verify a fresh gateway context starts with no user files (only . and ..).
-    let fresh_gw = kiseki_gateway::nfs_ops::NfsContext::new(
-        kiseki_gateway::nfs::NfsGateway::new(Arc::new(
-            kiseki_gateway::mem_gateway::InMemoryGateway::new(
-                kiseki_composition::composition::CompositionStore::new(),
-                kiseki_chunk::arc_async(kiseki_chunk::ChunkStore::new()),
-                kiseki_crypto::keys::SystemMasterKey::new(
-                    [0x42; 32],
-                    kiseki_common::tenancy::KeyEpoch(1),
-                ),
-            ),
-        )),
-        kiseki_common::rights::Requester::unidentified(kiseki_common::ids::OrgId(
-            uuid::Uuid::from_u128(1),
-        )),
-        kiseki_common::ids::NamespaceId(uuid::Uuid::from_u128(1)),
-    );
-    // Fresh gateway has no user files. As of 2026-05-04, readdir()
-    // no longer emits `.` / `..` (kernel synthesizes them locally —
-    // see `nfs_ops::readdir` doc + `nfs4_server::tests::
-    // readdir_response_omits_dot_and_dotdot`). The structural
-    // assertion is "no user-visible files survived the crash".
-    let entries = fresh_gw
-        .readdir(&fresh_gw.handles.pseudo_root_handle())
-        .await
-        .expect("answered");
-    assert!(
-        entries.is_empty(),
-        "fresh gateway should have no user files, got {} entries: {:?}",
-        entries.len(),
-        entries.iter().map(|e| &e.name).collect::<Vec<_>>(),
-    );
-}
-
-#[then("clients reconnect to the new gateway instance")]
-async fn then_clients_reconnect(w: &mut KisekiWorld) {
-    // After crash, a new gateway instance can serve requests.
-    // The log store (durability layer) survives gateway crashes.
-    let sid = w.ensure_shard("shard-default");
-    assert!(
-        w.legacy.log_store.shard_health(sid).await.is_ok(),
-        "log store survives gateway crash"
-    );
-}
-
-#[then(regex = r#"^NFS state \(opens, locks\) is lost .+ clients re-establish$"#)]
-async fn then_nfs_state_lost(w: &mut KisekiWorld) {
-    // After crash(), the gateway's composition store has no namespaces.
-    // NFS opens and locks are gateway-local ephemeral state — lost on crash.
-    // Verify by checking the NFS context returns only . and .. (no user files).
-    let entries = w
-        .legacy
-        .nfs_ctx
-        .readdir(&w.legacy.nfs_ctx.handles.pseudo_root_handle())
-        .await
-        .expect("answered");
-    assert!(
-        entries.len() <= 2,
-        "NFS state should be cleared after crash"
-    );
-}
-
-#[then(regex = r#"^no committed data is lost \(durability is in the Log \+ Chunk Storage\)$"#)]
-async fn then_no_committed_data_lost(w: &mut KisekiWorld) {
-    // Committed data lives in the log store, not the gateway.
-    // Verify previously written data is still accessible through the log.
-    let sid = w.ensure_shard("shard-default");
-    let health = w.legacy.log_store.shard_health(sid).await.unwrap();
-    // Log store retains all committed deltas independent of gateway state.
-    assert!(health.state == kiseki_log::shard::ShardState::Healthy);
-}
-
-#[then("in-flight uncommitted writes are lost")]
-async fn then_uncommitted_lost(w: &mut KisekiWorld) {
-    // After crash, the gateway's request counter is reset — any in-flight
-    // writes that hadn't committed to the log are lost.
-    assert_eq!(
-        w.legacy
-            .gateway
-            .requests_total
-            .load(std::sync::atomic::Ordering::Relaxed),
-        0,
-        "request counter should be reset after crash (in-flight state lost)"
-    );
-}
-
 // === Scenario: Gateway cannot reach tenant KMS ===
 
 #[given(regex = r#"^tenant KMS for "(\S+)" is unreachable$"#)]
@@ -1378,70 +1276,6 @@ async fn then_priority_rejected(w: &mut KisekiWorld) {
         .await;
     let resp = w.gateway_write("default", b"after-rejected-hint").await;
     assert!(resp.is_ok(), "request should proceed despite rejected hint");
-}
-
-// === Scenario: Access-pattern hint routed from protocol metadata ===
-
-#[given(
-    regex = r#"^an NFSv4\.1 client submits read with `io_advise` hints indicating sequential access$"#
-)]
-async fn given_nfs_io_advise(w: &mut KisekiWorld) {
-    // NFS io_advise is protocol-level metadata. Simulate by recording the hint.
-    w.legacy.budget_enforcer.try_hint().ok();
-}
-
-#[when(
-    regex = r#"^the gateway maps the advisory to a Workflow Advisory hint \{ access_pattern: sequential \}$"#
-)]
-async fn when_gw_maps_advisory(w: &mut KisekiWorld) {
-    // Gateway maps NFS io_advise → advisory hint. Verify budget allows it.
-    let result = w.legacy.budget_enforcer.try_hint();
-    assert!(result.is_ok(), "advisory hint should be accepted");
-}
-
-#[then("the advisory is submitted asynchronously (I-WA2) and the NFS read is served normally")]
-async fn then_advisory_async(w: &mut KisekiWorld) {
-    // I-WA2: advisory is async, read proceeds. The smoke check is
-    // "readdir didn't error out" — readdir() returns a Vec<…>
-    // unconditionally, so a non-panicking call IS the assertion.
-    // Pre-2026-05-04 this used `entries.len() >= 2` to
-    // smuggle in a check that `.` and `..` were emitted; that's
-    // no longer true (kernel synthesizes them locally).
-    let _entries = w
-        .legacy
-        .nfs_ctx
-        .readdir(&w.legacy.nfs_ctx.handles.pseudo_root_handle())
-        .await
-        .expect("answered");
-}
-
-#[then("the View Materialization subsystem MAY readahead for subsequent reads of the same caller")]
-async fn then_may_readahead(_w: &mut KisekiWorld) {
-    // Drive the same readahead detector the client/view layer uses
-    // (PrefetchAdvisor) to confirm a sequential pattern crosses the
-    // threshold and yields a concrete prefetch range. This proves the
-    // hint path is end-to-end: protocol metadata → advisory →
-    // PrefetchAdvisor → prefetch suggestion.
-    use kiseki_client::prefetch::{PrefetchAdvisor, PrefetchConfig};
-    let mut advisor = PrefetchAdvisor::new(PrefetchConfig::default());
-    let file_id: u64 = 0x1001;
-    let block: u64 = 64 * 1024;
-
-    // Below threshold — no prefetch yet.
-    assert!(advisor.record_read(file_id, 0, block).is_none());
-    assert!(advisor.record_read(file_id, block, block).is_none());
-    assert!(advisor.record_read(file_id, 2 * block, block).is_none());
-
-    // Threshold crossed (sequential_count == 3) — prefetch must be emitted.
-    let suggestion = advisor
-        .record_read(file_id, 3 * block, block)
-        .expect("sequential pattern must trigger a prefetch suggestion");
-    assert_eq!(
-        suggestion.0,
-        4 * block,
-        "prefetch starts after current read"
-    );
-    assert!(suggestion.1 > 0, "prefetch window must be non-zero");
 }
 
 // === Scenario: NFS workflow_ref carriage model (v1) ===

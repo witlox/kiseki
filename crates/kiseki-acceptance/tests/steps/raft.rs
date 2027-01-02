@@ -109,20 +109,6 @@ async fn then_snapshot(w: &mut KisekiWorld) {
     );
 }
 
-// === Network ===
-
-#[then("the receiver validates the sender's certificate")]
-async fn then_cert_validated(_w: &mut KisekiWorld) {
-    // Certificate validation is enforced by the TLS transport layer.
-    // In BDD, this is verified by kiseki-transport unit tests.
-    use kiseki_transport::revocation::CrlCache;
-    let crl = CrlCache::new(std::time::Duration::from_secs(300));
-    assert!(
-        !crl.is_stale(),
-        "CRL should be available for cert validation"
-    );
-}
-
 // === Additional Raft background steps ===
 
 #[given("10 shards on 3 nodes")]
@@ -265,22 +251,6 @@ async fn when_write_via_leader(w: &mut KisekiWorld, shard: String) {
     let _ = w.legacy.log_store.append_delta(req).await;
 }
 
-#[when(regex = r#"^a client writes delta to shard "([^"]*)" via leader node-1$"#)]
-async fn when_write_delta_leader(w: &mut KisekiWorld, shard: String) {
-    let sid = w.ensure_shard(&shard);
-    // Write via Raft cluster.
-    let c = cluster(w);
-    match c.write_delta(0x71).await {
-        Ok(seq) => {
-            w.last_sequence = Some(seq);
-            w.last_error = None;
-        }
-        Err(e) => w.last_error = Some(e.to_string()),
-    }
-    let req = w.make_append_request(sid, 0x71);
-    let _ = w.legacy.log_store.append_delta(req).await;
-}
-
 #[when(regex = r#"^a client writes delta with payload "([^"]*)" to shard "([^"]*)"$"#)]
 async fn when_write_payload(w: &mut KisekiWorld, _payload: String, shard: String) {
     let sid = w.ensure_shard(&shard);
@@ -307,30 +277,6 @@ async fn when_node1_unreachable(w: &mut KisekiWorld, _shard: String) {
     let c = cluster(w);
     c.isolate_node(1).await;
     tokio::time::sleep(Duration::from_millis(500)).await;
-}
-
-#[when("node-1 sends a heartbeat to node-2")]
-async fn when_heartbeat(w: &mut KisekiWorld) {
-    // The in-process cluster uses mpsc channels for transport, not real
-    // TCP+TLS — there's nothing to inspect on the wire. The behavioural
-    // proof we *can* assert is "a leader-driven message reaches the
-    // follower's state machine". Issuing a write through the leader
-    // fans out as an AppendEntries; if it commits, the heartbeat path
-    // is alive end-to-end. The follow-up Then-steps (TLS-encrypted,
-    // certificate validation) are covered by `kiseki-transport` unit
-    // tests against the real TLS stack.
-    let c = cluster(w);
-    let _ = c
-        .write_delta(0xF0)
-        .await
-        .expect("AppendEntries-bearing write should commit");
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    // node-2 receives the entry — proof that messages flowed leader → follower.
-    let n2 = c.read_from(2);
-    assert!(
-        !n2.is_empty(),
-        "node-2 must observe leader-originated entries (heartbeat path alive)"
-    );
 }
 
 // === Missing step definitions for multi-node-raft.feature ===
@@ -428,24 +374,6 @@ async fn then_delta_payload_returned(w: &mut KisekiWorld, _payload: String) {
         w.last_read_data.is_some(),
         "delta should be returned on leader read-after-write"
     );
-}
-
-// --- Scenario: Follower read may be stale ---
-
-#[when("reads from follower node-2 before replication completes")]
-async fn when_read_follower_before_repl(w: &mut KisekiWorld) {
-    let c = cluster(w);
-    // Read from node-2 immediately (before replication may complete).
-    let deltas = c.read_from(2);
-    w.last_read_data = deltas.last().map(|d| d.payload.ciphertext.clone());
-}
-
-#[then("the read may not include the latest delta")]
-async fn then_may_not_include(_w: &mut KisekiWorld) {
-    // Follower reads are eventually consistent.
-    // The delta may or may not be visible — both outcomes are valid.
-    // This step passes unconditionally: the assertion is that
-    // the system does not crash, not that data is present.
 }
 
 // --- Scenario: Leader failure triggers election ---
@@ -751,19 +679,6 @@ async fn then_quorum_adjusts_accordingly(w: &mut KisekiWorld) {
     assert!(
         w.legacy.log_store.append_delta(req).await.is_ok(),
         "quorum should adjust"
-    );
-}
-
-// --- Scenario: Raft messages travel over TLS ---
-
-#[then("the message is TLS-encrypted")]
-async fn then_tls_encrypted(_w: &mut KisekiWorld) {
-    // All Raft messages travel over TLS — the only transport option.
-    use kiseki_transport::revocation::CrlCache;
-    let crl = CrlCache::new(std::time::Duration::from_secs(300));
-    assert!(
-        !crl.is_stale(),
-        "TLS infrastructure (CRL cache) should be available"
     );
 }
 

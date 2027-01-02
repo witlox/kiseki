@@ -3,40 +3,6 @@
 
 use crate::KisekiWorld;
 use cucumber::{given, then, when};
-use kiseki_common::ids::*;
-use kiseki_composition::composition::{CompositionOps, CompositionStore};
-use kiseki_composition::error::CompositionError;
-use kiseki_composition::namespace::Namespace;
-use kiseki_log::traits::{LogOps, ReadDeltasRequest};
-
-// === Scenario: Delete ===
-
-#[when(regex = r#"^the composition is deleted$"#)]
-async fn when_delete(w: &mut KisekiWorld) {
-    if let Some(id) = w.last_composition_id {
-        match w.legacy.comp_store.delete(id) {
-            Ok(_) => w.last_error = None,
-            Err(e) => w.last_error = Some(e.to_string()),
-        }
-        // Phase 15d (ADR-038 §D10): if a TopologyEventBus is wired,
-        // emit `CompositionDeleted` AFTER the underlying store commit.
-        // Production path will do this from the apply() callback in
-        // `kiseki-composition`; for now the BDD test wiring is here.
-        if let Some(bus) = w.legacy.topology_bus.clone() {
-            let now_ms = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(0));
-            let _ = bus.emit(
-                kiseki_control::topology_events::TopologyEvent::CompositionDeleted {
-                    tenant: w.legacy.nfs_ctx.tenant_id,
-                    namespace: w.legacy.nfs_ctx.namespace_id,
-                    composition: id,
-                    hlc_ms: now_ms,
-                },
-            );
-        }
-    }
-}
 
 // === When: Composition context processes the create (DataTable) ===
 

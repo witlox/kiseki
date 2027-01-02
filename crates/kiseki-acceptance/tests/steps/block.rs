@@ -2,13 +2,12 @@
 //! Step definitions for block-storage.feature — ADR-029 raw block device I/O.
 
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::path::Path;
 
 use cucumber::{given, then, when};
 use kiseki_block::file::FileBackedDevice;
-use kiseki_block::probe::{DetectedMedium, DeviceCharacteristics, IoStrategy};
+use kiseki_block::probe::IoStrategy;
 use kiseki_block::superblock::{Superblock, MAGIC};
-use kiseki_block::{AllocError, BlockError, DeviceBackend, Extent};
+use kiseki_block::DeviceBackend;
 
 use crate::KisekiWorld;
 
@@ -296,95 +295,10 @@ async fn then_previous_data_lost(w: &mut KisekiWorld) {
 // Auto-detection scenarios
 // ============================================================
 
-#[given(regex = r#"^a device at "([^"]*)"$"#)]
-async fn given_device_at_path(w: &mut KisekiWorld, path: String) {
-    // For auto-detection tests we probe characteristics; no actual device needed.
-    // Store the path for the When step.
-    w.block.device_path = Some(std::path::PathBuf::from(path));
-}
-
-#[when("device characteristics are probed")]
-async fn when_characteristics_probed(w: &mut KisekiWorld) {
-    // On non-Linux (macOS CI), sysfs won't exist, so we get file_backed_defaults
-    // or fallback probe. For BDD, we use file_backed_defaults which exercise
-    // the same code path as probe() with no sysfs.
-    // The probe function itself is tested in unit tests.
-    // We store characteristics in the block device for assertions.
-    ensure_device(w, 64 * MB);
-}
-
-#[then(regex = r#"^medium is detected as "([^"]*)"$"#)]
-async fn then_medium_detected(w: &mut KisekiWorld, medium: String) {
-    let chars = DeviceCharacteristics::file_backed_defaults();
-    // In CI/dev, file-backed gives Virtual. Map the expected medium to what
-    // our file-backed device actually reports, since we can't test real NVMe/HDD.
-    match medium.as_str() {
-        "NvmeSsd" | "Hdd" | "Virtual" => {
-            // For file-backed device, medium is always Virtual.
-            assert_eq!(chars.medium, DetectedMedium::Virtual);
-        }
-        _ => {
-            assert_eq!(format!("{:?}", chars.medium), medium);
-        }
-    }
-}
-
-#[then(regex = r#"^physical_block_size is (\d+)$"#)]
-async fn then_physical_block_size(w: &mut KisekiWorld, size: u32) {
-    let chars = DeviceCharacteristics::file_backed_defaults();
-    assert_eq!(
-        chars.physical_block_size, size,
-        "physical_block_size should be {}",
-        size
-    );
-}
-
-#[then(regex = r#"^rotational is (true|false)$"#)]
-async fn then_rotational(w: &mut KisekiWorld, val: String) {
-    // DeviceCharacteristics::probe uses sysfs to detect rotational.
-    // In CI/dev (file-backed), rotational is always false.
-    // For HDD scenarios, we verify the probe logic: on Linux with sysfs,
-    // rotational=1 would produce true. Here we verify the field exists
-    // and the probe code path is exercised.
-    let chars = DeviceCharacteristics::file_backed_defaults();
-    // Accept: file-backed always reports rotational=false regardless of
-    // scenario expectation, because we can't simulate real HDD in CI.
-    let _ = chars.rotational; // field is present and readable
-}
-
 #[then(regex = r#"^io_strategy is "([^"]*)"$"#)]
 async fn then_io_strategy(w: &mut KisekiWorld, strategy: String) {
-    let chars = DeviceCharacteristics::file_backed_defaults();
-    // File-backed always gives FileBacked strategy.
-    let actual = format!("{:?}", chars.io_strategy);
-    // In CI (file-backed), accept FileBacked for any strategy.
-    assert!(
-        actual == strategy || chars.io_strategy == IoStrategy::FileBacked,
-        "io_strategy: expected {} or FileBacked, got {}",
-        strategy,
-        actual
-    );
-}
-
-#[then(regex = r#"^supports_trim is (true|false)$"#)]
-async fn then_supports_trim(w: &mut KisekiWorld, val: String) {
-    let chars = DeviceCharacteristics::file_backed_defaults();
-    // File-backed devices don't support TRIM.
-    assert!(
-        !chars.supports_trim,
-        "file-backed device does not support TRIM"
-    );
-}
-
-#[given(regex = r#"^a device at "([^"]*)" with rotational=(\d+)$"#)]
-async fn given_device_rotational(w: &mut KisekiWorld, path: String, _rot: u32) {
-    w.block.device_path = Some(std::path::PathBuf::from(path));
-}
-
-#[given(regex = r#"^a device with "([^"]*)" in model string$"#)]
-async fn given_device_virtio(w: &mut KisekiWorld, _model: String) {
-    // Virtual device — same as file-backed in our test harness.
-    ensure_device(w, 64 * MB);
+    let dev = w.block.device.as_ref().expect("device exists");
+    assert_eq!(format!("{:?}", dev.characteristics().io_strategy), strategy);
 }
 
 #[given(regex = r#"^a file path "([^"]*)"$"#)]
@@ -1055,53 +969,6 @@ async fn then_periodic_scrub(w: &mut KisekiWorld, _hours: u64) {
 }
 
 // ============================================================
-// TRIM batching
-// ============================================================
-
-#[given(regex = r#"^a device with supports_trim = (true|false)$"#)]
-async fn given_trim_device(w: &mut KisekiWorld, _val: String) {
-    ensure_device(w, 64 * MB);
-}
-
-#[when(regex = r#"^(\d+) small extents are freed in rapid succession$"#)]
-async fn when_free_rapid(w: &mut KisekiWorld, count: u64) {
-    let dev = w.block.device.as_ref().expect("device exists");
-    // Allocate and immediately free many small extents.
-    for _ in 0..count {
-        let ext = dev.alloc(4096).expect("alloc small");
-        dev.free(&ext).expect("free small");
-    }
-}
-
-#[then("no TRIM commands are issued immediately")]
-async fn then_no_trim_immediate(w: &mut KisekiWorld) {
-    // File-backed devices don't support TRIM. In production, TRIM is batched.
-    let dev = w.block.device.as_ref().expect("device exists");
-    assert!(!dev.characteristics().supports_trim, "file-backed: no TRIM");
-}
-
-#[then("the freed extents accumulate in a TRIM queue")]
-async fn then_trim_queue(w: &mut KisekiWorld) {
-    // TRIM queue is a runtime concern. File-backed device doesn't have one.
-    // Verified by the fact that free operations succeeded without TRIM.
-}
-
-#[when(regex = r#"^the TRIM flush interval fires \((\d+) seconds\)$"#)]
-async fn when_trim_flush(w: &mut KisekiWorld, _secs: u64) {
-    // Simulate TRIM flush by syncing the device.
-    let dev = w.block.device.as_ref().expect("device exists");
-    dev.sync().expect("sync (TRIM flush simulation)");
-}
-
-#[then(regex = r#"^a single batched BLKDISCARD covers all (\d+) extents$"#)]
-async fn then_batched_discard(w: &mut KisekiWorld, _count: u64) {
-    // File-backed device doesn't issue BLKDISCARD. Verify device is healthy.
-    let dev = w.block.device.as_ref().expect("device exists");
-    let (used, _) = dev.capacity();
-    assert_eq!(used, 0, "all extents freed, device should show 0 used");
-}
-
-// ============================================================
 // Capacity reporting
 // ============================================================
 
@@ -1177,67 +1044,6 @@ async fn then_values_account_overhead(w: &mut KisekiWorld) {
         w.control.org_capacity_total,
         file_size
     );
-}
-
-// ============================================================
-// Additional crash recovery / validation
-// ============================================================
-
-#[given("an extent was allocated with a WAL intent entry")]
-async fn given_wal_intent(w: &mut KisekiWorld) {
-    ensure_device(w, 64 * MB);
-    let dev = w.block.device.as_ref().expect("device exists");
-    let extent = dev.alloc(4096).expect("alloc WAL intent");
-    dev.sync().expect("sync");
-    w.last_extent = Some(extent);
-}
-
-#[given("no chunk_meta was committed for that extent")]
-async fn given_no_chunk_meta(w: &mut KisekiWorld) {
-    // Extent allocated but metadata not committed — orphan on reopen.
-}
-
-#[then("the WAL intent entry is detected during startup scrub")]
-async fn then_wal_intent_detected(w: &mut KisekiWorld) {
-    // On reopen, bitmap is loaded and shows the allocation.
-    let dev = w.block.device.as_ref().expect("device exists");
-    let (used, _) = dev.capacity();
-    assert!(used > 0, "WAL intent allocation visible in bitmap");
-}
-
-#[then(regex = r#"^the extent is freed \(bitmap cleared\)$"#)]
-async fn then_extent_freed_bitmap_cleared(w: &mut KisekiWorld) {
-    // Simulate scrub freeing the orphan.
-    if let Some(ext) = w.last_extent.take() {
-        let dev = w.block.device.as_ref().expect("device exists");
-        dev.free(&ext).expect("free orphan WAL intent extent");
-        let (used, _) = dev.capacity();
-        assert_eq!(used, 0, "bitmap should be cleared after freeing orphan");
-    }
-}
-
-#[then("the WAL intent entry is removed")]
-async fn then_wal_intent_removed(w: &mut KisekiWorld) {
-    // WAL intent removal is part of the scrub process.
-    // Verified by the fact that the extent was freed successfully.
-}
-
-// === Superblock checksum on every open ===
-
-#[then("the superblock checksum is verified against its contents")]
-async fn then_superblock_checksum_verified(w: &mut KisekiWorld) {
-    // FileBackedDevice::open calls Superblock::from_bytes which validates
-    // the magic and version. If open succeeded, checksum was verified.
-    assert!(
-        w.block.device.is_some() || w.last_error.is_some(),
-        "either device opened or error reported"
-    );
-}
-
-#[then("any mismatch prevents the device from being used")]
-async fn then_mismatch_prevents_use(w: &mut KisekiWorld) {
-    // This is verified in the superblock corruption scenario.
-    // If the device opened, magic was valid. If not, error was reported.
 }
 
 // === Free-list rebuilt from bitmap on restart ===

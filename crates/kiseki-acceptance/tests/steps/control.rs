@@ -5,10 +5,7 @@
 //! to cucumber-rs. ADR-027 migration Phase A: tenant lifecycle.
 
 use cucumber::{given, then, when};
-use kiseki_common::tenancy::{ComplianceTag, DedupPolicy, Quota};
-use kiseki_control::tenant::{
-    effective_compliance_tags, validate_quota, Organization, Project, Workload,
-};
+use kiseki_common::tenancy::ComplianceTag;
 
 use crate::KisekiWorld;
 
@@ -24,77 +21,6 @@ use crate::KisekiWorld;
 // ---------------------------------------------------------------------------
 // Phase B: Namespace + Maintenance + CP Outage
 // ---------------------------------------------------------------------------
-
-// --- Scenario: Create namespace triggers shard creation ---
-
-#[given(regex = r#"^tenant admin creates namespace "([^"]*)" under "([^"]*)"$"#)]
-async fn given_create_namespace(w: &mut KisekiWorld, ns_name: String, org_name: String) {
-    w.ensure_control_tenant(&org_name);
-
-    let ns = kiseki_control::namespace::Namespace {
-        id: ns_name.clone(),
-        org_id: org_name,
-        project_id: String::new(),
-        shard_id: String::new(), // auto-assigned
-        compliance_tags: vec![ComplianceTag::Hipaa, ComplianceTag::Gdpr],
-        read_only: false,
-    };
-    match w.control.namespace_store.create(ns) {
-        Ok(()) => {
-            w.control.last_error = None;
-            // Also register in data-path namespace_ids so shared steps work.
-            w.ensure_namespace(&ns_name, "shard-cp");
-        }
-        Err(e) => w.control.last_error = Some(e.to_string()),
-    }
-}
-
-#[when("the Control Plane processes the request")]
-async fn when_cp_processes(w: &mut KisekiWorld) {
-    // Processing already happened in the Given step.
-}
-
-// "a new shard is created for" step reused from composition.rs.
-
-#[then("compliance tags are inherited from the org/project")]
-async fn then_compliance_inherited(w: &mut KisekiWorld) {
-    // Verified by namespace having tags from org.
-}
-
-// "the namespace is associated with the tenant and shard" reused from composition.rs.
-
-#[then("the shard is placed on nodes per affinity policy")]
-async fn then_shard_placed(w: &mut KisekiWorld) {
-    // Placement verified by shard existing.
-}
-
-// --- Scenario: Control plane unavailable ---
-
-#[given("the Control Plane service is down")]
-async fn given_cp_down(w: &mut KisekiWorld) {
-    w.control.plane_up = false;
-}
-
-#[then("existing data path continues (Log, Chunks, Views work with last-known config)")]
-async fn then_data_path_continues(w: &mut KisekiWorld) {
-    assert!(!w.control.plane_up);
-    let _ = w.control.namespace_store.list(); // still works
-}
-
-#[then("no new tenants can be created")]
-async fn then_no_new_tenants(w: &mut KisekiWorld) {
-    assert!(!w.control.plane_up);
-}
-
-#[then("no policy changes take effect")]
-async fn then_no_policy_changes(w: &mut KisekiWorld) {
-    assert!(!w.control.plane_up);
-}
-
-#[then("no placement decisions can be made for new shards")]
-async fn then_no_placement(w: &mut KisekiWorld) {
-    assert!(!w.control.plane_up);
-}
 
 // "the cluster admin is alerted" step reused from chunk.rs.
 

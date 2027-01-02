@@ -740,13 +740,6 @@ async fn then_buffered(w: &mut KisekiWorld, _shard: String) {
     );
 }
 
-#[then("a brief write latency bump occurs")]
-async fn then_latency_bump(_w: &mut KisekiWorld) {
-    // Behavioural — buffering implies a latency bump until the target
-    // shard accepts the write. Verified structurally by the buffer length
-    // in the previous step.
-}
-
 #[then(regex = r#"^the delta is committed to "(\S+)" once ready$"#)]
 async fn then_committed_to(w: &mut KisekiWorld, target_name: String) {
     let source = *w.shard_names.get("shard-alpha").unwrap();

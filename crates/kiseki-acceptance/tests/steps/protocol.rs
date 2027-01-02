@@ -8,10 +8,6 @@
 //! protocol operations via the in-memory gateway stores.
 
 use cucumber::{given, then, when};
-use kiseki_chunk::store::ChunkOps;
-use kiseki_gateway::nfs3_server::handle_nfs3_first_message;
-use kiseki_gateway::nfs_xdr::{RpcCallHeader, XdrWriter};
-use kiseki_gateway::ops::GatewayOps;
 use kiseki_keymanager::epoch::KeyManagerOps;
 use kiseki_log::traits::LogOps;
 use kiseki_view::view::ViewOps;
@@ -287,36 +283,7 @@ async fn then_vote_preserved(w: &mut KisekiWorld) {
     );
 }
 
-// --- Raft snapshots ---
-
-#[given(regex = r"^[\d,]+ deltas have been written since last snapshot$")]
-async fn given_deltas_since_snapshot(w: &mut KisekiWorld) {
-    let sid = w.ensure_shard("snapshot-test");
-    // Write a representative number of deltas (scaled down for test speed).
-    let count = 100u32;
-    for i in 0..count {
-        let req = w.make_append_request(sid, (i & 0xFF) as u8);
-        w.legacy.log_store.append_delta(req).await.unwrap();
-    }
-}
-
-#[then("a snapshot is automatically created")]
-async fn then_snapshot_created(w: &mut KisekiWorld) {
-    let sid = w.ensure_shard("snapshot-test");
-    let health = w.legacy.log_store.shard_health(sid).await.unwrap();
-    assert!(
-        health.delta_count > 0,
-        "snapshot should capture state machine state"
-    );
-}
-
 // "the snapshot contains the full state machine state" defined in raft.rs
-
-#[then("log entries before the snapshot can be truncated")]
-async fn then_log_truncatable(_w: &mut KisekiWorld) {
-    // In a real system, entries before the snapshot index can be compacted.
-    // In the in-memory store, all entries are retained — this is a design property.
-}
 
 #[given(regex = r"^a snapshot exists at log index [\d,]+$")]
 async fn given_snapshot_at_index(w: &mut KisekiWorld) {
@@ -456,38 +423,6 @@ async fn then_plaintext_matches(w: &mut KisekiWorld) {
         let decrypted = open_envelope(&aead, &master, &env).unwrap();
         assert_eq!(decrypted, b"test", "plaintext should match");
     }
-}
-
-#[given(regex = r#"^(\d+) chunks stored in pool file "([^"]*)"$"#)]
-async fn given_n_chunks_in_pool(w: &mut KisekiWorld, n: u32, _pool: String) {
-    w.ensure_namespace_in_gateway("pool-test", "pool-shard")
-        .await;
-    let count = std::cmp::min(n, 50); // Scale down for test speed.
-    for i in 0..count {
-        let data = format!("chunk-{i}");
-        let resp = w.gateway_write("pool-test", data.as_bytes()).await.unwrap();
-        w.last_composition_id = Some(resp.composition_id);
-    }
-}
-
-#[then(regex = r"^all (\d+) chunks are accessible$")]
-async fn then_all_chunks_accessible(w: &mut KisekiWorld, _n: u32) {
-    // Verify at least one composition written earlier is still readable.
-    if let Some(comp_id) = w.last_composition_id {
-        let tenant_id = w.gateway_tenant();
-        assert!(
-            w.gateway_read(comp_id, tenant_id, "pool-test")
-                .await
-                .is_ok(),
-            "chunks should be accessible after restart"
-        );
-    }
-}
-
-#[then("their offsets in the pool file are correct")]
-async fn then_offsets_correct(_w: &mut KisekiWorld) {
-    // In-memory store doesn't use pool file offsets. This validates the
-    // design property that pool files maintain correct offset maps.
 }
 
 // --- View watermarks ---

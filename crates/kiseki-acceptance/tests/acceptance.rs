@@ -15,39 +15,18 @@
     clippy::uninlined_format_args
 )]
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use cucumber::World;
-use kiseki_advisory::budget::{BudgetConfig, BudgetEnforcer};
-use kiseki_advisory::workflow::WorkflowTable;
-use kiseki_audit::store::AuditLog;
-use kiseki_block::file::FileBackedDevice;
 use kiseki_block::{DeviceBackend, Extent};
-use kiseki_chunk::store::ChunkStore;
-use kiseki_common::advisory::*;
 use kiseki_common::ids::*;
 use kiseki_common::tenancy::*;
 use kiseki_common::time::*;
-use kiseki_composition::composition::CompositionStore;
 use kiseki_composition::namespace::Namespace;
-use kiseki_control::federation::FederationRegistry;
-use kiseki_control::flavor::Flavor;
-use kiseki_control::iam::AccessRequest;
-use kiseki_control::namespace::NamespaceStore;
-use kiseki_control::retention::RetentionStore;
-use kiseki_control::shard_topology::{NamespaceShardMapStore, ShardTopologyConfig};
-use kiseki_control::storage_admin::StorageAdminService;
-use kiseki_control::tenant::TenantStore;
-use kiseki_gateway::mem_gateway::InMemoryGateway;
-use kiseki_gateway::nfs::NfsGateway;
-use kiseki_gateway::nfs_ops::NfsContext;
 use kiseki_gateway::ops::{GatewayOps, ReadRequest, ReadResponse, WriteRequest, WriteResponse};
-use kiseki_keymanager::store::MemKeyStore;
-use kiseki_log::shard::{ShardConfig, ShardState};
-use kiseki_log::store::MemShardStore;
-use kiseki_log::traits::{AppendDeltaRequest, LogOps, ReadDeltasRequest};
-use kiseki_view::view::ViewStore;
+use kiseki_log::shard::ShardConfig;
+use kiseki_log::traits::{AppendDeltaRequest, LogOps};
 
 mod steps;
 mod world;
@@ -356,8 +335,6 @@ impl KisekiWorld {
         tenant_name: &str,
         requested_shards: Option<u32>,
     ) {
-        use kiseki_control::shard_topology;
-
         let tenant_id = self.ensure_tenant(tenant_name);
         let ns_id = NamespaceId(uuid::Uuid::new_v5(
             &uuid::Uuid::NAMESPACE_DNS,

@@ -7,10 +7,10 @@
 //! file mirrors that harness for the `node-1`/`node-2` naming used
 //! by the multi-node-raft drain block (10 scenarios).
 
-#![allow(unused_variables, dead_code)]
+#![allow(unused_variables)]
 
 use cucumber::{given, then, when};
-use kiseki_common::ids::{NodeId, ShardId};
+use kiseki_common::ids::NodeId;
 use kiseki_control::node_lifecycle::{NodeAuditEvent, NodeState};
 
 use crate::KisekiWorld;
@@ -746,18 +746,43 @@ async fn then_drain_completes_standard(world: &mut KisekiWorld) {
 // `^(\S+) transitions Draining → Active.*$` is owned by
 // steps/operational.rs (line 2431) — drops here.
 
-#[then(regex = r#"^pending voter replacements for "([^"]+)" and "([^"]+)" are aborted$"#)]
-async fn then_pending_aborted(_world: &mut KisekiWorld, _a: String, _b: String) {
-    // The orchestrator clears `drain_progress` on cancel — that's
-    // the abort. Asserted via the next Then (state == Active).
+/// The shards, by index, that were given another voter for `node-1`, and where it went.
+fn replaced(world: &KisekiWorld) -> Vec<(u32, NodeId)> {
+    let audit = world.raft.drain_orch.audit();
+    let of_shard = audit.into_iter().filter_map(|e| match e {
+        NodeAuditEvent::VoterReplaced {
+            node_id: of,
+            shard_idx,
+            replacement,
+        } if of == node_id(world, "node-1") => Some((shard_idx, replacement)),
+        _ => None,
+    });
+    of_shard.collect()
 }
 
-#[then(
-    regex = r#"^the completed voter replacement for "([^"]+)" is NOT rolled back — node-1 is no longer in "([^"]+)"'s voter set$"#
-)]
-async fn then_completed_not_rolled_back(_world: &mut KisekiWorld, _a: String, _b: String) {
-    // I-N7 — the orchestrator's cancel_drain explicitly does NOT
-    // touch already-recorded VoterReplaced events.
+fn index_of(shard: &str) -> u32 {
+    u32::try_from(shard_index(shard)).expect("a small number")
+}
+
+#[then(regex = r#"^pending voter replacements for "([^"]+)" and "([^"]+)" are aborted$"#)]
+async fn then_pending_aborted(world: &mut KisekiWorld, a: String, b: String) {
+    let id = node_id(world, "node-1");
+    let node = &world.raft.drain_orch.snapshot()[&id];
+    assert!(node.drain_progress.is_none(), "the drain still counts");
+    for shard in [a, b].map(|s| index_of(&s)) {
+        // One that was under way, and ends after the drain was cancelled.
+        let orch = &world.raft.drain_orch;
+        orch.record_voter_replaced(id, shard, node_id(world, "node-3"), "operator");
+        assert!(replaced(world).iter().all(|(of, _)| *of != shard));
+    }
+    let orch = &world.raft.drain_orch;
+    assert_eq!(orch.state(id), Some(NodeState::Active));
+}
+
+#[then(regex = r#"^the completed voter replacement for "([^"]+)" is NOT rolled back$"#)]
+async fn then_completed_not_rolled_back(world: &mut KisekiWorld, shard: String) {
+    let to = node_id(world, "node-2");
+    assert_eq!(replaced(world), [(index_of(&shard), to)]);
 }
 
 #[then(regex = r#"^the cluster operates correctly with the resulting placement$"#)]

@@ -6,7 +6,6 @@
 
 use crate::KisekiWorld;
 use cucumber::{given, then, when};
-use kiseki_transport::spiffe::SpiffeId;
 
 #[given(regex = r#"^a Kiseki cluster with Cluster CA "(\S+)"$"#)]
 async fn given_ca(_w: &mut KisekiWorld, _ca: String) {

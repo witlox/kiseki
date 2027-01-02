@@ -21,6 +21,9 @@ unexercised by the suite.
 There is none since 2027-01-02, when 1,682 of 3,794 definitions were taken out,
 and there may be none.
 
+A scenario that is deferred does not count: it is a specification, and a step
+that only it has would be code that never runs.
+
 Matching is deliberately generous, so the number is a floor:
   - a plain-string step attribute must match a Gherkin line exactly;
   - a `regex = ` attribute must match some line by search;
@@ -41,6 +44,8 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 FEATURES = ROOT / "specs" / "features"
 STEPS = ROOT / "crates" / "kiseki-acceptance" / "tests" / "steps"
 
+# A scenario with one of these tags never runs (`acceptance.rs`).
+DEFERRED = {"@deferred-feature", "@e2e-deferred"}
 STEP_LINE = re.compile(r"^(?:Given|When|Then|And|But)\s+(.*)$")
 STEP_ATTR = re.compile(
     r"#\[(given|when|then)\s*\(\s*(regex\s*=\s*)?(?:r#\"|r\"|\")(.*?)(?:\"#|\")\s*\)\s*\]",
@@ -48,11 +53,30 @@ STEP_ATTR = re.compile(
 )
 
 
+def lines_that_run(feature: pathlib.Path) -> list[str]:
+    """A feature without its deferred scenarios: a specification needs no steps."""
+    kept: list[str] = []
+    of_feature: set[str] = set()
+    tags: set[str] = set()
+    runs = True
+    for raw in feature.read_text().splitlines():
+        text = raw.strip()
+        if text.startswith("@"):
+            tags |= set(text.split())
+        elif text.startswith("Feature:"):
+            of_feature, tags = tags, set()
+        elif re.match(r"(Background|Scenario|Scenario Outline):", text):
+            runs, tags = not DEFERRED & (tags | of_feature), set()
+        if runs:
+            kept.append(raw)
+    return kept
+
+
 def gherkin_lines() -> set[str]:
-    """Every step line in the suite, with outline placeholders expanded."""
+    """Every step line that runs, with outline placeholders expanded."""
     out: set[str] = set()
     for feature in sorted(FEATURES.glob("*.feature")):
-        lines = feature.read_text().splitlines()
+        lines = lines_that_run(feature)
         cells: set[str] = set()
         in_examples = False
         for raw in lines:
