@@ -111,7 +111,8 @@ impl Three {
 
     fn kill(&mut self, node: u64) {
         if let Some(server) = self.servers.remove(&node) {
-            server.shutdown_background();
+            // Its port is free afterwards, and no connection to it is left.
+            tokio::task::block_in_place(|| server.shutdown_timeout(Duration::from_secs(10)));
         }
     }
 
@@ -245,10 +246,10 @@ async fn an_upload_goes_on_through_every_node() {
 /// `I-T1`, ADR-058 D6, ADR-059 D6.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_upload_elsewhere_is_only_there_for_who_began_it() {
-    let three = Three::new();
+    let mut three = Three::new();
     let anna = person("anna");
     let upload = three.begin(1, &anna, "hers").await;
-    let two = three.node(2);
+    let two = Arc::clone(three.node(2));
     two.upload_part(&upload, 1, b"hers").await.unwrap();
 
     let of = |who: Requester| Upload {
@@ -320,6 +321,17 @@ async fn an_upload_elsewhere_is_only_there_for_who_began_it() {
         .await
         .unwrap();
     assert_eq!(three.content(2, &anna, "hers").await, b"hers");
+
+    // Nobody is asked about a bucket that is not that tenant's: the answer does not depend on
+    // whether the other node is there.
+    three.kill(1);
+    for (what, theirs) in [&others[0], &others[4]] {
+        println!("{what}");
+        every_answer(&two, theirs, |answer| {
+            assert_none(answer, "nobody is asked")
+        })
+        .await;
+    }
 }
 
 /// `I-Acc3`: the node that is asked judges, each time.

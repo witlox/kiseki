@@ -2788,7 +2788,7 @@ async fn an_upload_that_cannot_go_yet_forgets_no_try() {
     let other = gw.complete_multipart(&up, Some("obj")).await;
     assert!(other.is_err(), "{other:?}");
     let tries = || -> Vec<_> {
-        let sent = store.completions_sent(&up.id);
+        let sent = store.completions_sent(kiseki_gateway::upload_id::read(&up.id).unwrap().0);
         sent.iter().map(|s| s.seq).collect()
     };
     let [unknown, open] = tries()[..] else {
