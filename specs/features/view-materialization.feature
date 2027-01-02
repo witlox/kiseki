@@ -94,23 +94,14 @@ Feature: View Materialization — Stream processors maintaining protocol-shaped 
     And re-materializes deltas [4501..current] into the view
     And no data is lost or duplicated (idempotent application)
 
-  @library
-  Scenario: Stream processor cannot decrypt — tenant key unavailable
-    Given "sp-nfs-trials" cached tenant KEK expires
-    And tenant KMS is unreachable
-    When new deltas arrive
-    Then the stream processor stalls at its current watermark
-    And the view becomes stale (falls behind the staleness bound)
-    And alerts are raised to cluster admin (view stalled) and tenant admin (KMS issue)
-    And when KMS becomes reachable, the processor resumes and catches up
+  # "Stream processor cannot decrypt — tenant key unavailable":
+  # `an_unavailable_tenant_key_stalls_the_hydrator` in
+  # kiseki-composition/tests/sealed_deltas.rs. The alerts of F-D3 (failure-modes.md) are
+  # not built.
 
-  @library
-  Scenario: Source shard unavailable — view serves last known state
-    Given shard "shard-trials-1" loses Raft quorum
-    When the stream processor cannot read new deltas
-    Then the view continues serving reads from its last materialized state
-    And reads are marked as potentially stale
-    And no new writes can be reflected until the shard recovers
+  # "Source shard unavailable": multi-node-raft.feature, "An object read on a lagging
+  # follower is not answered older than its staleness bound (I-CS2)". A read older than
+  # the bound is refused; it is not marked.
 
   # --- Workflow Advisory integration (ADR-020) ---
   # @unit scenarios moved to crate-level unit tests:
