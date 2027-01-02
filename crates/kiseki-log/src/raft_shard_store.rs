@@ -6129,6 +6129,7 @@ mod tests {
         let store = RaftShardStore::new(1, nodes.clone(), None);
         store.set_shard_voters(shard(1), vec![2, 3, 4]);
         assert_eq!(store.voter_peers(shard(1)), of(&[2, 3]), "nobody knows 4");
+        assert_eq!(store.addr_of(4), None);
 
         nodes.replace(all(&[1, 2, 3, 4]));
         store.set_shard_voters(shard(1), vec![2, 3, 4]);
