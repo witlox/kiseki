@@ -786,6 +786,10 @@ async fn writes_wait_for_nodes_that_are_away() {
         let (_, told) = c.write(&fh, 0, &data).await;
         nodes.only(&[0]);
         assert_eq!(c.commit(&fh).await.0, DELAY);
+        // I-V2: nor does a reader get the file as it was before.
+        let read = c.ctx().read(&fh, 0, 99).await.map(|read| read.data);
+        let again = matches!(read, Err(GatewayError::ServiceUnavailable(_)));
+        assert!(again, "{read:?}");
         nodes.all();
         let (status, verifier) = c.commit(&fh).await;
         assert_eq!((status, &verifier[..]), (OK, &told[4..]));

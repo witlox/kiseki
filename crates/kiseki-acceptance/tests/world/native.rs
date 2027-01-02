@@ -13,7 +13,6 @@ use std::sync::Arc;
 
 use kiseki_client::native::NativeClient;
 use kiseki_common::ids::{CompositionId, NamespaceId, OrgId};
-use kiseki_proto::v1::native as np;
 
 /// One entry per named client (`client-a`, `client-b`, ...). Holds
 /// the dialled tonic Channel + the SAN URI on the cert + the tenant
@@ -64,9 +63,6 @@ pub struct NativeWorld {
     /// Audit-event sightings during the scenario — tracked through a
     /// hookable `AuditSink` injected into the SanInterceptor.
     pub audit_security_events: Vec<(String, Option<String>)>,
-    /// Optional crypto boundary the scenario set on the namespace
-    /// before exercising it (default: ServerOnly).
-    pub crypto_boundary: Option<String>,
     /// Topology version observed on the most recent successful RPC's
     /// trailing metadata, when the step captured it.
     pub last_topology_version: Option<u64>,
@@ -79,9 +75,6 @@ pub struct NativeWorld {
     /// scenarios set this from the "the local client environment
     /// has X available" Given step.
     pub local_capabilities: Option<kiseki_client::native::LocalCapabilities>,
-    /// Per-node edge-selection outcomes captured by the `When the
-    /// client opens connections...` step. Keyed by node_id.
-    pub edge_selections: HashMap<u64, kiseki_client::native::EdgeSelection>,
     /// Synthetic ConnectionPool driven by the @binding-restart /
     /// @drain scenarios.
     pub connection_pool: Option<std::sync::Arc<kiseki_client::native::ConnectionPool>>,
@@ -99,11 +92,6 @@ pub struct NativeWorld {
     /// `TcpFramedClient::connect_plaintext` handshake succeeds.
     /// The handles abort on Drop (scenario teardown).
     pub synthetic_listeners: Vec<tokio::task::JoinHandle<()>>,
-    /// Per-scenario typed scratch space — keyed by step-defined
-    /// strings, values are `Box<dyn Any + Send + Sync>` so a new
-    /// scenario family can stash an arbitrary type without adding a
-    /// dedicated field.
-    pub scratch: HashMap<String, Box<dyn std::any::Any + Send + Sync>>,
 }
 
 /// Captured selector outcome for `@binding-probe` scenarios. Either

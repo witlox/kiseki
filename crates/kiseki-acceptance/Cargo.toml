@@ -8,11 +8,6 @@ license.workspace = true
 repository.workspace = true
 publish = false  # internal crate; only kiseki-client publishes (release.yml)
 
-# Test-only crate — no library.
-[lib]
-name = "kiseki_acceptance"
-path = "tests/acceptance.rs"
-
 [[test]]
 name = "acceptance"
 harness = false

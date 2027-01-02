@@ -7,16 +7,13 @@
 //!
 //! @integration steps MUST NOT use any field in this struct.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use kiseki_advisory::budget::{BudgetConfig, BudgetEnforcer};
 use kiseki_advisory::workflow::WorkflowTable;
 use kiseki_audit::store::AuditLog;
 use kiseki_chunk::store::ChunkStore;
-use kiseki_common::advisory::*;
 use kiseki_common::ids::*;
-use kiseki_common::time::*;
 use kiseki_common::KeyEpoch;
 use kiseki_composition::composition::CompositionStore;
 use kiseki_composition::namespace::Namespace;
@@ -62,7 +59,6 @@ pub struct LegacyState {
     pub persistent_temp_dir: Option<tempfile::TempDir>,
 
     // TCP transport endpoints
-    pub tcp_endpoints: HashMap<String, std::net::SocketAddr>,
     pub tcp_shutdowns: Vec<Arc<std::sync::atomic::AtomicBool>>,
     pub s3_tasks: Vec<tokio::task::JoinHandle<()>>,
     /// The gateway's hydrators, one per shard, as every server runs them.
@@ -209,7 +205,6 @@ impl LegacyState {
             last_delta: None,
             persistent_shard_store: None,
             persistent_temp_dir: None,
-            tcp_endpoints: HashMap::new(),
             tcp_shutdowns: Vec::new(),
             s3_tasks: Vec::new(),
             hydrators: Vec::new(),

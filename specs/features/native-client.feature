@@ -12,7 +12,9 @@ Feature: Native Client — Client-side library with FUSE, encryption, and transp
 
   # --- Bootstrap and discovery ---
 
-  @library
+  # Not built: a client does not look for shards, views and gateways. It is given the
+  # addresses of nodes (--endpoint, --seeds), and needs nothing but those.
+  @library @deferred-feature
   Scenario: Client bootstraps without control plane access
     Given the compute node is on the SAN fabric only (no control plane network)
     When the native client initializes
@@ -22,7 +24,9 @@ Feature: Native Client — Client-side library with FUSE, encryption, and transp
     And it is ready to serve reads and writes
     And no direct control plane connectivity was required
 
-  @library
+  # Not built: the client has one transport, TCP. `TransportSelector` in kiseki-client is
+  # asked by nothing.
+  @library @deferred-feature
   Scenario: Client selects best available transport
     Given the compute node has:
       | transport    | available |
@@ -43,7 +47,9 @@ Feature: Native Client — Client-side library with FUSE, encryption, and transp
 
   # --- RDMA path ---
 
-  @library
+  # Not built: as above. Sealed content comes over the sealed link (I-NG25,
+  # native-gateway.feature), over TCP.
+  @library @deferred-feature
   Scenario: One-sided RDMA read for pre-encrypted chunks
     Given the transport is libfabric/CXI with one-sided RDMA capability
     And chunk "c50" is stored as system-encrypted ciphertext on a storage node
@@ -57,15 +63,12 @@ Feature: Native Client — Client-side library with FUSE, encryption, and transp
 
   # @unit scenario "Native client process crashes" → kiseki-client/src/fuse_fs.rs::crash_semantics_committed_survives
 
-  @library
-  Scenario: Storage node unreachable — chunk read fails
-    Given the native client requests chunk "c50" from a storage node
-    And the storage node is unreachable
-    Then the client attempts to read from an EC peer or replica
-    And if an alternative source exists, the read succeeds
-    And if no alternative exists, the read fails with EIO
+  # A client reads through a node, and that node asks the others: "Read survives leader
+  # failure (D-1)" (multi-node-raft.feature), and "6-node EC read fails when 3 fragments
+  # are unrecoverable" (chunk-storage.feature).
 
-  @library
+  # Not built: as above.
+  @library @deferred-feature
   Scenario: Transport failover — CXI to TCP
     Given the native client is using libfabric/CXI
     When the CXI transport fails (NIC issue, fabric partition)
@@ -76,7 +79,9 @@ Feature: Native Client — Client-side library with FUSE, encryption, and transp
 
   # --- Discovery protocol (ADR-008) ---
 
-  @library
+  # Not built: a mount that reaches none of its seeds ends with an error. It does not try
+  # again by itself.
+  @library @deferred-feature
   Scenario: All seed endpoints unreachable — discovery fails
     Given the native client is configured with seed list [node1:9100, node2:9100]
     And both seed endpoints are unreachable
@@ -85,7 +90,8 @@ Feature: Native Client — Client-side library with FUSE, encryption, and transp
     And the client retries with exponential backoff
     And the workload receives EIO until discovery succeeds
 
-  @library
+  # Not built: as above, there is no discovery.
+  @library @deferred-feature
   Scenario: Discovery returns shard and view topology
     Given the native client connects to seed endpoint node1:9100
     When it sends a discovery request
@@ -113,13 +119,9 @@ Feature: Native Client — Client-side library with FUSE, encryption, and transp
     When the workload creates an empty file "touch-target" via FUSE
     Then the create returns success and reading the file returns zero bytes
 
-  @library
-  Scenario: Multiple clients writing to the same file concurrently
-    Given two native client instances on different compute nodes
-    And both write to /mnt/kiseki/trials/shared-log.txt
-    Then writes from both clients are serialized in the shard (Raft ordering)
-    And the final state reflects a total order of all writes
-    And neither client's writes are lost (though interleaving is possible)
+  # Two clients that write into one file: kiseki-client/tests/fuse_shred.rs
+  # (two_mounts_write_one_file) and kiseki-gateway/tests/posix_verbs.rs
+  # (ranges_written_through_two_servers_are_all_there).
 
   # @unit scenario "FUSE mount with read-only namespace" → kiseki-client/src/fuse_fs.rs::read_only_namespace_rejects_writes
 

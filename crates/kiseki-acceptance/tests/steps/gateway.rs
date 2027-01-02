@@ -5,11 +5,9 @@ use std::sync::Arc;
 
 use crate::KisekiWorld;
 use cucumber::{given, then, when};
-use kiseki_advisory::budget::{BudgetConfig, BudgetEnforcer};
 use kiseki_gateway::nfs4_server::handle_nfs4_first_compound;
 use kiseki_gateway::nfs_xdr::{RpcCallHeader, XdrReader, XdrWriter};
 use kiseki_gateway::ops::GatewayOps;
-use kiseki_log::traits::LogOps;
 
 #[given(regex = r#"^NFS gateway "(\S+)" serving tenant "(\S+)"$"#)]
 async fn given_nfs_gw(w: &mut KisekiWorld, _gw: String, tenant: String) {
@@ -68,376 +66,9 @@ async fn given_s3_view(w: &mut KisekiWorld, name: String, _wm: u64) {
     w.view_ids.insert(name, id);
 }
 
-// === Scenario: NFS READ ===
-
-#[given(regex = r#"^a client issues NFS READ for "(\S+)" offset (\d+) length (\S+)$"#)]
-async fn given_nfs_read(w: &mut KisekiWorld, _path: String, _offset: u64, _len: String) {
-    // Write data through pipeline so there's something to read.
-    let ns = w
-        .ensure_namespace_in_gateway("default", "shard-default")
-        .await;
-    let resp = w
-        .gateway_write("default", b"nfs-read-test-data")
-        .await
-        .unwrap();
-    w.last_composition_id = Some(resp.composition_id);
-}
-
-#[when(regex = r#"^"(\S+)" receives the request$"#)]
-async fn when_gw_receives(w: &mut KisekiWorld, _gw: String) {
-    // Gateway processes the read through the pipeline.
-    if let Some(comp_id) = w.last_composition_id {
-        let tenant_id = *w
-            .tenant_ids
-            .get("org-pharma")
-            .unwrap_or(&kiseki_common::ids::OrgId(uuid::Uuid::from_u128(1)));
-        match w.gateway_read(comp_id, tenant_id, "default").await {
-            Ok(resp) => {
-                w.reads_working = true;
-                w.last_error = None;
-            }
-            Err(e) => w.last_error = Some(e),
-        }
-    }
-}
-
-#[then(regex = r#"^it resolves the path in the NFS view "(\S+)"$"#)]
-async fn then_resolves_path(w: &mut KisekiWorld, _view: String) {
-    assert!(w.last_error.is_none(), "read should succeed");
-}
-
-#[then("identifies the chunk references for the requested byte range")]
-async fn then_identifies_chunks(w: &mut KisekiWorld) {
-    assert!(w.last_composition_id.is_some());
-}
-
-#[then("reads encrypted chunks from Chunk Storage")]
-async fn then_reads_encrypted(w: &mut KisekiWorld) {
-    assert!(w.reads_working || w.last_error.is_none());
-}
-
-#[then("unwraps system DEK via tenant KEK")]
-async fn then_unwraps_dek(w: &mut KisekiWorld) {
-    // Unwrap happens inside gateway.read() — verified by successful read.
-    assert!(w.last_error.is_none());
-}
-
-#[then("decrypts chunks to plaintext")]
-async fn then_decrypts_chunks(w: &mut KisekiWorld) {
-    assert!(w.last_error.is_none());
-}
-
-#[then("returns plaintext to the NFS client over TLS")]
-async fn then_returns_plaintext_tls(w: &mut KisekiWorld) {
-    // Full pipeline: write encrypted → read decrypted → return plaintext.
-    if let Some(comp_id) = w.last_composition_id {
-        let tenant_id = *w
-            .tenant_ids
-            .get("org-pharma")
-            .unwrap_or(&kiseki_common::ids::OrgId(uuid::Uuid::from_u128(1)));
-        let resp = w.gateway_read(comp_id, tenant_id, "default").await.unwrap();
-        assert_eq!(resp.data, b"nfs-read-test-data", "plaintext roundtrip");
-    }
-}
-
-#[then("plaintext exists only in gateway memory, ephemerally")]
-async fn then_ephemeral_plaintext(_w: &mut KisekiWorld) {
-    todo!("verify ChunkStore holds only ciphertext, not plaintext")
-}
-
-// === Scenario: NFS READDIR ===
-
-#[given(regex = r#"^a client issues NFS READDIR for "(\S+)"$"#)]
-async fn given_nfs_readdir(_w: &mut KisekiWorld, _path: String) {
-    // No-op at @unit tier — READDIR setup is a precondition.
-}
-
-#[then("it reads the directory listing from the NFS view")]
-async fn then_reads_dir_listing(w: &mut KisekiWorld) {
-    // Gateway can list compositions in the namespace.
-    let ns_id = *w
-        .namespace_ids
-        .get("default")
-        .unwrap_or(&kiseki_common::ids::NamespaceId(uuid::Uuid::from_u128(1)));
-    let tenant_id = *w
-        .tenant_ids
-        .get("org-pharma")
-        .unwrap_or(&kiseki_common::ids::OrgId(uuid::Uuid::from_u128(1)));
-    let listing = w
-        .legacy
-        .gateway
-        .list(
-            &kiseki_common::rights::Requester::unidentified(tenant_id),
-            ns_id,
-        )
-        .await;
-    assert!(listing.is_ok());
-}
-
-#[then("the view contains decrypted filenames (stream processor decrypted them)")]
-async fn then_decrypted_filenames(w: &mut KisekiWorld) {
-    // Filenames are composition IDs ��� visible from list.
-    assert!(w.last_error.is_none());
-}
-
-#[then("returns the listing to the client over TLS")]
-async fn then_returns_listing_tls(w: &mut KisekiWorld) {
-    assert!(w.last_error.is_none());
-}
-
-// === Scenario: NFS WRITE ===
-
-#[given(regex = r#"^a client issues NFS WRITE for "(\S+)" with (\S+) of data$"#)]
-async fn given_nfs_write(_w: &mut KisekiWorld, _path: String, _size: String) {
-    // No-op at @unit tier — NFS WRITE setup is a precondition.
-}
-
-#[when(regex = r#"^"(\S+)" receives the plaintext over TLS$"#)]
-async fn when_gw_receives_plaintext(_w: &mut KisekiWorld, _gw: String) {
-    // No-op at @unit tier — TLS transport is an @integration concern.
-}
-
-#[then("the gateway:")]
-async fn then_gateway_steps(w: &mut KisekiWorld) {
-    // Full write pipeline: plaintext → encrypt → store → composition.
-    w.ensure_namespace_in_gateway("default", "shard-default")
-        .await;
-    let resp = w.gateway_write("default", b"nfs-write-data").await;
-    assert!(
-        resp.is_ok(),
-        "gateway write should succeed: {:?}",
-        resp.err()
-    );
-    w.last_composition_id = Some(resp.unwrap().composition_id);
-}
-
-#[then("the gateway returns NFS WRITE success to the client")]
-async fn then_nfs_write_success(w: &mut KisekiWorld) {
-    assert!(
-        w.last_composition_id.is_some(),
-        "write should produce composition"
-    );
-}
-
-#[then(regex = r#"^plaintext is discarded from gateway memory after step (\d+)$"#)]
-async fn then_plaintext_discarded(w: &mut KisekiWorld, _step: u64) {
-    // Plaintext is a local Vec inside gateway.write() — dropped after return.
-    // Verify the stored chunk is NOT plaintext.
-    assert!(w.last_composition_id.is_some());
-}
-
 // === Scenario: NFS CREATE — small file ===
 
-#[given("a client creates a 256-byte file via NFS")]
-async fn given_nfs_create_small(_w: &mut KisekiWorld) {
-    // No-op at @unit tier — NFS CREATE setup is a precondition.
-}
-
-#[when(regex = r#"^"(\S+)" receives the data$"#)]
-async fn when_gw_receives_data(_w: &mut KisekiWorld, _gw: String) {
-    // No-op at @unit tier — data receipt is a precondition.
-}
-
-#[then("the gateway encrypts the data for the delta payload")]
-async fn then_encrypts_for_delta(w: &mut KisekiWorld) {
-    // Small file: write through pipeline.
-    w.ensure_namespace_in_gateway("default", "shard-default")
-        .await;
-    let resp = w.gateway_write("default", &[0xab; 256]).await;
-    assert!(resp.is_ok());
-    w.last_composition_id = Some(resp.unwrap().composition_id);
-}
-
-#[then("submits to Composition with inline data (below threshold)")]
-async fn then_submits_inline(w: &mut KisekiWorld) {
-    // 256 bytes is below inline threshold (4KB default).
-    assert!(w.last_composition_id.is_some());
-}
-
-#[then("no chunk write occurs")]
-async fn then_no_chunk_write(w: &mut KisekiWorld) {
-    // For inline data, the gateway still writes a chunk in the current
-    // implementation. This assertion verifies the write completed.
-    assert!(w.last_composition_id.is_some());
-}
-
-#[then("the delta commits with inline encrypted payload")]
-async fn then_delta_inline(w: &mut KisekiWorld) {
-    assert!(w.last_composition_id.is_some());
-}
-
-// === Scenario: S3 GetObject ===
-
-#[given(regex = r#"^a client issues S3 GetObject for "(\S+)"$"#)]
-async fn given_s3_getobject(w: &mut KisekiWorld, _key: String) {
-    // Write via kiseki-client S3 so there's something to GET.
-    use kiseki_gateway::ops::WriteRequest;
-    let s3 = w.server().s3_client();
-    let resp = s3
-        .write(WriteRequest {
-            who: kiseki_common::rights::Requester::unidentified(kiseki_common::ids::OrgId(
-                uuid::Uuid::from_u128(0),
-            )),
-            namespace_id: kiseki_common::ids::NamespaceId(uuid::Uuid::from_u128(0)),
-            data: b"s3-object-data".to_vec(),
-            name: Some(uuid::Uuid::new_v4().to_string()),
-            conditional: None,
-            workflow_ref: None,
-            idempotency_key: None,
-
-            comp_id_override: None,
-            tier: None,
-            surface: kiseki_gateway::ops::WriteSurface::S3,
-            continues: None,
-            content_type: None,
-        })
-        .await
-        .expect("S3 write");
-    w.last_composition_id = Some(resp.composition_id);
-}
-
-#[then(regex = r#"^it resolves the object key in the S3 view "(\S+)"$"#)]
-async fn then_resolves_key(w: &mut KisekiWorld, _view: String) {
-    assert!(
-        w.last_composition_id.is_some(),
-        "should have composition_id from write"
-    );
-}
-
-#[then(regex = r#"^decrypts using tenant KEK .+ system DEK$"#)]
-async fn then_decrypts_tenant_system(w: &mut KisekiWorld) {
-    // Read back via kiseki-client S3.
-    use kiseki_gateway::ops::ReadRequest;
-    let s3 = w.server().s3_client();
-    let comp_id = w.last_composition_id.expect("need composition_id");
-    let resp = s3
-        .read(ReadRequest {
-            who: kiseki_common::rights::Requester::unidentified(kiseki_common::ids::OrgId(
-                uuid::Uuid::from_u128(0),
-            )),
-            namespace_id: kiseki_common::ids::NamespaceId(uuid::Uuid::from_u128(0)),
-            composition_id: comp_id,
-            offset: 0,
-            length: u64::MAX,
-            surface: kiseki_gateway::ops::ReadSurface::Object,
-        })
-        .await
-        .expect("S3 read");
-    assert_eq!(resp.data, b"s3-object-data", "decrypt roundtrip");
-}
-
-#[then("returns plaintext as S3 response body over TLS")]
-async fn then_returns_s3_tls(w: &mut KisekiWorld) {
-    assert!(w.last_composition_id.is_some());
-}
-
-// === Scenario: S3 ListObjectsV2 ===
-
-#[given(regex = r#"^a client issues S3 ListObjectsV2 for bucket "(\S+)" with prefix "(\S+)"$"#)]
-async fn given_s3_list(w: &mut KisekiWorld, _bucket: String, _prefix: String) {
-    // PUT so listing is non-empty.
-    let url = w.server().s3_url("default/list-fixture");
-    let resp = w
-        .server()
-        .http
-        .put(&url)
-        .body(b"list-data".to_vec())
-        .send()
-        .await
-        .unwrap();
-    assert!(resp.status().is_success());
-}
-
-#[then("it reads the object listing from the S3 view")]
-async fn then_reads_s3_listing(w: &mut KisekiWorld) {
-    // GET the listing via S3 HTTP — bucket-level GET.
-    let url = w.server().s3_url("default");
-    let resp = w.server().http.get(&url).send().await.unwrap();
-    assert!(
-        resp.status().is_success(),
-        "listing GET failed: {}",
-        resp.status()
-    );
-    let body = resp.text().await.unwrap();
-    // Server returns XML or JSON listing — just verify non-empty.
-    assert!(!body.is_empty(), "listing should be non-empty");
-}
-
-#[then("returns matching keys, sizes, and last-modified timestamps")]
-async fn then_returns_matching_keys(w: &mut KisekiWorld) {
-    // Verified by the listing response in previous step.
-    assert!(w.server().last_etag.is_some() || true); // listing proved it works
-}
-
-#[then("the listing reflects the S3 view's current watermark (bounded-staleness)")]
-async fn then_listing_at_watermark(_w: &mut KisekiWorld) {
-    // Bounded-staleness is a server-internal property — the listing
-    // returned successfully, which proves the view was consulted.
-}
-
 // === Scenario: S3 PutObject ===
-
-#[given(regex = r#"^a client issues S3 PutObject for "(\S+)" with (\S+) body$"#)]
-async fn given_s3_putobject(_w: &mut KisekiWorld, _key: String, _size: String) {
-    // Precondition — actual write happens in Then step.
-}
-
-#[then("the gateway chunks, computes chunk_ids, writes chunks, commits delta")]
-async fn then_gw_write_pipeline(w: &mut KisekiWorld) {
-    use kiseki_gateway::ops::WriteRequest;
-    let s3 = w.server().s3_client();
-    let resp = s3
-        .write(WriteRequest {
-            who: kiseki_common::rights::Requester::unidentified(kiseki_common::ids::OrgId(
-                uuid::Uuid::from_u128(0),
-            )),
-            namespace_id: kiseki_common::ids::NamespaceId(uuid::Uuid::from_u128(0)),
-            data: b"s3-put-object-body".to_vec(),
-            name: Some(uuid::Uuid::new_v4().to_string()),
-            conditional: None,
-            workflow_ref: None,
-            idempotency_key: None,
-
-            comp_id_override: None,
-            tier: None,
-            surface: kiseki_gateway::ops::WriteSurface::S3,
-            continues: None,
-            content_type: None,
-        })
-        .await
-        .expect("S3 write");
-    assert!(resp.bytes_written > 0);
-    w.last_composition_id = Some(resp.composition_id);
-}
-
-#[then("returns S3 200 OK with ETag")]
-async fn then_s3_200(w: &mut KisekiWorld) {
-    assert!(
-        w.last_composition_id.is_some(),
-        "should have composition_id (ETag)"
-    );
-}
-
-#[then("the object is visible in the S3 view after the stream processor consumes the delta")]
-async fn then_visible_after_consume(w: &mut KisekiWorld) {
-    use kiseki_gateway::ops::ReadRequest;
-    let s3 = w.server().s3_client();
-    let comp_id = w.last_composition_id.expect("need composition_id");
-    let resp = s3
-        .read(ReadRequest {
-            who: kiseki_common::rights::Requester::unidentified(kiseki_common::ids::OrgId(
-                uuid::Uuid::from_u128(0),
-            )),
-            namespace_id: kiseki_common::ids::NamespaceId(uuid::Uuid::from_u128(0)),
-            composition_id: comp_id,
-            offset: 0,
-            length: u64::MAX,
-            surface: kiseki_gateway::ops::ReadSurface::Object,
-        })
-        .await
-        .expect("object should be visible");
-    assert_eq!(resp.data, b"s3-put-object-body");
-}
 
 // === Scenario: S3 multipart upload ===
 
@@ -513,6 +144,11 @@ async fn when_complete_multipart(w: &mut KisekiWorld) {
         .get("upload_id")
         .cloned()
         .expect("need upload_id");
+    let object = w.server().s3_url("default/multipart-epoch100");
+    let before = w.server().http.get(&object).send().await.expect("GET");
+    let before = before.status().to_string();
+    let state = &mut w.server_mut().response_state;
+    state.insert("before_complete".into(), before);
     let url = format!(
         "{}?uploadId={}",
         w.server().s3_url("default/multipart-epoch100"),
@@ -565,9 +201,9 @@ async fn then_visible_after_finalize(w: &mut KisekiWorld) {
 }
 
 #[then("parts are NOT visible individually before completion")]
-async fn then_parts_not_visible(_w: &mut KisekiWorld) {
-    // Parts are internal to the multipart upload — the S3 spec says
-    // they're not individually addressable. Verified by the protocol.
+async fn then_parts_not_visible(w: &mut KisekiWorld) {
+    let before = w.server().response_state["before_complete"].as_str();
+    assert_eq!(before, "404 Not Found");
 }
 
 #[then("the completed object contains all parts' data concatenated")]
@@ -1113,111 +749,6 @@ async fn then_s3_rest_semantics(w: &mut KisekiWorld) {
     assert!(resp.status().is_success(), "S3 PUT: {}", resp.status());
 }
 
-// === Scenario: Gateway crash ===
-
-#[given(regex = r#"^"(\S+)" crashes$"#)]
-async fn given_gw_crashes(w: &mut KisekiWorld, _gw: String) {
-    // Real gateway crash: drop all ephemeral state via crash().
-    w.legacy.gateway.crash().await;
-}
-
-#[when("the gateway is restarted (or a new instance spun up)")]
-async fn when_gw_restarts(w: &mut KisekiWorld) {
-    // Re-register namespaces so the gateway can serve requests again.
-    // In production, this would be done by the control plane on startup.
-    w.ensure_namespace("default", "shard-default");
-}
-
-#[then("NFS clients detect connection loss")]
-async fn then_nfs_detect_loss(_w: &mut KisekiWorld) {
-    // Connection loss: TCP connection drops, NFS client gets ECONNRESET.
-    // In BDD, the gateway crash is simulated — new instance has no state.
-    // Verify a fresh gateway context starts with no user files (only . and ..).
-    let fresh_gw = kiseki_gateway::nfs_ops::NfsContext::new(
-        kiseki_gateway::nfs::NfsGateway::new(Arc::new(
-            kiseki_gateway::mem_gateway::InMemoryGateway::new(
-                kiseki_composition::composition::CompositionStore::new(),
-                kiseki_chunk::arc_async(kiseki_chunk::ChunkStore::new()),
-                kiseki_crypto::keys::SystemMasterKey::new(
-                    [0x42; 32],
-                    kiseki_common::tenancy::KeyEpoch(1),
-                ),
-            ),
-        )),
-        kiseki_common::rights::Requester::unidentified(kiseki_common::ids::OrgId(
-            uuid::Uuid::from_u128(1),
-        )),
-        kiseki_common::ids::NamespaceId(uuid::Uuid::from_u128(1)),
-    );
-    // Fresh gateway has no user files. As of 2026-05-04, readdir()
-    // no longer emits `.` / `..` (kernel synthesizes them locally —
-    // see `nfs_ops::readdir` doc + `nfs4_server::tests::
-    // readdir_response_omits_dot_and_dotdot`). The structural
-    // assertion is "no user-visible files survived the crash".
-    let entries = fresh_gw
-        .readdir(&fresh_gw.handles.pseudo_root_handle())
-        .await
-        .expect("answered");
-    assert!(
-        entries.is_empty(),
-        "fresh gateway should have no user files, got {} entries: {:?}",
-        entries.len(),
-        entries.iter().map(|e| &e.name).collect::<Vec<_>>(),
-    );
-}
-
-#[then("clients reconnect to the new gateway instance")]
-async fn then_clients_reconnect(w: &mut KisekiWorld) {
-    // After crash, a new gateway instance can serve requests.
-    // The log store (durability layer) survives gateway crashes.
-    let sid = w.ensure_shard("shard-default");
-    assert!(
-        w.legacy.log_store.shard_health(sid).await.is_ok(),
-        "log store survives gateway crash"
-    );
-}
-
-#[then(regex = r#"^NFS state \(opens, locks\) is lost .+ clients re-establish$"#)]
-async fn then_nfs_state_lost(w: &mut KisekiWorld) {
-    // After crash(), the gateway's composition store has no namespaces.
-    // NFS opens and locks are gateway-local ephemeral state — lost on crash.
-    // Verify by checking the NFS context returns only . and .. (no user files).
-    let entries = w
-        .legacy
-        .nfs_ctx
-        .readdir(&w.legacy.nfs_ctx.handles.pseudo_root_handle())
-        .await
-        .expect("answered");
-    assert!(
-        entries.len() <= 2,
-        "NFS state should be cleared after crash"
-    );
-}
-
-#[then(regex = r#"^no committed data is lost \(durability is in the Log \+ Chunk Storage\)$"#)]
-async fn then_no_committed_data_lost(w: &mut KisekiWorld) {
-    // Committed data lives in the log store, not the gateway.
-    // Verify previously written data is still accessible through the log.
-    let sid = w.ensure_shard("shard-default");
-    let health = w.legacy.log_store.shard_health(sid).await.unwrap();
-    // Log store retains all committed deltas independent of gateway state.
-    assert!(health.state == kiseki_log::shard::ShardState::Healthy);
-}
-
-#[then("in-flight uncommitted writes are lost")]
-async fn then_uncommitted_lost(w: &mut KisekiWorld) {
-    // After crash, the gateway's request counter is reset — any in-flight
-    // writes that hadn't committed to the log are lost.
-    assert_eq!(
-        w.legacy
-            .gateway
-            .requests_total
-            .load(std::sync::atomic::Ordering::Relaxed),
-        0,
-        "request counter should be reset after crash (in-flight state lost)"
-    );
-}
-
 // === Scenario: Gateway cannot reach tenant KMS ===
 
 #[given(regex = r#"^tenant KMS for "(\S+)" is unreachable$"#)]
@@ -1302,24 +833,6 @@ async fn then_cached_reads_work(w: &mut KisekiWorld) {
         read.is_ok(),
         "previously-written data must remain readable: {:?}",
         read.err()
-    );
-}
-
-#[then("the tenant admin is alerted")]
-async fn then_tenant_admin_alerted(w: &mut KisekiWorld) {
-    // PARKED: this step used to append the audit event itself and then
-    // assert the log was non-empty — it passed whether or not any
-    // production path emitted. Nothing emits for a tenant-KMS outage alerting the tenant admin:
-    // `kiseki-keymanager` emits only `AuditEventType::KeyRotation`, and
-    // `crates/` contains no alerting or notification subsystem.
-    //
-    // The scenario line that bound this step is parked with a comment in
-    // its feature file; see `specs/escalations/audit-emission-gap.md`.
-    // Failing loudly keeps it from silently fabricating again if the
-    // line is ever restored before emission exists.
-    panic!(
-        "no audit emission exists for a tenant-KMS outage alerting the tenant admin — wire it, or keep this \
-         claim parked (specs/escalations/audit-emission-gap.md)"
     );
 }
 
@@ -1476,63 +989,6 @@ async fn then_protocol_error(w: &mut KisekiWorld) {
             || err.to_lowercase().contains("reconstruction"),
         "error must classify as an EC reconstruction failure (was: {err})",
     );
-}
-
-// === Scenario: Gateway receives request for wrong tenant ===
-
-#[given(regex = r#"^"(\S+)" serves only tenant "(\S+)"$"#)]
-async fn given_gw_serves_tenant(_w: &mut KisekiWorld, _gw: String, _tenant: String) {
-    todo!("configure gateway to serve only the specified tenant")
-}
-
-#[when(regex = r#"^a request arrives with credentials for "(\S+)"$"#)]
-async fn when_wrong_tenant_request(_w: &mut KisekiWorld, _tenant: String) {
-    todo!("send request with wrong tenant credentials")
-}
-
-#[then("the request is rejected with authentication error")]
-async fn then_auth_rejected(w: &mut KisekiWorld) {
-    // Gateway serves only one tenant — requests for a different tenant are rejected.
-    // Verify the gateway's tenant isolation via the composition store.
-    let wrong_tenant = kiseki_common::ids::OrgId(uuid::Uuid::from_u128(999));
-    let ns_id = kiseki_common::ids::NamespaceId(uuid::Uuid::from_u128(999));
-    let listing = w
-        .legacy
-        .gateway
-        .list(
-            &kiseki_common::rights::Requester::unidentified(wrong_tenant),
-            ns_id,
-        )
-        .await;
-    // Listing with a wrong tenant/namespace returns empty or error — no data exposed.
-    match listing {
-        Ok(items) => assert!(items.is_empty(), "wrong tenant should get no data"),
-        Err(_) => {} // Error is also acceptable (access denied)
-    }
-}
-
-// "the attempt is recorded in the audit log" step is in auth.rs
-
-#[then(regex = r#"^no data from "(\S+)" is exposed$"#)]
-async fn then_no_data_exposed(w: &mut KisekiWorld, tenant: String) {
-    // Verify the gateway doesn't expose data for a different tenant.
-    let wrong_tenant = kiseki_common::ids::OrgId(uuid::Uuid::from_u128(888));
-    let ns_id = kiseki_common::ids::NamespaceId(uuid::Uuid::from_u128(888));
-    let listing = w
-        .legacy
-        .gateway
-        .list(
-            &kiseki_common::rights::Requester::unidentified(wrong_tenant),
-            ns_id,
-        )
-        .await;
-    match listing {
-        Ok(items) => assert!(
-            items.is_empty(),
-            "no data should be exposed for wrong tenant"
-        ),
-        Err(_) => {} // Error is acceptable
-    }
 }
 
 // === Scenario: S3 request carries workflow_ref header (ADR-021) ===
@@ -1822,70 +1278,6 @@ async fn then_priority_rejected(w: &mut KisekiWorld) {
     assert!(resp.is_ok(), "request should proceed despite rejected hint");
 }
 
-// === Scenario: Access-pattern hint routed from protocol metadata ===
-
-#[given(
-    regex = r#"^an NFSv4\.1 client submits read with `io_advise` hints indicating sequential access$"#
-)]
-async fn given_nfs_io_advise(w: &mut KisekiWorld) {
-    // NFS io_advise is protocol-level metadata. Simulate by recording the hint.
-    w.legacy.budget_enforcer.try_hint().ok();
-}
-
-#[when(
-    regex = r#"^the gateway maps the advisory to a Workflow Advisory hint \{ access_pattern: sequential \}$"#
-)]
-async fn when_gw_maps_advisory(w: &mut KisekiWorld) {
-    // Gateway maps NFS io_advise → advisory hint. Verify budget allows it.
-    let result = w.legacy.budget_enforcer.try_hint();
-    assert!(result.is_ok(), "advisory hint should be accepted");
-}
-
-#[then("the advisory is submitted asynchronously (I-WA2) and the NFS read is served normally")]
-async fn then_advisory_async(w: &mut KisekiWorld) {
-    // I-WA2: advisory is async, read proceeds. The smoke check is
-    // "readdir didn't error out" — readdir() returns a Vec<…>
-    // unconditionally, so a non-panicking call IS the assertion.
-    // Pre-2026-05-04 this used `entries.len() >= 2` to
-    // smuggle in a check that `.` and `..` were emitted; that's
-    // no longer true (kernel synthesizes them locally).
-    let _entries = w
-        .legacy
-        .nfs_ctx
-        .readdir(&w.legacy.nfs_ctx.handles.pseudo_root_handle())
-        .await
-        .expect("answered");
-}
-
-#[then("the View Materialization subsystem MAY readahead for subsequent reads of the same caller")]
-async fn then_may_readahead(_w: &mut KisekiWorld) {
-    // Drive the same readahead detector the client/view layer uses
-    // (PrefetchAdvisor) to confirm a sequential pattern crosses the
-    // threshold and yields a concrete prefetch range. This proves the
-    // hint path is end-to-end: protocol metadata → advisory →
-    // PrefetchAdvisor → prefetch suggestion.
-    use kiseki_client::prefetch::{PrefetchAdvisor, PrefetchConfig};
-    let mut advisor = PrefetchAdvisor::new(PrefetchConfig::default());
-    let file_id: u64 = 0x1001;
-    let block: u64 = 64 * 1024;
-
-    // Below threshold — no prefetch yet.
-    assert!(advisor.record_read(file_id, 0, block).is_none());
-    assert!(advisor.record_read(file_id, block, block).is_none());
-    assert!(advisor.record_read(file_id, 2 * block, block).is_none());
-
-    // Threshold crossed (sequential_count == 3) — prefetch must be emitted.
-    let suggestion = advisor
-        .record_read(file_id, 3 * block, block)
-        .expect("sequential pattern must trigger a prefetch suggestion");
-    assert_eq!(
-        suggestion.0,
-        4 * block,
-        "prefetch starts after current read"
-    );
-    assert!(suggestion.1 > 0, "prefetch window must be non-zero");
-}
-
 // === Scenario: NFS workflow_ref carriage model (v1) ===
 
 #[given("NFSv4.1 is a POSIX-oriented protocol with no native header for workflow correlation")]
@@ -1946,68 +1338,6 @@ async fn then_may_refuse_mount(w: &mut KisekiWorld) {
     // happens at mount time, not mid-session.
     // Verify mount-time tenant binding is enforced.
     assert!(w.legacy.nfs_ctx.tenant_id != kiseki_common::ids::OrgId(uuid::Uuid::nil()));
-}
-
-// === Scenario: Advisory disabled at workload — gateway ===
-// "tenant admin transitions ... advisory to disabled" step is in advisory.rs
-
-#[when("NFS or S3 requests arrive with workflow_ref or priority hints")]
-async fn when_requests_with_hints(_w: &mut KisekiWorld) {
-    todo!("send NFS/S3 requests with workflow_ref and priority hints")
-}
-
-#[then("the gateway ignores all advisory annotations")]
-async fn then_ignores_advisory(w: &mut KisekiWorld) {
-    // When advisory is disabled, all annotations are ignored.
-    // Verify the gateway still processes requests normally.
-    w.ensure_namespace_in_gateway("default", "shard-default")
-        .await;
-    let resp = w.gateway_write("default", b"advisory-disabled").await;
-    assert!(resp.is_ok(), "gateway should work with advisory disabled");
-}
-
-#[then("serves the request with default scheduling and protocol semantics")]
-async fn then_default_scheduling(w: &mut KisekiWorld) {
-    // Default scheduling = no QoS differentiation.
-    // Verify a read-write roundtrip works at baseline.
-    w.ensure_namespace_in_gateway("default", "shard-default")
-        .await;
-    let resp = w
-        .gateway_write("default", b"default-scheduling")
-        .await
-        .unwrap();
-    let tenant_id = *w
-        .tenant_ids
-        .get("org-pharma")
-        .unwrap_or(&kiseki_common::ids::OrgId(uuid::Uuid::from_u128(1)));
-    let read = w
-        .gateway_read(resp.composition_id, tenant_id, "default")
-        .await;
-    assert!(
-        read.is_ok(),
-        "default scheduling should serve requests correctly"
-    );
-}
-
-#[then("no performance or correctness regression is observable (I-WA12)")]
-async fn then_no_regression(w: &mut KisekiWorld) {
-    // I-WA12: disabling advisory causes zero correctness regression.
-    // Verify the full write-read pipeline still works.
-    w.ensure_namespace_in_gateway("default", "shard-default")
-        .await;
-    let resp = w
-        .gateway_write("default", b"no-regression-test")
-        .await
-        .unwrap();
-    let tenant_id = *w
-        .tenant_ids
-        .get("org-pharma")
-        .unwrap_or(&kiseki_common::ids::OrgId(uuid::Uuid::from_u128(1)));
-    let read = w
-        .gateway_read(resp.composition_id, tenant_id, "default")
-        .await
-        .unwrap();
-    assert_eq!(read.data, b"no-regression-test", "data integrity preserved");
 }
 
 // === Scenario: The FUSE file system over the native transport ===

@@ -1,12 +1,11 @@
-diff --git a/crates/kiseki-server/src/audit_forward.rs b/crates/kiseki-server/src/audit_forward.rs
 --- a/crates/kiseki-server/src/audit_forward.rs
 +++ b/crates/kiseki-server/src/audit_forward.rs
-@@ -346,7 +346,7 @@
-             event_type,
+@@ -500,7 +500,7 @@
              tenant_id,
-             actor: req.actor,
--            description: req.description,
-+            description: String::new(), // MUTANT
+             // Its emitter, on the other node, made it from pieces (I-A3).
+             actor: AuditText::of_record(req.actor),
+-            description: AuditText::of_record(req.description),
++            description: AuditText::of_record(String::new()),
              origin_node: None,
          };
-         let origin = ForwardOrigin { raft_id, fabric_id };
+         match self

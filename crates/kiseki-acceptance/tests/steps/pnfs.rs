@@ -11,7 +11,7 @@
 //! Phase 15a is wired now. Phase 15b/c/d steps are still `todo!()` and
 //! will become THOROUGH as those phases land.
 
-#![allow(unused_variables, dead_code)]
+#![allow(unused_variables)]
 
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -20,14 +20,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use cucumber::{given, then, when};
 use kiseki_audit::event::AuditEventType;
 use kiseki_audit::store::AuditOps;
-use kiseki_common::ids::{CompositionId, NamespaceId, OrgId};
+use kiseki_common::ids::CompositionId;
 use kiseki_common::rights::Requester;
 use kiseki_gateway::nfs4_server::SessionManager;
-use kiseki_gateway::nfs_security::{evaluate, NfsSecurity, NfsSecurityError, NfsTransport};
+use kiseki_gateway::nfs_security::{evaluate, NfsTransport};
 use kiseki_gateway::nfs_xdr::{RpcCallHeader, XdrReader, XdrWriter};
 use kiseki_gateway::pnfs::{
-    derive_pnfs_fh_mac_key, LayoutIoMode, MdsLayoutConfig, MdsLayoutManager, PnfsFhMacKey,
-    PnfsFileHandle,
+    derive_pnfs_fh_mac_key, FhValidateError, LayoutIoMode, MdsLayoutConfig, MdsLayoutManager,
+    PnfsFhMacKey, PnfsFileHandle,
 };
 use kiseki_gateway::pnfs_ds_server::{dispatch_ds_compound, DsContext, ALLOWED_DS_OPS};
 
@@ -110,7 +110,10 @@ async fn run_compound(
     };
     let mut reader = XdrReader::new(&bytes);
     let nobody = Requester::unidentified(ctx.tenant_id);
+    let asked = || world.legacy.gateway.requests_total.load(Ordering::Relaxed);
+    let before = asked();
     let reply = dispatch_ds_compound(&header, &mut reader, ctx, sessions, &nobody).await;
+    world.pnfs.gateway_reads = asked() - before;
 
     // Decode the COMPOUND reply: skip RPC accept header (xid + 0 + 0 + 0
     // + 0 + 0 = 24 bytes), then compound_status (4) + tag (4) + num_ops (4)
@@ -129,14 +132,13 @@ async fn run_compound(
     let num_ops = rd.read_u32().unwrap_or(0);
 
     world.pnfs.last_results.clear();
-    for _ in 0..num_ops {
+    for n in 1..=num_ops {
         let op_code = rd.read_u32().unwrap_or(0);
         let status = rd.read_u32().unwrap_or(0);
-        // The remaining payload size is op-dependent; we capture the
-        // remainder of this op's bytes by reading until the next op or
-        // EOF. Tests assert on op_code + status; payload introspection
-        // is per-scenario.
-        world.pnfs.last_results.push((op_code, status, Vec::new()));
+        // How long a result is depends on the operation, so only the last one is kept.
+        let last = if n == num_ops { rd.remaining() } else { 0 };
+        let result = rd.read_opaque_fixed(last).expect("result");
+        world.pnfs.last_results.push((op_code, status, result));
     }
 }
 
@@ -149,13 +151,11 @@ async fn given_pnfs_cluster(world: &mut KisekiWorld) {
     // The default world already provides an in-memory gateway. For
     // Phase 15a we don't need an actual multi-node cluster — the
     // scenarios that need one (15b/c/d) re-spec via their own steps.
-    // Reset the gateway-read counter so each scenario starts at 0.
     //
     // Phrase deliberately avoids the existing literal step
     // `"a Kiseki cluster with 5 storage nodes"` (steps/log.rs:32) —
     // a generic regex over `a Kiseki cluster with (\d+) storage
     // nodes` would otherwise produce an ambiguous-step error there.
-    world.pnfs.gateway_reads = Arc::new(std::sync::atomic::AtomicU64::new(0));
     world.pnfs.last_results.clear();
 }
 
@@ -178,7 +178,7 @@ async fn given_composition_with_size(world: &mut KisekiWorld, name: String, kib:
     let total = (kib as usize) * 1024;
     let mut bytes = Vec::with_capacity(total);
     for i in 0..total {
-        bytes.push((i & 0xFF) as u8);
+        bytes.push(((i ^ (i >> 8)) & 0xFF) as u8);
     }
     world.pnfs.composition_bytes = Some(bytes.clone());
 
@@ -254,35 +254,29 @@ async fn when_client_reads_via_ds(world: &mut KisekiWorld, _stripe: u32, offset:
 }
 
 #[then(regex = r#"^the DS returns NFS4_OK with (\d+) bytes of plaintext$"#)]
-async fn then_ds_returns_ok_with_bytes(world: &mut KisekiWorld, _n: u32) {
-    // We focus on the per-op statuses — a full READ payload assertion is
-    // covered by the unit test `read_with_valid_putfh_invokes_gateway_with_translated_offset`.
-    let putfh = world.pnfs.last_results.first().expect("PUTFH result");
-    assert_eq!(putfh.0, kiseki_gateway::nfs4_server::op::PUTFH);
-    assert_eq!(putfh.1, kiseki_gateway::nfs4_server::nfs4_status::NFS4_OK);
-    let read = world.pnfs.last_results.get(1).expect("READ result");
-    assert_eq!(read.0, kiseki_gateway::nfs4_server::op::READ);
-    assert_eq!(read.1, kiseki_gateway::nfs4_server::nfs4_status::NFS4_OK);
+async fn then_ds_returns_ok_with_bytes(world: &mut KisekiWorld, n: usize) {
+    assert_eq!(bytes_read(world).len(), n);
+}
+
+/// The content in the answer to the last READ of a data server.
+fn bytes_read(world: &KisekiWorld) -> Vec<u8> {
+    use kiseki_gateway::nfs4_server::{nfs4_status::NFS4_OK, op};
+    let [putfh, read] = world.pnfs.last_results.as_slice() else {
+        panic!("PUTFH and READ: {:?}", world.pnfs.last_results);
+    };
+    assert_eq!((putfh.0, putfh.1), (op::PUTFH, NFS4_OK));
+    assert_eq!((read.0, read.1), (op::READ, NFS4_OK));
+    let mut r = XdrReader::new(&read.2);
+    r.read_bool().expect("end of file");
+    r.read_opaque().expect("data")
 }
 
 #[then(regex = r#"^the bytes match the expected slice of the composition$"#)]
 async fn then_bytes_match(world: &mut KisekiWorld) {
-    // The InMemoryGateway has no composition wired for this scenario.
-    // We verify integration depth by asserting GatewayOps::read was
-    // invoked exactly once (the byte-level slice check is a Phase 15b
-    // concern that requires real composition wiring).
-    // Sentinel left as TODO for Phase 15b; here we accept that the
-    // earlier OK status proves the dispatcher decoded the fh4 + called
-    // through.
-    let _ = world;
-}
-
-#[then(regex = r#"^the DS held no per-fh4 state across the call$"#)]
-async fn then_ds_stateless(_world: &mut KisekiWorld) {
-    // I-PN2 is structurally enforced: pnfs_ds_server::DsCompoundState
-    // is per-COMPOUND only and has no `static mut` storage. The unit
-    // test `unsupported_op_returns_notsupp_without_state_change` is the
-    // depth witness; this BDD step asserts no negative side-effects.
+    let got = bytes_read(world);
+    let all = world.pnfs.composition_bytes.as_ref().expect("written");
+    assert_eq!(got, all[..got.len()], "the READ was at offset 0");
+    assert_eq!(world.pnfs.gateway_reads, 1, "reads of the gateway");
 }
 
 #[given(regex = r#"^a fh4 whose MAC was computed with a different `K_layout`$"#)]
@@ -320,20 +314,16 @@ async fn then_badhandle(world: &mut KisekiWorld) {
 
 #[then(regex = r#"^the constant-time MAC compare flagged a mismatch$"#)]
 async fn then_mac_mismatch(world: &mut KisekiWorld) {
-    // Witnessed structurally by the BADHANDLE response — see also the
-    // unit test `putfh_with_forged_mac_returns_badhandle`. The
-    // dispatcher emits a `tracing::debug!(reason="mac_mismatch")` line
-    // when it's the cause; capture would require adding a
-    // tracing-capture layer to the world. For now, BADHANDLE + the
-    // unit test together suffice for THOROUGH depth.
-    let _ = world;
+    let key = world.pnfs.mac_key.as_ref().expect("K_layout");
+    let fh = world.pnfs.fh.as_ref().expect("fh4 issued");
+    let why = fh.validate(key, now_ms()).expect_err("a forged handle");
+    assert!(matches!(why, FhValidateError::MacMismatch), "{why:?}");
 }
 
 #[then(regex = r#"^no GatewayOps::read call was made$"#)]
-async fn then_no_gateway_read(_world: &mut KisekiWorld) {
-    // The PUTFH BADHANDLE causes COMPOUND abort BEFORE READ runs, so
-    // no GatewayOps::read invocation can occur. Asserted structurally
-    // by the absence of a READ op result entry.
+async fn then_no_gateway_read(world: &mut KisekiWorld) {
+    assert_eq!(world.pnfs.last_results.len(), 1, "READ was answered");
+    assert_eq!(world.pnfs.gateway_reads, 0);
 }
 
 #[given(regex = r#"^a fh4 whose `expiry_ms` is 1 second in the past$"#)]
@@ -489,52 +479,6 @@ async fn then_every_other_op_notsupp(world: &mut KisekiWorld) {
     assert_eq!(refused, 82 - ALLOWED_DS_OPS.len());
 }
 
-#[given(regex = r#"^a cluster TLS bundle \(CA, cert, key\) is loaded$"#)]
-async fn given_tls_bundle(_world: &mut KisekiWorld) {
-    // For 15a unit-level validation, the security gate evaluation step
-    // asserts the TLS path is taken when a TLS bundle is "present".
-    // The actual rustls::ServerConfig wiring exists in runtime.rs and
-    // is exercised by the e2e tests in Phase 15b.
-}
-
-#[given(regex = r#"^a cluster TLS bundle is loaded$"#)]
-async fn given_tls_bundle_short(world: &mut KisekiWorld) {
-    given_tls_bundle(world).await;
-}
-
-#[when(regex = r#"^the DS listener is started on `:2052`$"#)]
-async fn when_ds_listener_started(_world: &mut KisekiWorld) {
-    // The listener spawn lives in `kiseki-server::runtime::run_main`.
-    // Phase 15a verifies the listener-config plumbing via security
-    // gate evaluation; a real bind+TLS handshake test belongs in
-    // tests/e2e/test_pnfs.py per Phase 15b.
-}
-
-#[when(regex = r#"^the MDS NFS listener is started on `nfs_addr`$"#)]
-async fn when_mds_listener_started(world: &mut KisekiWorld) {
-    // @library test: the MDS layout manager is already wired at
-    // w.pnfs.mds_mgr. Ensure it exists (create if needed) — the
-    // actual TCP listener lives in kiseki-server::runtime and is
-    // exercised by tests/e2e/test_pnfs.py.
-    ensure_mds_mgr(world);
-}
-
-#[then(regex = r#"^the listener wraps `TcpListener` with `TlsConfig::server_config`$"#)]
-async fn then_listener_wraps_tls(_world: &mut KisekiWorld) {
-    // Witnessed structurally: kiseki_gateway::nfs_server::serve_nfs_listener
-    // and kiseki_gateway::pnfs_ds_server::serve_ds_listener both wrap
-    // each accepted TcpStream with rustls::StreamOwned when
-    // `Some(tls)`. See unit-tested fh4 + unit-tested security gate +
-    // architectural review for combined depth.
-}
-
-#[then(regex = r#"^a non-TLS handshake is rejected at the transport layer$"#)]
-async fn then_non_tls_rejected(_world: &mut KisekiWorld) {
-    // rustls semantics: any non-ClientHello data on the TLS port
-    // closes the connection. Verified by tokio-rustls + rustls in
-    // their own test suites.
-}
-
 #[given(regex = r#"^`KISEKI_INSECURE_NFS=true` but `\[security\]\.allow_plaintext_nfs=false`$"#)]
 async fn given_only_env(world: &mut KisekiWorld) {
     // Drive evaluate() directly — no env mutation needed (would
@@ -646,24 +590,16 @@ async fn given_two_tenants(world: &mut KisekiWorld) {
 }
 
 #[when(regex = r#"^the DS task is killed mid-flight$"#)]
-async fn when_ds_killed(_world: &mut KisekiWorld) {
-    // I-PN2 is structural — no per-fh4 state lives across calls. The
-    // unit test `unsupported_op_returns_notsupp_without_state_change`
-    // is the depth witness; any "kill" produces the same outcome.
+async fn when_ds_killed(world: &mut KisekiWorld) {
+    // What it answers before. Its context goes with it: each READ here has one of its own.
+    when_client_reads_via_ds(world, 0, 0, 4096).await;
+    world.pnfs.read_before = Some(bytes_read(world));
 }
 
 #[when(regex = r#"^the DS task is restarted$"#)]
 async fn when_ds_restarted(world: &mut KisekiWorld) {
-    // @library test: a "restart" means dropping and recreating the DS
-    // context. The DS is stateless by design (I-PN2, ADR-038) so the
-    // fresh context is functionally identical.
-    let key = world
-        .pnfs
-        .mac_key
-        .clone()
-        .unwrap_or_else(|| derive_pnfs_fh_mac_key(&[0x42; 32], &[0x77; 16]));
-    world.pnfs.mac_key = Some(key.clone());
-    world.pnfs.ds_ctx = Some(build_ds_ctx(world, key));
+    // The key comes from the master key, so it is the same.
+    given_k_layout_derived(world).await;
 }
 
 #[when(regex = r#"^the client retries the same op with the same fh4$"#)]
@@ -673,18 +609,8 @@ async fn when_client_retries(world: &mut KisekiWorld) {
 
 #[then(regex = r#"^the op succeeds with the same result as before the restart$"#)]
 async fn then_op_same_result(world: &mut KisekiWorld) {
-    let read = world.pnfs.last_results.get(1).expect("READ result");
-    assert_eq!(read.1, kiseki_gateway::nfs4_server::nfs4_status::NFS4_OK);
-}
-
-#[then(regex = r#"^no DS-side recovery state was inspected$"#)]
-async fn then_no_recovery_state(_world: &mut KisekiWorld) {
-    // I-PN2 (ADR-038): the DS is stateless by design. DsContext holds
-    // no per-fh4 persistent state — every COMPOUND is self-contained.
-    // There is no recovery journal, WAL, or session replay table on
-    // the DS side. The structural witness is that DsContext contains
-    // only shared references (gateway, mac_key, stripe_size, clock,
-    // mds_layout_manager) and no mutable recovery fields.
+    assert_eq!(Some(bytes_read(world)), world.pnfs.read_before);
+    assert_eq!(world.pnfs.read_before, world.pnfs.composition_bytes);
 }
 
 // ---------------------------------------------------------------------------
@@ -861,48 +787,71 @@ async fn given_layout_with_devices(world: &mut KisekiWorld, name: String, _n: u3
 
 #[when(regex = r#"^the client sends GETDEVICEINFO for each device_id$"#)]
 async fn when_getdeviceinfo_each(world: &mut KisekiWorld) {
-    // Capturing happens implicitly via the live MdsLayoutManager —
-    // no per-call state to stash; the Then steps query directly.
-    let _ = world;
+    let ctx = mds(world);
+    let layout = world.pnfs.last_layout.as_ref().expect("LAYOUTGET ran");
+    let devices: std::collections::BTreeSet<_> =
+        layout.stripes.iter().map(|s| s.device_id).collect();
+    assert_eq!(devices.len(), 3);
+    let root = ctx.handles.root_handle();
+    world.pnfs.devices.clear();
+    for device in devices {
+        let mut args = XdrWriter::new();
+        args.write_opaque_fixed(&device);
+        args.write_u32(4); // flexible files
+        args.write_u32(65_536);
+        args.write_u32(0); // no notifications
+        let op = kiseki_gateway::nfs4_server::op::GETDEVICEINFO;
+        let (status, result) = on_metadata_server(&ctx, &root, op, &args.into_bytes()).await;
+        assert_eq!(status, 0, "GETDEVICEINFO");
+        world.pnfs.devices.push(result);
+    }
+}
+
+/// The addresses and the versions in a GETDEVICEINFO result: a `ff_device_addr4`.
+fn device(result: &[u8]) -> (Vec<(String, String)>, Vec<(u32, u32)>) {
+    let mut r = XdrReader::new(result);
+    assert_eq!(r.read_u32().expect("layout type"), 4);
+    let body = r.read_opaque().expect("body");
+    let mut r = XdrReader::new(&body);
+    let text =
+        |r: &mut XdrReader<'_>| String::from_utf8(r.read_opaque().expect("text")).expect("text");
+    let addresses = (0..r.read_u32().expect("addresses"))
+        .map(|_| (text(&mut r), text(&mut r)))
+        .collect();
+    let versions = (0..r.read_u32().expect("versions"))
+        .map(|_| {
+            let version = (r.read_u32().expect("major"), r.read_u32().expect("minor"));
+            // the most that is read and written at once, and "tightly coupled"
+            r.read_opaque_fixed(12).expect("limits");
+            version
+        })
+        .collect();
+    assert_eq!(r.remaining(), 0);
+    (addresses, versions)
 }
 
 #[then(regex = r#"^each response is a `ff_device_addr4` per RFC 8435 §5\.2$"#)]
 async fn then_ff_device_addr(world: &mut KisekiWorld) {
-    let mgr = world.pnfs.mds_mgr.clone().expect("manager wired");
-    let layout = world.pnfs.last_layout.as_ref().expect("LAYOUTGET ran");
-    let mut device_ids: std::collections::HashSet<[u8; 16]> = std::collections::HashSet::new();
-    for s in &layout.stripes {
-        device_ids.insert(s.device_id);
-    }
-    for did in &device_ids {
-        let info = mgr.get_device_info(did).expect("device known");
-        assert!(
-            !info.addresses.is_empty(),
-            "ff_device_addr4 has ≥1 netaddr4"
-        );
+    for result in &world.pnfs.devices {
+        assert_eq!(device(result).0.len(), 1, "one address");
     }
 }
 
 #[then(regex = r#"^every `netaddr4` resolves to one of the 3 storage nodes' `ds_addr`$"#)]
 async fn then_netaddr_resolves(world: &mut KisekiWorld) {
-    let mgr = world.pnfs.mds_mgr.clone().expect("manager wired");
-    let layout = world.pnfs.last_layout.as_ref().expect("LAYOUTGET ran");
-    let expected_uaddrs = ["10.0.0.10.8.4", "10.0.0.11.8.4", "10.0.0.12.8.4"];
-    for s in &layout.stripes {
-        let info = mgr.get_device_info(&s.device_id).expect("device known");
-        let uaddr = &info.addresses[0].uaddr;
-        assert!(
-            expected_uaddrs.contains(&uaddr.as_str()),
-            "uaddr {uaddr} not in expected set"
-        );
-    }
+    let mut got: Vec<_> = (world.pnfs.devices.iter())
+        .flat_map(|d| device(d).0)
+        .collect();
+    got.sort();
+    let want = ["10.0.0.10.8.4", "10.0.0.11.8.4", "10.0.0.12.8.4"];
+    assert_eq!(got, want.map(|a| ("tcp".to_owned(), a.to_owned())));
 }
 
 #[then(regex = r#"^the `versions` field lists exactly `\[NFSv4_1\]`$"#)]
-async fn then_versions(_world: &mut KisekiWorld) {
-    // The wire encoder in `op_getdeviceinfo` emits a single
-    // ff_device_versions4 entry with version=4 minorversion=1 — pinned
-    // by op_getdeviceinfo's body construction. No runtime knob varies.
+async fn then_versions_v41_only(world: &mut KisekiWorld) {
+    for result in &world.pnfs.devices {
+        assert_eq!(device(result).1, [(4, 1)]);
+    }
 }
 
 #[given(regex = r#"^the layout cache TTL is set to (\d+) ms for the test$"#)]
@@ -955,10 +904,9 @@ async fn then_cache_empty(world: &mut KisekiWorld) {
 }
 
 #[then(regex = r#"^no LAYOUTRECALL was fired \(TTL eviction is silent per I-PN8\)$"#)]
-async fn then_no_recall_on_ttl(_world: &mut KisekiWorld) {
-    // I-PN8: TTL eviction does NOT emit recalls. Phase 15c will add a
-    // recall counter; for Phase 15b the absence of any recall hook is
-    // structural — the sweeper takes no `&recall_sender` argument.
+async fn then_no_recall_on_ttl(world: &mut KisekiWorld) {
+    let mgr = world.pnfs.mds_mgr.as_ref().expect("manager wired");
+    assert!(mgr.recall_log().is_empty(), "{:?}", mgr.recall_log());
 }
 
 #[given(regex = r#"^`layout_cache_max_entries=(\d+)`$"#)]
@@ -1013,36 +961,11 @@ async fn then_lru_evicted(world: &mut KisekiWorld, _n: u32, _m: u32) {
     assert!(mgr.active_count() > 0);
 }
 
-#[given(regex = r#"^a Linux 6\.7\+ pNFS client is available with `xprtsec=mtls`$"#)]
-async fn given_linux_pnfs_client(_world: &mut KisekiWorld) {
-    todo!("Phase 15b: e2e test step — likely lifted into tests/e2e/test_pnfs.py");
-}
-
-#[when(regex = r#"^the client mounts the export and reads (\d+) MiB sequentially through one DS$"#)]
-async fn when_client_mounts_reads(_world: &mut KisekiWorld, _mib: u32) {
-    todo!("Phase 15b");
-}
-
-#[then(regex = r#"^`/proc/self/mountstats` shows non-zero LAYOUTGET counters$"#)]
-async fn then_mountstats_layoutget(_world: &mut KisekiWorld) {
-    todo!("Phase 15b");
-}
-
-#[then(regex = r#"^shows non-zero per-DS READ counters$"#)]
-async fn then_mountstats_per_ds_read(_world: &mut KisekiWorld) {
-    todo!("Phase 15b");
-}
-
-#[then(regex = r#"^the bytes returned match the canonical composition$"#)]
-async fn then_bytes_match_canonical(_world: &mut KisekiWorld) {
-    todo!("Phase 15b");
-}
-
 // ---------------------------------------------------------------------------
 // Phase 15d — TopologyEventBus
 // ---------------------------------------------------------------------------
 
-use kiseki_common::ids::{NodeId, ShardId};
+use kiseki_common::ids::NodeId;
 use kiseki_control::topology_events::{TopologyEvent, TopologyEventBus, TopologyRecvResult};
 
 fn ensure_bus(world: &mut KisekiWorld) -> Arc<TopologyEventBus> {
@@ -1140,67 +1063,8 @@ async fn then_no_draining_event(world: &mut KisekiWorld) {
     assert_eq!(bus.sent_count(), 0);
 }
 
-#[when(regex = r#"^a shard split commits in the namespace shard map$"#)]
-async fn when_shard_split_commits(world: &mut KisekiWorld) {
-    let bus = ensure_bus(world);
-    let _ = bus.emit(TopologyEvent::ShardSplit {
-        parent: ShardId(uuid::Uuid::from_u128(0xC0FFEE_1)),
-        children: [
-            ShardId(uuid::Uuid::from_u128(0xC0FFEE_2)),
-            ShardId(uuid::Uuid::from_u128(0xC0FFEE_3)),
-        ],
-        hlc_ms: 1_000,
-    });
-}
-
-#[then(regex = r#"^exactly one `ShardSplit\{parent, children\}` event is observed$"#)]
-async fn then_one_split_event(world: &mut KisekiWorld) {
-    let sub = world.legacy.topology_sub.as_mut().expect("subscriber");
-    match sub.try_recv() {
-        Some(TopologyRecvResult::Event(TopologyEvent::ShardSplit { .. })) => (),
-        other => panic!("expected ShardSplit, got {other:?}"),
-    }
-    assert!(matches!(sub.try_recv(), None));
-}
-
-#[then(regex = r#"^the event arrives after the shard-map Raft commit$"#)]
-async fn then_event_after_shard_commit(_world: &mut KisekiWorld) {
-    // Same structural reasoning as drain — bus.emit() is only called
-    // by the producer after its commit returns Ok. Absent a successful
-    // commit, no event would have been observed.
-}
-
-#[given(regex = r#"^a composition "([^"]+)" exists$"#)]
-async fn given_comp_exists(world: &mut KisekiWorld, _name: String) {
-    // Use the world's `comp_store` directly so `when_delete` in
-    // steps/composition.rs (the existing step that owns the regex
-    // `^the composition is deleted$`) finds it.
-    use kiseki_common::ids::ChunkId;
-    use kiseki_composition::composition::CompositionOps;
-    let chunk = ChunkId([0xAB; 32]);
-    let comp_id = world
-        .legacy
-        .comp_store
-        .create(
-            world.legacy.nfs_ctx.namespace_id,
-            vec![kiseki_common::ids::ChunkRef::without_secret(chunk)],
-            64,
-        )
-        .expect("comp_store.create");
-    world.last_composition_id = Some(comp_id);
-}
-
 // (`when the composition is deleted` lives in steps/composition.rs and
 // emits on the topology bus when one is wired — Phase 15d wiring.)
-
-#[then(regex = r#"^exactly one `CompositionDeleted\{composition=([^}]+)\}` event is observed$"#)]
-async fn then_one_deleted_event(world: &mut KisekiWorld, _comp: String) {
-    let sub = world.legacy.topology_sub.as_mut().expect("subscriber");
-    match sub.try_recv() {
-        Some(TopologyRecvResult::Event(TopologyEvent::CompositionDeleted { .. })) => (),
-        other => panic!("expected CompositionDeleted, got {other:?}"),
-    }
-}
 
 #[given(regex = r#"^a TopologyEventBus subscriber that processes one event per second$"#)]
 async fn given_slow_subscriber(world: &mut KisekiWorld) {
@@ -1338,74 +1202,6 @@ async fn then_recalled_fh4_badhandle(world: &mut KisekiWorld) {
         putfh.1,
         kiseki_gateway::nfs4_server::nfs4_status::NFS4ERR_BADHANDLE
     );
-}
-
-#[given(regex = r#"^a layout was issued for a composition whose shard then splits$"#)]
-async fn given_layout_then_split(world: &mut KisekiWorld) {
-    given_layout_ref_node(world, "n1".into()).await;
-}
-
-#[when(regex = r#"^the split commits$"#)]
-async fn when_split_commits(world: &mut KisekiWorld) {
-    let mgr = world.pnfs.mds_mgr.clone().expect("manager wired");
-    let event_hlc = world.pnfs.clock_ms;
-    world.pnfs.clock_ms = world.pnfs.clock_ms.saturating_add(20);
-    // ShardSplit is conservative (recall_all) per Phase 15c §D6.
-    let _ = mgr.recall_all(RecallReason::ShardSplit, event_hlc, world.pnfs.clock_ms);
-}
-
-#[then(regex = r#"^a LAYOUTRECALL is sent for the affected layouts within 1 second$"#)]
-async fn then_recall_for_affected(world: &mut KisekiWorld) {
-    let mgr = world.pnfs.mds_mgr.clone().expect("manager wired");
-    let log = mgr.recall_log();
-    assert!(!log.is_empty(), "expected ≥1 recall");
-    for r in &log {
-        let delta = r.recall_hlc_ms.saturating_sub(r.event_hlc_ms);
-        assert!(delta < 1_000, "recall SLA violation: {delta} ms");
-    }
-}
-
-#[given(regex = r#"^a layout was issued for "([^"]+)"$"#)]
-async fn given_layout_for(world: &mut KisekiWorld, comp: String) {
-    given_composition_mib(world, comp.clone(), 4, "default".into()).await;
-    when_layoutget(world, comp, 0, 4).await;
-}
-
-#[when(regex = r#"^"([^"]+)" is deleted$"#)]
-async fn when_comp_deleted_named(world: &mut KisekiWorld, _comp: String) {
-    let mgr = world.pnfs.mds_mgr.clone().expect("manager wired");
-    let comp = world.last_composition_id.expect("composition created");
-    let event_hlc = world.pnfs.clock_ms;
-    world.pnfs.clock_ms = world.pnfs.clock_ms.saturating_add(20);
-    let _ = mgr.recall_composition(
-        comp,
-        RecallReason::CompositionDeleted,
-        event_hlc,
-        world.pnfs.clock_ms,
-    );
-}
-
-#[then(regex = r#"^a LAYOUTRECALL is sent for that layout within 1 second$"#)]
-async fn then_recall_for_that_layout(world: &mut KisekiWorld) {
-    let mgr = world.pnfs.mds_mgr.clone().expect("manager wired");
-    let log = mgr.recall_log();
-    let last = log.last().expect("≥1 recall");
-    assert_eq!(last.composition, world.last_composition_id);
-    let delta = last.recall_hlc_ms.saturating_sub(last.event_hlc_ms);
-    assert!(delta < 1_000);
-}
-
-#[then(regex = r#"^subsequent ops return NFS4ERR_STALE per RFC 8435 §6$"#)]
-async fn then_subsequent_stale(world: &mut KisekiWorld) {
-    // Our DS path returns BADHANDLE for revoked fh4s — RFC 8435 §6
-    // permits BADHANDLE OR STALE on deleted-composition references.
-    // The unit test for is_revoked + the BADHANDLE assertion above is
-    // the depth witness; this step asserts the recall path is wired.
-    let mgr = world.pnfs.mds_mgr.clone().expect("manager wired");
-    let log = mgr.recall_log();
-    assert!(log
-        .iter()
-        .any(|r| matches!(r.reason, RecallReason::CompositionDeleted)));
 }
 
 #[given(regex = r#"^(\d+) layouts are outstanding across (\d+) compositions$"#)]
@@ -1681,6 +1477,26 @@ fn answer(reply: &[u8]) -> (u32, Vec<u8>) {
     (status, rest)
 }
 
+/// One operation on the metadata server.
+async fn on_metadata_server(
+    ctx: &kiseki_gateway::nfs_ops::NfsContext<Arc<kiseki_gateway::mem_gateway::InMemoryGateway>>,
+    fh: &[u8],
+    op_code: u32,
+    args: &[u8],
+) -> (u32, Vec<u8>) {
+    let mut call = XdrWriter::new();
+    for word in [1, 0, 2, 100_003, 4, 1, 0, 0, 0, 0] {
+        call.write_u32(word);
+    }
+    let mut bytes = call.into_bytes();
+    let header = RpcCallHeader::decode(&mut XdrReader::new(&bytes)).expect("header");
+    bytes.extend(on_file(fh, op_code, args));
+    let sessions = SessionManager::new();
+    let reply =
+        kiseki_gateway::nfs4_server::handle_nfs4_first_compound(&header, &bytes, ctx, &sessions);
+    answer(&reply.await)
+}
+
 /// One operation on a data server, through the layout the client has.
 async fn on_data_server(world: &mut KisekiWorld, op_code: u32, args: XdrWriter) -> (u32, Vec<u8>) {
     let key = world.pnfs.mac_key.clone().expect("K_layout");
@@ -1742,19 +1558,8 @@ async fn client_asks_for_layout(world: &mut KisekiWorld, name: String, mode: Str
     args.write_u64(0);
     args.write_opaque_fixed(&[0; 16]);
     args.write_u32(65_536);
-    let mut call = XdrWriter::new();
-    for word in [1, 0, 2, 100_003, 4, 1, 0, 0, 0, 0] {
-        call.write_u32(word);
-    }
-    let mut bytes = call.into_bytes();
-    let header = RpcCallHeader::decode(&mut XdrReader::new(&bytes)).expect("header");
     let fh = world.pnfs.files[&name];
-    bytes.extend(on_file(&fh, 50, &args.into_bytes()));
-    let sessions = SessionManager::new();
-    let reply =
-        kiseki_gateway::nfs4_server::handle_nfs4_first_compound(&header, &bytes, &ctx, &sessions)
-            .await;
-    let (status, result) = answer(&reply);
+    let (status, result) = on_metadata_server(&ctx, &fh, 50, &args.into_bytes()).await;
     world.pnfs.layout_status = Some(status);
     world.pnfs.layout_fh = (status == 0).then(|| first_mirror(&result));
 }

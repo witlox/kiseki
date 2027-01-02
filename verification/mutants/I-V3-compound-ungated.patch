@@ -1,12 +1,11 @@
-diff --git a/crates/kiseki-gateway/src/nfs4_server.rs b/crates/kiseki-gateway/src/nfs4_server.rs
 --- a/crates/kiseki-gateway/src/nfs4_server.rs
 +++ b/crates/kiseki-gateway/src/nfs4_server.rs
-@@ -422,7 +422,7 @@
-         };
-         op_codes.push(op_code);
+@@ -610,7 +610,7 @@
+             }
+         }
  
--        if !floor_checked && needs_posix_read_floor(op_code) {
-+        if false && !floor_checked && needs_posix_read_floor(op_code) { // MUTANT: no COMPOUND gate
-             floor_checked = true;
-             if ctx.posix_read_floor().await.is_err() {
-                 let mut w = XdrWriter::new();
+-        let meets_floor = !floor_checked && needs_posix_read_floor(op_code);
++        let meets_floor = false && !floor_checked && needs_posix_read_floor(op_code);
+         floor_checked |= meets_floor;
+         let edge = ctx.edges().map(|edges| &edges.v4);
+         let operation = operation4(op_code, reader);

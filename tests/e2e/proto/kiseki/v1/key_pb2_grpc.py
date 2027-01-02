@@ -29,6 +29,9 @@ class KeyManagerServiceStub(object):
     """--- Key Manager Service (Rust keyserver, internal network) ---
     The key manager stores master keys and serves them to authenticated
     server processes. It NEVER sees individual chunk_ids (ADR-003/ADV-ARCH-01).
+    Served by kiseki-keyserver over mTLS only; every call needs a cluster
+    role certificate (spiffe://cluster/<role>/<id>, ADR-007 amendment
+    2026-12-16).
 
     """
 
@@ -53,6 +56,26 @@ class KeyManagerServiceStub(object):
                 request_serializer=kiseki_dot_v1_dot_key__pb2.RotateSystemKeyRequest.SerializeToString,
                 response_deserializer=kiseki_dot_v1_dot_key__pb2.RotateSystemKeyResponse.FromString,
                 _registered_method=True)
+        self.RetireSystemKeys = channel.unary_unary(
+                '/kiseki.v1.KeyManagerService/RetireSystemKeys',
+                request_serializer=kiseki_dot_v1_dot_key__pb2.RetireSystemKeysRequest.SerializeToString,
+                response_deserializer=kiseki_dot_v1_dot_key__pb2.RetireSystemKeysResponse.FromString,
+                _registered_method=True)
+        self.CancelRetirement = channel.unary_unary(
+                '/kiseki.v1.KeyManagerService/CancelRetirement',
+                request_serializer=kiseki_dot_v1_dot_key__pb2.CancelRetirementRequest.SerializeToString,
+                response_deserializer=kiseki_dot_v1_dot_key__pb2.CancelRetirementResponse.FromString,
+                _registered_method=True)
+        self.DestroySystemKeys = channel.unary_unary(
+                '/kiseki.v1.KeyManagerService/DestroySystemKeys',
+                request_serializer=kiseki_dot_v1_dot_key__pb2.DestroySystemKeysRequest.SerializeToString,
+                response_deserializer=kiseki_dot_v1_dot_key__pb2.DestroySystemKeysResponse.FromString,
+                _registered_method=True)
+        self.ReportRetirement = channel.unary_unary(
+                '/kiseki.v1.KeyManagerService/ReportRetirement',
+                request_serializer=kiseki_dot_v1_dot_key__pb2.ReportRetirementRequest.SerializeToString,
+                response_deserializer=kiseki_dot_v1_dot_key__pb2.ReportRetirementResponse.FromString,
+                _registered_method=True)
         self.Health = channel.unary_unary(
                 '/kiseki.v1.KeyManagerService/Health',
                 request_serializer=kiseki_dot_v1_dot_key__pb2.KeyManagerHealthRequest.SerializeToString,
@@ -64,11 +87,17 @@ class KeyManagerServiceServicer(object):
     """--- Key Manager Service (Rust keyserver, internal network) ---
     The key manager stores master keys and serves them to authenticated
     server processes. It NEVER sees individual chunk_ids (ADR-003/ADV-ARCH-01).
+    Served by kiseki-keyserver over mTLS only; every call needs a cluster
+    role certificate (spiffe://cluster/<role>/<id>, ADR-007 amendment
+    2026-12-16).
 
     """
 
     def FetchMasterKey(self, request, context):
         """Fetch master key for an epoch. Called at server startup and on rotation.
+        Returns key_material only to a storage node (fabric role); any other
+        caller gets PERMISSION_DENIED. Only the key group's leader answers: another
+        member may not know that the key is destroyed.
         """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')
@@ -82,7 +111,42 @@ class KeyManagerServiceServicer(object):
         raise NotImplementedError('Method not implemented!')
 
     def RotateSystemKey(self, request, context):
-        """Rotate system key — creates new epoch.
+        """Rotate system key — creates new epoch. The keyserver only, for a
+        cluster admin (OU=admin); `triggered_by` is the reason, required.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def RetireSystemKeys(self, request, context):
+        """Ask that nothing needs an epoch and those before it any more (ADR-003
+        Rev 3): the storage nodes seal again what is under them. Destroys no key.
+        The keyserver only, for a cluster admin (OU=admin).
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def CancelRetirement(self, request, context):
+        """Give a retirement up. What is sealed again already stays so.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def DestroySystemKeys(self, request, context):
+        """Destroy the keys of a retirement that is through. Irreversible. The
+        keyserver only, for a cluster admin (OU=admin). FAILED_PRECONDITION unless
+        each storage node says now that it has nothing under them, and no other
+        node asks for keys. Again for the same retirement, it answers the same.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def ReportRetirement(self, request, context):
+        """What the storage nodes have under the epochs of a retirement, as the
+        leader of their control plane finds it. For a storage node.
         """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')
@@ -113,6 +177,26 @@ def add_KeyManagerServiceServicer_to_server(servicer, server):
                     request_deserializer=kiseki_dot_v1_dot_key__pb2.RotateSystemKeyRequest.FromString,
                     response_serializer=kiseki_dot_v1_dot_key__pb2.RotateSystemKeyResponse.SerializeToString,
             ),
+            'RetireSystemKeys': grpc.unary_unary_rpc_method_handler(
+                    servicer.RetireSystemKeys,
+                    request_deserializer=kiseki_dot_v1_dot_key__pb2.RetireSystemKeysRequest.FromString,
+                    response_serializer=kiseki_dot_v1_dot_key__pb2.RetireSystemKeysResponse.SerializeToString,
+            ),
+            'CancelRetirement': grpc.unary_unary_rpc_method_handler(
+                    servicer.CancelRetirement,
+                    request_deserializer=kiseki_dot_v1_dot_key__pb2.CancelRetirementRequest.FromString,
+                    response_serializer=kiseki_dot_v1_dot_key__pb2.CancelRetirementResponse.SerializeToString,
+            ),
+            'DestroySystemKeys': grpc.unary_unary_rpc_method_handler(
+                    servicer.DestroySystemKeys,
+                    request_deserializer=kiseki_dot_v1_dot_key__pb2.DestroySystemKeysRequest.FromString,
+                    response_serializer=kiseki_dot_v1_dot_key__pb2.DestroySystemKeysResponse.SerializeToString,
+            ),
+            'ReportRetirement': grpc.unary_unary_rpc_method_handler(
+                    servicer.ReportRetirement,
+                    request_deserializer=kiseki_dot_v1_dot_key__pb2.ReportRetirementRequest.FromString,
+                    response_serializer=kiseki_dot_v1_dot_key__pb2.ReportRetirementResponse.SerializeToString,
+            ),
             'Health': grpc.unary_unary_rpc_method_handler(
                     servicer.Health,
                     request_deserializer=kiseki_dot_v1_dot_key__pb2.KeyManagerHealthRequest.FromString,
@@ -130,6 +214,9 @@ class KeyManagerService(object):
     """--- Key Manager Service (Rust keyserver, internal network) ---
     The key manager stores master keys and serves them to authenticated
     server processes. It NEVER sees individual chunk_ids (ADR-003/ADV-ARCH-01).
+    Served by kiseki-keyserver over mTLS only; every call needs a cluster
+    role certificate (spiffe://cluster/<role>/<id>, ADR-007 amendment
+    2026-12-16).
 
     """
 
@@ -215,6 +302,114 @@ class KeyManagerService(object):
             _registered_method=True)
 
     @staticmethod
+    def RetireSystemKeys(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/kiseki.v1.KeyManagerService/RetireSystemKeys',
+            kiseki_dot_v1_dot_key__pb2.RetireSystemKeysRequest.SerializeToString,
+            kiseki_dot_v1_dot_key__pb2.RetireSystemKeysResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def CancelRetirement(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/kiseki.v1.KeyManagerService/CancelRetirement',
+            kiseki_dot_v1_dot_key__pb2.CancelRetirementRequest.SerializeToString,
+            kiseki_dot_v1_dot_key__pb2.CancelRetirementResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def DestroySystemKeys(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/kiseki.v1.KeyManagerService/DestroySystemKeys',
+            kiseki_dot_v1_dot_key__pb2.DestroySystemKeysRequest.SerializeToString,
+            kiseki_dot_v1_dot_key__pb2.DestroySystemKeysResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def ReportRetirement(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/kiseki.v1.KeyManagerService/ReportRetirement',
+            kiseki_dot_v1_dot_key__pb2.ReportRetirementRequest.SerializeToString,
+            kiseki_dot_v1_dot_key__pb2.ReportRetirementResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
     def Health(request,
             target,
             options=(),
@@ -231,6 +426,652 @@ class KeyManagerService(object):
             '/kiseki.v1.KeyManagerService/Health',
             kiseki_dot_v1_dot_key__pb2.KeyManagerHealthRequest.SerializeToString,
             kiseki_dot_v1_dot_key__pb2.KeyManagerHealthResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+
+class TenantKeyStoreServiceStub(object):
+    """--- Internal-mode tenant key store (GH #332, ADR-028 §6) ---
+
+    Served by kiseki-keyserver only, over mTLS, to storage-node (fabric)
+    certificates; any other caller gets PERMISSION_DENIED. Holds each
+    tenant's KEKs and its tenant root wrapped under the newest KEK
+    (ADR-044 rev 3). Only the group's leader answers, once a quorum confirms
+    it still leads: any other member may not know that a tenant was shredded
+    (I-K15, I-CC12). It answers UNAVAILABLE and the caller tries the next
+    keyserver.
+
+    """
+
+    def __init__(self, channel):
+        """Constructor.
+
+        Args:
+            channel: A grpc.Channel.
+        """
+        self.EnsureTenantKeys = channel.unary_unary(
+                '/kiseki.v1.TenantKeyStoreService/EnsureTenantKeys',
+                request_serializer=kiseki_dot_v1_dot_key__pb2.TenantKeysRequest.SerializeToString,
+                response_deserializer=kiseki_dot_v1_dot_key__pb2.TenantKeysResponse.FromString,
+                _registered_method=True)
+        self.FetchTenantKeys = channel.unary_unary(
+                '/kiseki.v1.TenantKeyStoreService/FetchTenantKeys',
+                request_serializer=kiseki_dot_v1_dot_key__pb2.TenantKeysRequest.SerializeToString,
+                response_deserializer=kiseki_dot_v1_dot_key__pb2.TenantKeysResponse.FromString,
+                _registered_method=True)
+        self.ShredTenantKeys = channel.unary_unary(
+                '/kiseki.v1.TenantKeyStoreService/ShredTenantKeys',
+                request_serializer=kiseki_dot_v1_dot_key__pb2.ShredTenantKeysRequest.SerializeToString,
+                response_deserializer=kiseki_dot_v1_dot_key__pb2.ShredTenantKeysResponse.FromString,
+                _registered_method=True)
+        self.ProposeTenantShred = channel.unary_unary(
+                '/kiseki.v1.TenantKeyStoreService/ProposeTenantShred',
+                request_serializer=kiseki_dot_v1_dot_key__pb2.ProposeTenantShredRequest.SerializeToString,
+                response_deserializer=kiseki_dot_v1_dot_key__pb2.ProposeTenantShredResponse.FromString,
+                _registered_method=True)
+        self.ApproveTenantShred = channel.unary_unary(
+                '/kiseki.v1.TenantKeyStoreService/ApproveTenantShred',
+                request_serializer=kiseki_dot_v1_dot_key__pb2.TenantShredRequestRef.SerializeToString,
+                response_deserializer=kiseki_dot_v1_dot_key__pb2.TenantShredStepResponse.FromString,
+                _registered_method=True)
+        self.RespondTenantShred = channel.unary_unary(
+                '/kiseki.v1.TenantKeyStoreService/RespondTenantShred',
+                request_serializer=kiseki_dot_v1_dot_key__pb2.RespondTenantShredRequest.SerializeToString,
+                response_deserializer=kiseki_dot_v1_dot_key__pb2.TenantShredStepResponse.FromString,
+                _registered_method=True)
+        self.ExecuteTenantShred = channel.unary_unary(
+                '/kiseki.v1.TenantKeyStoreService/ExecuteTenantShred',
+                request_serializer=kiseki_dot_v1_dot_key__pb2.TenantShredRequestRef.SerializeToString,
+                response_deserializer=kiseki_dot_v1_dot_key__pb2.ExecuteTenantShredResponse.FromString,
+                _registered_method=True)
+        self.MarkOwnKey = channel.unary_unary(
+                '/kiseki.v1.TenantKeyStoreService/MarkOwnKey',
+                request_serializer=kiseki_dot_v1_dot_key__pb2.MarkOwnKeyRequest.SerializeToString,
+                response_deserializer=kiseki_dot_v1_dot_key__pb2.OwnKeyStepResponse.FromString,
+                _registered_method=True)
+        self.ProposeOwnKey = channel.unary_unary(
+                '/kiseki.v1.TenantKeyStoreService/ProposeOwnKey',
+                request_serializer=kiseki_dot_v1_dot_key__pb2.ProposeOwnKeyRequest.SerializeToString,
+                response_deserializer=kiseki_dot_v1_dot_key__pb2.ProposeOwnKeyResponse.FromString,
+                _registered_method=True)
+        self.FillOwnKey = channel.unary_unary(
+                '/kiseki.v1.TenantKeyStoreService/FillOwnKey',
+                request_serializer=kiseki_dot_v1_dot_key__pb2.FillOwnKeyRequest.SerializeToString,
+                response_deserializer=kiseki_dot_v1_dot_key__pb2.OwnKeyStepResponse.FromString,
+                _registered_method=True)
+        self.AdoptOwnKey = channel.unary_unary(
+                '/kiseki.v1.TenantKeyStoreService/AdoptOwnKey',
+                request_serializer=kiseki_dot_v1_dot_key__pb2.AdoptOwnKeyRequest.SerializeToString,
+                response_deserializer=kiseki_dot_v1_dot_key__pb2.OwnKeyStepResponse.FromString,
+                _registered_method=True)
+        self.DropOwnKey = channel.unary_unary(
+                '/kiseki.v1.TenantKeyStoreService/DropOwnKey',
+                request_serializer=kiseki_dot_v1_dot_key__pb2.DropOwnKeyRequest.SerializeToString,
+                response_deserializer=kiseki_dot_v1_dot_key__pb2.OwnKeyStepResponse.FromString,
+                _registered_method=True)
+        self.GetOwnKey = channel.unary_unary(
+                '/kiseki.v1.TenantKeyStoreService/GetOwnKey',
+                request_serializer=kiseki_dot_v1_dot_key__pb2.TenantKeysRequest.SerializeToString,
+                response_deserializer=kiseki_dot_v1_dot_key__pb2.GetOwnKeyResponse.FromString,
+                _registered_method=True)
+
+
+class TenantKeyStoreServiceServicer(object):
+    """--- Internal-mode tenant key store (GH #332, ADR-028 §6) ---
+
+    Served by kiseki-keyserver only, over mTLS, to storage-node (fabric)
+    certificates; any other caller gets PERMISSION_DENIED. Holds each
+    tenant's KEKs and its tenant root wrapped under the newest KEK
+    (ADR-044 rev 3). Only the group's leader answers, once a quorum confirms
+    it still leads: any other member may not know that a tenant was shredded
+    (I-K15, I-CC12). It answers UNAVAILABLE and the caller tries the next
+    keyserver.
+
+    """
+
+    def EnsureTenantKeys(self, request, context):
+        """The tenant's keys, created on first use (fresh KEK and root).
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def FetchTenantKeys(self, request, context):
+        """The tenant's keys; NOT_FOUND if it has none, FAILED_PRECONDITION if
+        it was crypto-shredded.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def ShredTenantKeys(self, request, context):
+        """Crypto-shred: remove the tenant's KEKs and root. Irreversible.
+        Only the tenant itself: a certificate whose one
+        spiffe://kiseki/tenant/<uuid> SAN names the request's tenant (D26a).
+        FAILED_PRECONDITION if a namespace has to be retained and no retention
+        hold covers it, or if the control plane does not say (ADR-010 §3).
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def ProposeTenantShred(self, request, context):
+        """D26a break-glass: a cluster admin (OU=admin) proposes shredding a
+        tenant, with a mandatory reason.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def ApproveTenantShred(self, request, context):
+        """D26a: a second cluster admin, not the proposer, approves.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def RespondTenantShred(self, request, context):
+        """D26a: the tenant (its own certificate) acknowledges or objects. The
+        first answer stands; an objection ends the request.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def ExecuteTenantShred(self, request, context):
+        """D26a: a cluster admin runs a request. Runs if the tenant acknowledged
+        it, or if a second admin approved it and the objection window passed
+        without an answer (a force override); FAILED_PRECONDITION otherwise.
+        The retention check of ShredTenantKeys applies to it too.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def MarkOwnKey(self, request, context):
+        """ADR-028 "As built": a key of the tenant's own.
+
+        The tenant takes one, before it has any keys. A cluster admin says so when
+        the tenant is made, or the tenant's admin. Only the latter takes it back.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def ProposeOwnKey(self, request, context):
+        """The tenant's admin: where that key is. Nothing is in force by this.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def FillOwnKey(self, request, context):
+        """A storage node: the tenant's share, wrapped by the provider. Needs the
+        secret that the tenant's admin gave to that node.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def AdoptOwnKey(self, request, context):
+        """The tenant's admin: puts a proposal into force.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def DropOwnKey(self, request, context):
+        """The tenant's admin: one that was in force is not needed any more.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def GetOwnKey(self, request, context):
+        """What there is, for a storage node, or for the tenant's admin without the
+        wrapped shares.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+
+def add_TenantKeyStoreServiceServicer_to_server(servicer, server):
+    rpc_method_handlers = {
+            'EnsureTenantKeys': grpc.unary_unary_rpc_method_handler(
+                    servicer.EnsureTenantKeys,
+                    request_deserializer=kiseki_dot_v1_dot_key__pb2.TenantKeysRequest.FromString,
+                    response_serializer=kiseki_dot_v1_dot_key__pb2.TenantKeysResponse.SerializeToString,
+            ),
+            'FetchTenantKeys': grpc.unary_unary_rpc_method_handler(
+                    servicer.FetchTenantKeys,
+                    request_deserializer=kiseki_dot_v1_dot_key__pb2.TenantKeysRequest.FromString,
+                    response_serializer=kiseki_dot_v1_dot_key__pb2.TenantKeysResponse.SerializeToString,
+            ),
+            'ShredTenantKeys': grpc.unary_unary_rpc_method_handler(
+                    servicer.ShredTenantKeys,
+                    request_deserializer=kiseki_dot_v1_dot_key__pb2.ShredTenantKeysRequest.FromString,
+                    response_serializer=kiseki_dot_v1_dot_key__pb2.ShredTenantKeysResponse.SerializeToString,
+            ),
+            'ProposeTenantShred': grpc.unary_unary_rpc_method_handler(
+                    servicer.ProposeTenantShred,
+                    request_deserializer=kiseki_dot_v1_dot_key__pb2.ProposeTenantShredRequest.FromString,
+                    response_serializer=kiseki_dot_v1_dot_key__pb2.ProposeTenantShredResponse.SerializeToString,
+            ),
+            'ApproveTenantShred': grpc.unary_unary_rpc_method_handler(
+                    servicer.ApproveTenantShred,
+                    request_deserializer=kiseki_dot_v1_dot_key__pb2.TenantShredRequestRef.FromString,
+                    response_serializer=kiseki_dot_v1_dot_key__pb2.TenantShredStepResponse.SerializeToString,
+            ),
+            'RespondTenantShred': grpc.unary_unary_rpc_method_handler(
+                    servicer.RespondTenantShred,
+                    request_deserializer=kiseki_dot_v1_dot_key__pb2.RespondTenantShredRequest.FromString,
+                    response_serializer=kiseki_dot_v1_dot_key__pb2.TenantShredStepResponse.SerializeToString,
+            ),
+            'ExecuteTenantShred': grpc.unary_unary_rpc_method_handler(
+                    servicer.ExecuteTenantShred,
+                    request_deserializer=kiseki_dot_v1_dot_key__pb2.TenantShredRequestRef.FromString,
+                    response_serializer=kiseki_dot_v1_dot_key__pb2.ExecuteTenantShredResponse.SerializeToString,
+            ),
+            'MarkOwnKey': grpc.unary_unary_rpc_method_handler(
+                    servicer.MarkOwnKey,
+                    request_deserializer=kiseki_dot_v1_dot_key__pb2.MarkOwnKeyRequest.FromString,
+                    response_serializer=kiseki_dot_v1_dot_key__pb2.OwnKeyStepResponse.SerializeToString,
+            ),
+            'ProposeOwnKey': grpc.unary_unary_rpc_method_handler(
+                    servicer.ProposeOwnKey,
+                    request_deserializer=kiseki_dot_v1_dot_key__pb2.ProposeOwnKeyRequest.FromString,
+                    response_serializer=kiseki_dot_v1_dot_key__pb2.ProposeOwnKeyResponse.SerializeToString,
+            ),
+            'FillOwnKey': grpc.unary_unary_rpc_method_handler(
+                    servicer.FillOwnKey,
+                    request_deserializer=kiseki_dot_v1_dot_key__pb2.FillOwnKeyRequest.FromString,
+                    response_serializer=kiseki_dot_v1_dot_key__pb2.OwnKeyStepResponse.SerializeToString,
+            ),
+            'AdoptOwnKey': grpc.unary_unary_rpc_method_handler(
+                    servicer.AdoptOwnKey,
+                    request_deserializer=kiseki_dot_v1_dot_key__pb2.AdoptOwnKeyRequest.FromString,
+                    response_serializer=kiseki_dot_v1_dot_key__pb2.OwnKeyStepResponse.SerializeToString,
+            ),
+            'DropOwnKey': grpc.unary_unary_rpc_method_handler(
+                    servicer.DropOwnKey,
+                    request_deserializer=kiseki_dot_v1_dot_key__pb2.DropOwnKeyRequest.FromString,
+                    response_serializer=kiseki_dot_v1_dot_key__pb2.OwnKeyStepResponse.SerializeToString,
+            ),
+            'GetOwnKey': grpc.unary_unary_rpc_method_handler(
+                    servicer.GetOwnKey,
+                    request_deserializer=kiseki_dot_v1_dot_key__pb2.TenantKeysRequest.FromString,
+                    response_serializer=kiseki_dot_v1_dot_key__pb2.GetOwnKeyResponse.SerializeToString,
+            ),
+    }
+    generic_handler = grpc.method_handlers_generic_handler(
+            'kiseki.v1.TenantKeyStoreService', rpc_method_handlers)
+    server.add_generic_rpc_handlers((generic_handler,))
+    server.add_registered_method_handlers('kiseki.v1.TenantKeyStoreService', rpc_method_handlers)
+
+
+ # This class is part of an EXPERIMENTAL API.
+class TenantKeyStoreService(object):
+    """--- Internal-mode tenant key store (GH #332, ADR-028 §6) ---
+
+    Served by kiseki-keyserver only, over mTLS, to storage-node (fabric)
+    certificates; any other caller gets PERMISSION_DENIED. Holds each
+    tenant's KEKs and its tenant root wrapped under the newest KEK
+    (ADR-044 rev 3). Only the group's leader answers, once a quorum confirms
+    it still leads: any other member may not know that a tenant was shredded
+    (I-K15, I-CC12). It answers UNAVAILABLE and the caller tries the next
+    keyserver.
+
+    """
+
+    @staticmethod
+    def EnsureTenantKeys(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/kiseki.v1.TenantKeyStoreService/EnsureTenantKeys',
+            kiseki_dot_v1_dot_key__pb2.TenantKeysRequest.SerializeToString,
+            kiseki_dot_v1_dot_key__pb2.TenantKeysResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def FetchTenantKeys(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/kiseki.v1.TenantKeyStoreService/FetchTenantKeys',
+            kiseki_dot_v1_dot_key__pb2.TenantKeysRequest.SerializeToString,
+            kiseki_dot_v1_dot_key__pb2.TenantKeysResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def ShredTenantKeys(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/kiseki.v1.TenantKeyStoreService/ShredTenantKeys',
+            kiseki_dot_v1_dot_key__pb2.ShredTenantKeysRequest.SerializeToString,
+            kiseki_dot_v1_dot_key__pb2.ShredTenantKeysResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def ProposeTenantShred(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/kiseki.v1.TenantKeyStoreService/ProposeTenantShred',
+            kiseki_dot_v1_dot_key__pb2.ProposeTenantShredRequest.SerializeToString,
+            kiseki_dot_v1_dot_key__pb2.ProposeTenantShredResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def ApproveTenantShred(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/kiseki.v1.TenantKeyStoreService/ApproveTenantShred',
+            kiseki_dot_v1_dot_key__pb2.TenantShredRequestRef.SerializeToString,
+            kiseki_dot_v1_dot_key__pb2.TenantShredStepResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def RespondTenantShred(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/kiseki.v1.TenantKeyStoreService/RespondTenantShred',
+            kiseki_dot_v1_dot_key__pb2.RespondTenantShredRequest.SerializeToString,
+            kiseki_dot_v1_dot_key__pb2.TenantShredStepResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def ExecuteTenantShred(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/kiseki.v1.TenantKeyStoreService/ExecuteTenantShred',
+            kiseki_dot_v1_dot_key__pb2.TenantShredRequestRef.SerializeToString,
+            kiseki_dot_v1_dot_key__pb2.ExecuteTenantShredResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def MarkOwnKey(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/kiseki.v1.TenantKeyStoreService/MarkOwnKey',
+            kiseki_dot_v1_dot_key__pb2.MarkOwnKeyRequest.SerializeToString,
+            kiseki_dot_v1_dot_key__pb2.OwnKeyStepResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def ProposeOwnKey(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/kiseki.v1.TenantKeyStoreService/ProposeOwnKey',
+            kiseki_dot_v1_dot_key__pb2.ProposeOwnKeyRequest.SerializeToString,
+            kiseki_dot_v1_dot_key__pb2.ProposeOwnKeyResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def FillOwnKey(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/kiseki.v1.TenantKeyStoreService/FillOwnKey',
+            kiseki_dot_v1_dot_key__pb2.FillOwnKeyRequest.SerializeToString,
+            kiseki_dot_v1_dot_key__pb2.OwnKeyStepResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def AdoptOwnKey(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/kiseki.v1.TenantKeyStoreService/AdoptOwnKey',
+            kiseki_dot_v1_dot_key__pb2.AdoptOwnKeyRequest.SerializeToString,
+            kiseki_dot_v1_dot_key__pb2.OwnKeyStepResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def DropOwnKey(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/kiseki.v1.TenantKeyStoreService/DropOwnKey',
+            kiseki_dot_v1_dot_key__pb2.DropOwnKeyRequest.SerializeToString,
+            kiseki_dot_v1_dot_key__pb2.OwnKeyStepResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def GetOwnKey(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/kiseki.v1.TenantKeyStoreService/GetOwnKey',
+            kiseki_dot_v1_dot_key__pb2.TenantKeysRequest.SerializeToString,
+            kiseki_dot_v1_dot_key__pb2.GetOwnKeyResponse.FromString,
             options,
             channel_credentials,
             insecure,

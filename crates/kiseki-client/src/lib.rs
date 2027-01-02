@@ -84,5 +84,4 @@ pub mod ffi;
 pub mod python;
 
 pub use cache::{CacheConfig, CacheManager, CacheMode, CacheStats, ClientCache};
-pub use discovery::{DiscoveryClient, DiscoveryResponse, SeedEndpoint};
 pub use error::ClientError;

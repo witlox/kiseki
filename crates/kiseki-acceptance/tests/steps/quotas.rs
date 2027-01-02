@@ -9,7 +9,7 @@ use super::helpers::upload_id_in;
 use super::multi_node::cluster;
 use super::multi_node_admin::tenant_audit_events;
 use super::native_gateway::tenant_https;
-use super::s3_keys::{admin, admin_says, admin_with, rights_file, OPEN};
+use super::s3_keys::{admin, admin_with, rights_file, OPEN};
 use crate::KisekiWorld;
 
 const PATIENCE: Duration = Duration::from_secs(60);

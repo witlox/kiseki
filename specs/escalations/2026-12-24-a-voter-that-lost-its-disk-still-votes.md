@@ -1,6 +1,9 @@
 # A voter that lost its disk still votes
 
-**Status:** built 2026-12-26 on `fix/lost-disk-does-not-vote`; closed when that is merged. Raised 2026-12-24, adversary review of the control plane's
+**Status** (2027-01-02): **closed.** Merged as #608; scenario "A node that lost its disk
+is taken in again (I-L2)".
+
+**Earlier status:** built 2026-12-26 on `fix/lost-disk-does-not-vote`; closed when that is merged. Raised 2026-12-24, adversary review of the control plane's
 snapshot. **To:** architect, implementer.
 **Severity:** high. An acknowledged write can be lost (I-L2, clause (D)) after
 the loss of one disk, which is inside the failure model (F2).

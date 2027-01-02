@@ -22,6 +22,7 @@ PYTHON="${SCRIPT_DIR}/.venv/bin/python"
     "kiseki/v1/log.proto" \
     "kiseki/v1/key.proto" \
     "kiseki/v1/control.proto" \
+    "kiseki/v1/advisory.proto" \
     "kiseki/v1/admin.proto"
 
 # Create __init__.py for the generated package

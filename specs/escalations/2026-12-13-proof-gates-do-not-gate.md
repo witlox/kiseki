@@ -1,6 +1,9 @@
 # The proof gates cannot block a merge
 
-**Status** (triaged 2026-12-15 against `specs/theorem.md`, from this file's own text; not re-verified against code): **open** — process and CI policy; no theorem clause, but it is why no proven lemma is gate-enforced.
+**Status** (2027-01-02): **closed.** The ruleset `main-2` has 13 required checks, the
+Lean job and the proof gates among them.
+
+**Earlier status** (triaged 2026-12-15 against `specs/theorem.md`, from this file's own text; not re-verified against code): **open** — process and CI policy; no theorem clause, but it is why no proven lemma is gate-enforced.
 
 **Date**: 2026-12-13
 **From**: implementer (enforcement-parity, Phase 22a)

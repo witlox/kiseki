@@ -1,6 +1,9 @@
 # A node joining a shard whose deltas have been pruned halts permanently — the composition store is the post-prune record, and there is no way to obtain one
 
-**Status** (2026-12-18): **resolved in code for the reachable case.**
+**Status** (2027-01-02): **closed.** Scenario "A node that lost its composition store
+after pruning rebuilds it from the shard base". A drain adds members in production now.
+
+**Earlier status** (2026-12-18): **resolved in code for the reachable case.**
 ADR-040 §D6.2 is built (rev 6; Phase 28b). A node that lost its
 composition store after pruning pulls the shard base from another voter
 and resumes. This is witnessed by the scenario "A node that lost its

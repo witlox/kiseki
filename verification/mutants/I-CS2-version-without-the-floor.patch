@@ -1,0 +1,10 @@
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -2250,7 +2250,6 @@
+         let foreign = self.is_foreign(tenant_id, namespace_id);
+         let nowhere = kiseki_common::ids::NamespaceId(uuid::Uuid::new_v4());
+         let asked = if foreign { nowhere } else { namespace_id };
+-        self.await_object_read_floor(asked).await?;
+         if (strict && !self.await_posix_read_floor(asked).await?) || foreign {
+             return Err(absent());
+         }
