@@ -24,7 +24,7 @@ services:
       - "9103:9103"  # native TCP-framed (ADR-042 §2.2)
       - "9000:9000"  # S3
       - "2049:2049"  # NFS
-      - "9090:9090"  # Prometheus metrics + admin UI
+      - "9090:9090"  # Prometheus metrics, and the web page (no TLS here)
     environment:
       # GH #109: the system master key comes from the keyserver group
       # (docker-compose.keyserver.yml) over mTLS with this node's

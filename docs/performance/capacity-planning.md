@@ -201,8 +201,9 @@ does not find it by itself, and move what is there (`docs/operations/adr-049-mig
 > (`format_cluster_status`, `:448-479`). The sample output below was
 > illustrative, not a transcript; it is marked as such rather than
 > deleted, because the *fields* it names do exist server-side
-> (`cluster_max_files_estimate` at
-> `crates/kiseki-server/src/web/admin_extra.rs:1731,1740`).
+> (`cluster_max_files_estimate` in
+> `crates/kiseki-server/src/web/admin_extra.rs`). It is the estimate of the node with the least room,
+> since every node has the metadata of all files.
 
 **The commands that exist** (`kiseki-admin help`, `:888-935`):
 

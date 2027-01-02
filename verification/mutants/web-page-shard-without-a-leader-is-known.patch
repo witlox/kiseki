@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/web/ui/panels.rs
++++ b/crates/kiseki-server/src/web/ui/panels.rs
+@@ -762,7 +762,7 @@
+         let maintenance = match (shard.maintenance, shard.leader_node.is_empty()) {
+             (true, _) => Html::stands(Stands::Watch, "in maintenance"),
+             (false, false) => Html::text("no"),
+-            (false, true) => Html::stands(Stands::Unknown, "not known"),
++            (false, true) => Html::text("no"),
+         };
+         vec![
+             text(&shard.shard_id),

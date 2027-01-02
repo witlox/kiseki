@@ -76,3 +76,4 @@ pub mod staging;
 pub mod telemetry;
 pub mod view;
 pub mod votes;
+pub mod web_page;

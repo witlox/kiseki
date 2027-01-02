@@ -13,7 +13,7 @@
 //! This module ships the **stopgap** posture until full SSO / mTLS
 //! integration lands:
 //!
-//! - `/admin/*` and `/ui/*` require a Bearer token matching the
+//! - `/admin/*`, and on a cluster without TLS `/ui/*`, require a Bearer token matching the
 //!   `KISEKI_ADMIN_TOKEN` env var (admin tier). Default ON; an
 //!   explicit `KISEKI_ADMIN_AUTH_DISABLED=true` opts out for local
 //!   development.
@@ -23,7 +23,7 @@
 //!   have admin powers). Default ON; `KISEKI_CLUSTER_INFO_PUBLIC=true`
 //!   opts out for deployments that genuinely want public read-only
 //!   access (LB health probes, simple compose setups).
-//! - Other routes (`/health`, `/metrics`, `/ui/logo`) stay open —
+//! - Other routes (`/health`, `/metrics`) stay open —
 //!   they are already part of the unauthenticated probe surface.
 //!
 //! Token comparison is constant-time via `subtle`-style manual XOR

@@ -79,7 +79,7 @@ docker pull ghcr.io/witlox/kiseki:latest
 # Start the full stack (server + Jaeger + Keycloak)
 docker compose up -d
 
-# Admin dashboard
+# Web page for operators
 open http://localhost:9090/ui
 
 # Create a bucket and write an object
@@ -122,7 +122,7 @@ kiseki-client stage --cache-dir /cache --status
 | **KMS Providers** | Internal, or with a key of the tenant's own in a HashiCorp Vault |
 | **Authentication** | mTLS, SPIFFE, S3 SigV4, NFS Kerberos, OIDC/JWT (RS256/ES256) |
 | **Observability** | Prometheus metrics, structured tracing, OpenTelemetry/Jaeger |
-| **Admin UI** | Web dashboard (HTMX + Chart.js), 3-hour metric history, alerts |
+| **Admin UI** | Web page for cluster admins and SREs, by client certificate; it only shows |
 | **Federation** | Async cross-site replication, data residency enforcement |
 | **Formal Verification** | Lean 4 + Anneal proofs over live compiled Rust MIR & distributed state machines (`0 sorry`) |
 

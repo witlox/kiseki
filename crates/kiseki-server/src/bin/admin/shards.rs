@@ -270,7 +270,7 @@ fn held(all: &[pb::AdminShardInfo]) -> String {
     }
     let mut out = format!(
         "{BOLD}{:<36} {:<36} {:<8} {}{RESET}\n",
-        "SHARD", "TENANT", "LEADER", "MEMBERS"
+        "SHARD", "TENANT", "LEADER", "VOTERS"
     );
     for shard in all {
         let _ = writeln!(
@@ -650,9 +650,11 @@ mod tests {
             range_start: vec![0; 2],
             range_end: vec![0x80, 0],
             maintenance: true,
+            members: vec!["node-1".into(), "node-2".into()],
             ..Default::default()
         };
         let text = held_one(&shard);
+        assert!(text.contains("VOTERS") && text.contains("node-1 node-2"));
         assert!(text.contains("to 8000"), "{text}");
         assert!(text.contains("in maintenance"), "{text}");
         assert_eq!(held_as_json(&shard)["range_end"], "8000");

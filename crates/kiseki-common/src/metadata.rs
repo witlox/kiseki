@@ -26,7 +26,7 @@ use crate::ids::NodeId;
 
 /// Conservative per-replica metadata footprint per file. Used by the
 /// cluster aggregator to derive `cluster_max_files` from the
-/// `Σ soft_limit_bytes` aggregated across nodes (ADR-030 §1) AND
+/// smallest `soft_limit_bytes` of all nodes (ADR-030 §1) AND
 /// by the ADR-049 §D4.5 capacity formula via
 /// [`WorkloadParams::metadata_per_file_bytes`].
 ///

@@ -802,14 +802,6 @@ impl LogOps for PersistentShardStore {
         self.append_delta(req.delta).await
     }
 
-    async fn append_chunk_and_delta_with_forwarding(
-        &self,
-        req: crate::traits::AppendChunkAndDeltaRequest,
-    ) -> Result<SequenceNumber, LogError> {
-        self.put_inline_payloads(&req.inline_payloads)?;
-        self.append_delta_with_forwarding(req.delta).await
-    }
-
     async fn append_delta(&self, req: AppendDeltaRequest) -> Result<SequenceNumber, LogError> {
         // Write to in-memory first (assigns sequence number).
         let seq = self.mem.append_delta(req.clone()).await?;

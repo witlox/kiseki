@@ -1,0 +1,14 @@
+--- a/crates/kiseki-server/src/web/ui/mod.rs
++++ b/crates/kiseki-server/src/web/ui/mod.rs
+@@ -290,9 +290,9 @@
+             Self::Own(listener, tls) => {
+                 ui.port = listener.local_addr().map_or(0, |addr| addr.port());
+                 ui.tls = true;
+-                let page = with_tls(ui);
++                let page = with_tls(ui.clone());
+                 tokio::spawn(listener::serve(listener, tls, page, listener::CONNECTIONS));
+-                elsewhere()
++                without_tls(ui, auth)
+             }
+         }
+     }

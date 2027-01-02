@@ -18,6 +18,10 @@ use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::time::Duration;
 
+#[cfg(test)]
+#[path = "../web/ui/commands.rs"]
+mod on_the_page;
+
 #[path = "admin/access.rs"]
 mod access;
 #[path = "admin/advisory.rs"]
@@ -580,19 +584,17 @@ fn format_nodes(body: &str) -> String {
         let addr = json_str(node, "address").unwrap_or("?");
         let healthy = json_bool(node, "healthy").unwrap_or(false);
 
-        let sum_start = node.find("\"summary\"").unwrap_or(0);
-        let sum = &node[sum_start..];
+        // A node that gave no figures has none here.
+        let sum = node.find("\"summary\"").map_or("", |start| &node[start..]);
+        let of = |key: &str, shown: fn(u64) -> String| {
+            json_u64(sum, key).map_or_else(|| "-".to_owned(), shown)
+        };
+        let conns = json_i64(sum, "transport_connections");
 
-        let raft = json_u64(sum, "raft_entries").unwrap_or(0);
-        let requests = json_u64(sum, "gateway_requests").unwrap_or(0);
-        let written = json_u64(sum, "chunk_write_bytes").unwrap_or(0);
-        let read = json_u64(sum, "chunk_read_bytes").unwrap_or(0);
-        let conns = json_i64(sum, "transport_connections").unwrap_or(0);
-
-        let (status, color) = if healthy {
-            ("healthy", GREEN)
-        } else {
-            ("down", RED)
+        let (status, color) = match json_str(node, "says") {
+            _ if healthy => ("healthy", GREEN),
+            Some("not_asked") => ("unasked", YELLOW),
+            _ => ("down", RED),
         };
 
         let _ = writeln!(
@@ -600,11 +602,11 @@ fn format_nodes(body: &str) -> String {
             "{:<18}{color}{:<10}{RESET}{:<10}{:<10}{:<10}{:<10}{:<6}",
             addr,
             status,
-            format_number(raft),
-            format_number(requests),
-            format_bytes(written),
-            format_bytes(read),
-            conns,
+            of("raft_entries", format_number),
+            of("gateway_requests", format_number),
+            of("chunk_write_bytes", format_bytes),
+            of("chunk_read_bytes", format_bytes),
+            conns.map_or_else(|| "-".to_owned(), |conns| conns.to_string()),
         );
     }
     out
@@ -2922,7 +2924,7 @@ fn main() {
 
     let json = args.json;
     let result = match args.command {
-        Command::Status => http_get(&args.endpoint, "/ui/api/cluster").map(|b| {
+        Command::Status => http_get(&args.endpoint, "/admin/cluster").map(|b| {
             if json {
                 b
             } else {
@@ -2930,10 +2932,10 @@ fn main() {
             }
         }),
         Command::Nodes => {
-            http_get(&args.endpoint, "/ui/api/nodes")
+            http_get(&args.endpoint, "/admin/nodes")
                 .map(|b| if json { b } else { format_nodes(&b) })
         }
-        Command::Capacity => http_get(&args.endpoint, "/ui/api/cluster").map(|b| {
+        Command::Capacity => http_get(&args.endpoint, "/admin/cluster").map(|b| {
             if json {
                 b
             } else {
@@ -2949,17 +2951,17 @@ fn main() {
                 params.push(format!("hours={h}"));
             }
             let path = if params.is_empty() {
-                "/ui/api/events".to_string()
+                "/admin/events".to_string()
             } else {
-                format!("/ui/api/events?{}", params.join("&"))
+                format!("/admin/events?{}", params.join("&"))
             };
             http_get(&args.endpoint, &path).map(|b| if json { b } else { format_events(&b) })
         }
         Command::History { hours } => {
             let path = if let Some(h) = hours {
-                format!("/ui/api/history?hours={h}")
+                format!("/admin/history?hours={h}")
             } else {
-                "/ui/api/history".to_string()
+                "/admin/history".to_string()
             };
             http_get(&args.endpoint, &path).map(|b| if json { b } else { format_history(&b) })
         }
@@ -3454,7 +3456,7 @@ fn format_metadata_capacity(body: &str) -> String {
     );
     let _ = writeln!(
         out,
-        "  cluster_max_files_estimate : {cluster_max_files}  (Σ soft_limit ÷ {footprint} B/file)"
+        "  cluster_max_files_estimate : {cluster_max_files}  (the smallest soft_limit of a node ÷ {footprint} B/file)"
     );
     let _ = writeln!(out, "  total_bytes : {total_b}");
     let _ = writeln!(out, "  used_bytes  : {used_b}");
@@ -3645,9 +3647,14 @@ fn format_retirement(all: &serde_json::Value) -> String {
         let state = node["state"].as_str().unwrap_or("?");
         let _ = writeln!(
             out,
-            "  node {}: {state}{}{some}",
+            "  node {}: {state}{}{some}{}",
             node["node_id"].as_u64().unwrap_or(0),
             if some.is_empty() { "" } else { ": " },
+            if node["not_all_known"] == true {
+                "; not all of it is known"
+            } else {
+                ""
+            },
         );
     }
     out
@@ -3765,6 +3772,31 @@ fn json_object_value<'a>(json: &'a str, key: &str) -> Option<&'a str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What the web page says to type is what this takes.
+    #[test]
+    fn every_command_of_the_web_page_is_one() {
+        const ID: &str = "00000000-0000-0000-0000-000000000007";
+        for line in on_the_page::ALL {
+            let words = line.split(' ').map(|word| match word {
+                "<node>" | "<request>" | "<number>" => "3".to_owned(),
+                "<shard>" | "<device>" | "<tenant>" | "<id>" => ID.to_owned(),
+                "<text>" | "<name>" => "some".to_owned(),
+                _ => word.replace("<size>", "500GiB").replace("<number>", "3"),
+            });
+            let mut words: Vec<_> = words.collect();
+            assert!(!words.iter().any(|word| word.contains('<')), "{line}");
+            let server = if line.contains("-admin keys ") {
+                "--keyserver localhost:1 --ca a --cert b --key c"
+            } else {
+                "--control localhost:1 --ca a --cert b --key c"
+            };
+            words.extend(server.split(' ').map(String::from));
+            let words: Vec<_> = words.iter().skip(1).map(String::as_str).collect();
+            let got = parse(&words);
+            assert!(got.is_ok(), "{line}: {}", got.err().unwrap_or_default());
+        }
+    }
 
     /// Certificates that are missing are missed: only `--no-tls` leaves them away, and not beside
     /// one that is written out. What the environment has for other commands does not count as that.
@@ -4501,13 +4533,26 @@ mod tests {
     }
 
     /// How far it is with old keys, for each node that is not through.
+    /// What is not known is not 0.
+    #[test]
+    fn a_node_without_figures_has_dashes() {
+        let text = format_nodes(
+            r#"[{"address":"a:1","healthy":true,"says":"well","summary":{"raft_entries":7}},
+                {"address":"b:1","healthy":false,"says":"not_asked"}]"#,
+        );
+        let row = |of: &str| text.lines().find(|line| line.starts_with(of)).unwrap();
+        assert!(row("a:1").contains("healthy") && row("a:1").contains('7'));
+        assert!(row("b:1").contains("unasked"), "{text}");
+        assert_eq!(row("b:1").matches('-').count(), 5, "{text}");
+    }
+
     #[test]
     fn the_status_of_the_keys_names_what_is_left() {
         let body = r#"{"available":true,"current_epoch":4,"epochs":[{"epoch":4,"is_current":true}],
             "retirement":{"id":"an-id","up_to":3,"by":"carol","reason":"each quarter",
             "asked_at_ms":0,"quiet_since_ms":0,"quiet_last_ms":0,"quiet_ms":0,"heard_at_ms":86400000,"keep_ms":604800000,"through":false,
             "waits_for_words_only":false,"nodes":[{"node_id":1,"state":"nothing left"},
-            {"node_id":2,"state":"has some","chunk_parts":7,"slab_parts":0,"logs":1},
+            {"node_id":2,"state":"has some","chunk_parts":7,"slab_parts":0,"logs":1,"not_all_known":true},
             {"node_id":3,"state":"not known"}]}}"#;
         let text = format_keys_status(body);
         for part in [
@@ -4516,7 +4561,7 @@ mod tests {
             "not so yet",
             "the keyservers said at 1970-01-02T00:00:00.000Z",
             "node 1: nothing left\n",
-            "node 2: has some: 7 parts of chunks, 1 logs of shards\n",
+            "node 2: has some: 7 parts of chunks, 1 logs of shards; not all of it is known\n",
             "node 3: not known\n",
         ] {
             assert!(text.contains(part), "{part:?} is not in {text}");

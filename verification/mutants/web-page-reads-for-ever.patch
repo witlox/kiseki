@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/web/ui/listener.rs
++++ b/crates/kiseki-server/src/web/ui/listener.rs
+@@ -127,7 +127,7 @@
+         cx: &mut Context<'_>,
+         went: Poll<io::Result<T>>,
+     ) -> Poll<io::Result<T>> {
+-        if went.is_pending() && self.until.is_none() {
++        if false && went.is_pending() && self.until.is_none() {
+             self.until = Some(Box::pin(tokio::time::sleep(READ_WITHIN)));
+         }
+         let until = self.until.as_mut();

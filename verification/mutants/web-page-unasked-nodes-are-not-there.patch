@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/web/aggregator.rs
++++ b/crates/kiseki-server/src/web/aggregator.rs
+@@ -249,7 +249,7 @@
+         });
+         let unasked = self.addresses().filter(|addr| !cache.contains_key(*addr));
+         let unasked = unasked.map(|addr| NodeSnapshot::new(addr, Says::NotAsked, None, now));
+-        known.chain(unasked).collect()
++        known.chain(unasked.take(0)).collect()
+     }
+ 
+     /// What each node said last. One that cannot be told from another is not in it: on a machine

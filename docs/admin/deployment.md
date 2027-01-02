@@ -42,7 +42,7 @@ docker compose up --build -d && pytest tests/e2e/
 |------|----------|---------|
 | 2049 | TCP | NFS MDS (v3 + v4.1 + v4.2) |
 | 9000 | HTTP | S3 gateway |
-| 9090 | HTTP | Prometheus metrics + admin dashboard |
+| 9090 | HTTP | Prometheus metrics, JSON for operators, and the web page (no TLS here) |
 | 9100 | gRPC | Data-path (log, chunk, composition, view) |
 | 9101 | gRPC | Workflow advisory |
 | 9400 | gRPC (mTLS) | `kiseki-keyserver` `KeyManagerService` and `TenantKeyStoreService` (internal, not published) |
@@ -72,7 +72,7 @@ KISEKI_DATA_DIR: "/data"
 KISEKI_BOOTSTRAP: "true"
 KISEKI_ALLOW_PLAINTEXT_NFS: "true"       # dev only — no Cluster CA
 KISEKI_INSECURE_NFS: "true"              # dev only
-KISEKI_ADMIN_AUTH_DISABLED: "true"       # dev only — /admin and /ui unauthenticated
+KISEKI_ADMIN_AUTH_DISABLED: "true"       # dev only — /admin and /ui for everybody
 KISEKI_CLUSTER_INFO_PUBLIC: "true"       # dev only
 KISEKI_COMPOSITION_FLUSH_INTERVAL_MS: "100"  # composition group commit (loss window)
 OTEL_EXPORTER_OTLP_ENDPOINT: "http://jaeger:4317"
@@ -158,7 +158,7 @@ for port in 9090 9091 9092; do
   curl -fs http://localhost:$port/health && echo " :$port OK" || echo " :$port DOWN"
 done
 
-# View cluster status via the admin dashboard
+# See how the cluster is
 open http://localhost:9090/ui
 ```
 
@@ -267,6 +267,7 @@ Environment=KISEKI_ADVISORY_ADDR=0.0.0.0:9101
 Environment=KISEKI_S3_ADDR=0.0.0.0:9000
 Environment=KISEKI_NFS_ADDR=0.0.0.0:2049
 Environment=KISEKI_METRICS_ADDR=0.0.0.0:9090
+Environment=KISEKI_UI_ADDR=0.0.0.0:9443
 Environment=KISEKI_DATA_DIR=/var/lib/kiseki
 Environment=KISEKI_NODE_ID=1
 Environment=KISEKI_RAFT_PEERS=1=node1.example.com:9300,2=node2.example.com:9300,3=node3.example.com:9300
@@ -277,7 +278,7 @@ Environment=KISEKI_CA_PATH=/etc/kiseki/tls/ca.crt
 Environment=KISEKI_CERT_PATH=/etc/kiseki/tls/server.crt
 Environment=KISEKI_KEY_PATH=/etc/kiseki/tls/server.key
 
-# Admin HTTP surface (/admin, /ui) — see dashboard.md
+# JSON for operators (/admin) — see dashboard.md
 Environment=KISEKI_ADMIN_TOKEN=<32+ random bytes, e.g. openssl rand -hex 32>
 
 # Observability
@@ -430,20 +431,11 @@ curl http://node1:9090/health
 curl -s http://node1:9090/metrics | head -20
 ```
 
-### Admin dashboard
+### Web page
 
-Open `http://node1:9090/ui` in a browser. The dashboard shows:
-
-- Cluster health (nodes healthy / total)
-- Gateway requests served
-- Data written and read
-
-The "Raft entries" and "connections" cards read metrics that are
-registered but never updated, so they stay at 0 — see
-[Monitoring](monitoring.md#registered-metrics).
-
-Any node in the cluster serves the full cluster-wide view by scraping
-metrics from its peers.
+Open `https://node1:9443/ui` in a browser that has your certificate. How to
+import it, and what the page shows, is in [The web page](dashboard.md). Each
+node has the page, for the whole cluster.
 
 ### Raft consensus
 

@@ -1777,9 +1777,9 @@ async fn when_capacity_writes(w: &mut KisekiWorld) {
 #[then("the cluster capacity report shows non-zero used bytes")]
 async fn then_capacity_used(w: &mut KisekiWorld) {
     let port = cluster(w).node(1).ports.metrics;
-    let body = reqwest::get(format!("http://127.0.0.1:{port}/ui/api/cluster"))
+    let body = reqwest::get(format!("http://127.0.0.1:{port}/admin/cluster"))
         .await
-        .expect("GET /ui/api/cluster")
+        .expect("GET /admin/cluster")
         .text()
         .await
         .expect("read capacity body");
@@ -2995,9 +2995,10 @@ async fn then_both_forwarded_acked(w: &mut KisekiWorld) {
 )]
 async fn then_hold_recorded_everywhere(w: &mut KisekiWorld, hold_id: String) {
     let expected = [
-        format!("SetRetentionHold {hold_id} on namespace default (ttl 0s"),
-        format!("ReleaseRetentionHold {hold_id} on namespace default: requested"),
-        format!("ReleaseRetentionHold {hold_id} on namespace default: applied"),
+        // The bucket was given by its name, which no record has.
+        format!("SetRetentionHold {hold_id} on a bucket, by its name (ttl 0s"),
+        format!("ReleaseRetentionHold {hold_id} on a bucket, by its name: requested"),
+        format!("ReleaseRetentionHold {hold_id} on a bucket, by its name: applied"),
         format!("relayed: SetRetentionHold(id={hold_id})"),
         format!("relayed: ReleaseRetentionHold(id={hold_id})"),
     ];

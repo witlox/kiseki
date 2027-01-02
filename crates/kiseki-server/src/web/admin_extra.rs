@@ -11,12 +11,9 @@
 )]
 //! Operator + user visibility HTTP endpoints.
 //!
-//! These routes back the new dashboard tabs (Topology, Pools, Tenants,
-//! Audit) and the new `kiseki-admin` subcommands (`shards`,
+//! These routes back `kiseki-admin` subcommands (`shards`,
 //! `forwarding`, `tenant`, `audit query`, `snapshot`, `drain`, `keys`,
-//! `config show`). They are deliberately read-mostly and JSON-only so
-//! both the htmx fragments and the `kiseki-admin` binary can consume
-//! them without per-tab framing logic. What changes devices, pools,
+//! `config show`). They are deliberately read-mostly and JSON-only. What changes devices, pools,
 //! shards or nodes is not here: `StorageAdminService` takes it, from
 //! somebody whom a certificate names.
 //!
@@ -24,7 +21,7 @@
 //! `/cluster/info`'s JSON shape — Step C owns that contract. All new
 //! data lives under `/admin/*` so older clients are unaffected.
 //!
-//! Auth posture matches the rest of `/ui/*` and `/admin/*`: the
+//! Auth posture matches the rest of `/admin/*`: the
 //! metrics HTTP server is operator-only (firewalled to admin VLANs in
 //! production). A proper RBAC gate is tracked separately in
 //! `specs/findings/2026-05-15-ui-cli-followups.md`.
@@ -33,7 +30,7 @@ use kiseki_audit::audit_text;
 use std::sync::Arc;
 
 use axum::extract::{Query, State};
-use axum::response::{Html, IntoResponse};
+use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::Router;
 
@@ -76,17 +73,8 @@ pub fn admin_extra_routes() -> Router<UiState> {
         // The routes above, and no other.
         .route_layer(axum::middleware::from_fn(not_the_audit_segments))
         .route("/admin/topology/forwarding", get(api_topology_forwarding))
-        .route(
-            "/ui/fragment/topology-shards",
-            get(fragment_topology_shards),
-        )
-        .route(
-            "/ui/fragment/topology-forwarding",
-            get(fragment_topology_forwarding),
-        )
-        // --- Pools tab ---
+        // --- Pools ---
         .route("/admin/pools", get(api_pools))
-        .route("/ui/fragment/pools-table", get(fragment_pools_table))
         // ADR-030 amendment §"admin-driven metadata device role" —
         // cluster-wide aggregation of per-node metadata-capacity
         // gauges → `cluster_max_files` estimate.
@@ -97,11 +85,8 @@ pub fn admin_extra_routes() -> Router<UiState> {
         // ADR-048 §"Backpressure" + I-SE6 — slab-EC compactor
         // backlog per pool; gateway gates async-ack on this.
         .route("/admin/storage/compactor", get(api_compactor_backlog))
-        // --- Tenants tab ---
-        .route("/ui/fragment/tenants-table", get(fragment_tenants_table))
-        // --- Audit tab ---
+        // --- Audit ---
         .route("/admin/audit/query", get(api_audit_query))
-        .route("/ui/fragment/audit-table", get(fragment_audit_table))
         // --- Config show ---
         .route("/admin/config", get(api_admin_config))
         // --- Keys ---
@@ -1109,78 +1094,62 @@ async fn api_topology_forwarding(State(state): State<UiState>) -> impl IntoRespo
     }))
 }
 
-async fn fragment_topology_shards(State(state): State<UiState>) -> Html<String> {
-    use std::fmt::Write;
-    let shards = super::api::build_shards_for_test(&state).await;
-    let mut html = String::from(
-        "<table><thead><tr><th>Shard</th><th>Namespace</th><th>Leader</th><th>Range</th></tr></thead><tbody>",
-    );
-    if shards.is_empty() {
-        html.push_str(
-            "<tr><td colspan=\"4\" style=\"color:var(--dim)\">No shards reported (single-node deploy or cold start)</td></tr>",
-        );
-    } else {
-        for s in &shards {
-            let _ = write!(
-                html,
-                "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}…{}</td></tr>",
-                short_id(&s.shard_id),
-                html_escape(&s.namespace_id),
-                s.leader_id
-                    .map(|id| format!(
-                        "{}@{}",
-                        id,
-                        s.leader_data_addr.clone().unwrap_or_else(|| "?".into())
-                    ))
-                    .unwrap_or_else(|| "none".into()),
-                short_hex(&s.range_start),
-                short_hex(&s.range_end),
-            );
-        }
-    }
-    html.push_str("</tbody></table>");
-    Html(html)
-}
-
-async fn fragment_topology_forwarding(State(state): State<UiState>) -> Html<String> {
-    use std::fmt::Write;
-    let metrics_text = (state.metrics_encode)();
-    let stale = parse_counter_with_labels(
-        &metrics_text,
-        "kiseki_native_topology_stale_leader_redirects_total",
-        &["protocol"],
-    );
-    let mut html = String::new();
-    let _ = write!(
-        html,
-        "<div class=\"chart-box\"><h3>Stale-Leader Redirects</h3><table><thead><tr><th>Protocol</th><th>Count</th></tr></thead><tbody>",
-    );
-    if stale.is_empty() {
-        let _ = write!(
-            html,
-            "<tr><td colspan=\"2\" style=\"color:var(--dim)\">No redirects yet</td></tr>",
-        );
-    } else {
-        for row in &stale {
-            let _ = write!(
-                html,
-                "<tr><td>{}</td><td>{}</td></tr>",
-                row.labels
-                    .get("protocol")
-                    .map(String::as_str)
-                    .unwrap_or("?"),
-                row.value as u64,
-            );
-        }
-    }
-    html.push_str("</tbody></table></div>");
-
-    Html(html)
-}
-
 // ---------------------------------------------------------------------------
 // Pools
 // ---------------------------------------------------------------------------
+
+/// The disk that a node has its metadata on, as its metrics say it. All 0: it does not say.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct MetadataRoom {
+    pub(crate) total: u64,
+    pub(crate) used: u64,
+    pub(crate) soft: u64,
+    pub(crate) hard: u64,
+    budget: u64,
+}
+
+pub(crate) fn metadata_room(metrics_text: &str) -> MetadataRoom {
+    let mut room = MetadataRoom::default();
+    let name = "kiseki_node_metadata_capacity_bytes";
+    for row in parse_gauge_with_labels(metrics_text, name, &["kind"]) {
+        // Saturating cast: prom samples are f64; any value beyond
+        // u64::MAX clamps rather than overflowing into nonsense.
+        let v = row.value.max(0.0) as u64;
+        match row.labels.get("kind").map(String::as_str).unwrap_or("") {
+            "total" => room.total = v,
+            "used" => room.used = v,
+            "soft_limit" => room.soft = v,
+            "hard_limit" => room.hard = v,
+            "small_file_budget" => room.budget = v,
+            _ => {}
+        }
+    }
+    room
+}
+
+/// How many files the cluster has room for. Every shard is on every node, so the node with the
+/// least room for metadata decides. `None`: no healthy node says how much it has, or one of them
+/// gives no figures.
+pub(crate) fn cluster_max_files(nodes: &[super::aggregator::NodeSnapshot]) -> Option<u64> {
+    if nodes
+        .iter()
+        .any(super::aggregator::NodeSnapshot::gives_no_figures)
+    {
+        return None;
+    }
+    let healthy = nodes.iter().filter(|node| node.healthy);
+    let soft = healthy.map(|node| metadata_room(node.metrics_text()).soft);
+    let least = soft.filter(|soft| *soft > 0).min()?;
+    Some(least / crate::system_disk::PER_FILE_METADATA_FOOTPRINT_BYTES.max(1))
+}
+
+/// The signs by which a node says that somebody may get at the keys in its memory.
+pub(crate) fn memory_exposed(metrics_text: &str) -> Vec<String> {
+    let all = parse_gauge_with_labels(metrics_text, "kiseki_memory_exposed", &["sign"]);
+    let bad = all.into_iter().filter(|sign| sign.value > 0.0);
+    bad.filter_map(|mut sign| sign.labels.remove("sign"))
+        .collect()
+}
 
 /// ADR-030 2026-05-31 amendment §"admin-driven metadata device role" —
 /// `GET /admin/storage/cluster-capacity`
@@ -1192,9 +1161,7 @@ async fn fragment_topology_forwarding(State(state): State<UiState>) -> Html<Stri
 ///   - `nodes[]`: per-node breakdown (node_id, total/used/soft/hard,
 ///     media_type, per-node `max_files_estimate`).
 ///   - `aggregate`: cluster sums + the headline
-///     `cluster_max_files_estimate`
-///     (= `Σ soft_limit / PER_FILE_METADATA_FOOTPRINT_BYTES`,
-///     `docs/performance/capacity-planning.md`).
+///     `cluster_max_files_estimate`, see [`cluster_max_files`].
 async fn api_cluster_metadata_capacity(
     State(state): State<UiState>,
 ) -> axum::Json<serde_json::Value> {
@@ -1211,32 +1178,15 @@ async fn api_cluster_metadata_capacity(
     let mut healthy_nodes: u64 = 0;
     let footprint = crate::system_disk::PER_FILE_METADATA_FOOTPRINT_BYTES;
     for s in &snapshots {
-        let cap_rows = parse_gauge_with_labels(
-            &s.metrics_text,
-            "kiseki_node_metadata_capacity_bytes",
-            &["kind"],
-        );
-        let mut total = 0u64;
-        let mut used = 0u64;
-        let mut soft = 0u64;
-        let mut hard = 0u64;
-        let mut budget = 0u64;
-        for row in &cap_rows {
-            let kind = row.labels.get("kind").map(String::as_str).unwrap_or("");
-            // Saturating cast: prom samples are f64; any value beyond
-            // u64::MAX clamps rather than overflowing into nonsense.
-            let v = row.value.max(0.0) as u64;
-            match kind {
-                "total" => total = v,
-                "used" => used = v,
-                "soft_limit" => soft = v,
-                "hard_limit" => hard = v,
-                "small_file_budget" => budget = v,
-                _ => {}
-            }
-        }
+        let MetadataRoom {
+            total,
+            used,
+            soft,
+            hard,
+            budget,
+        } = metadata_room(s.metrics_text());
         let media_rows = parse_gauge_with_labels(
-            &s.metrics_text,
+            s.metrics_text(),
             "kiseki_node_metadata_media_type",
             &["kind"],
         );
@@ -1282,7 +1232,7 @@ async fn api_cluster_metadata_capacity(
             "breach": breach,
         }));
     }
-    let cluster_max_files = sum_soft.saturating_div(footprint.max(1));
+    let cluster_max_files = cluster_max_files(&snapshots).unwrap_or(0);
     let aggregate = serde_json::json!({
         "healthy_nodes": healthy_nodes,
         "total_nodes": snapshots.len(),
@@ -1407,95 +1357,6 @@ async fn api_pools(State(state): State<UiState>) -> impl IntoResponse {
     }))
 }
 
-async fn fragment_pools_table(State(state): State<UiState>) -> Html<String> {
-    use std::fmt::Write;
-    let metrics_text = (state.metrics_encode)();
-    let total =
-        parse_gauge_with_labels(&metrics_text, "kiseki_pool_capacity_total_bytes", &["pool"]);
-    let used = parse_gauge_with_labels(&metrics_text, "kiseki_pool_capacity_used_bytes", &["pool"]);
-
-    let mut by_pool: std::collections::BTreeMap<String, (u64, u64)> = Default::default();
-    for row in &total {
-        let pool = row
-            .labels
-            .get("pool")
-            .cloned()
-            .unwrap_or_else(|| "default".into());
-        by_pool.entry(pool).or_default().0 = row.value as u64;
-    }
-    for row in &used {
-        let pool = row
-            .labels
-            .get("pool")
-            .cloned()
-            .unwrap_or_else(|| "default".into());
-        by_pool.entry(pool).or_default().1 = row.value as u64;
-    }
-
-    let mut html = String::from(
-        "<table><thead><tr><th>Pool</th><th>Used</th><th>Total</th><th>Free</th><th>Used %</th></tr></thead><tbody>",
-    );
-    if by_pool.is_empty() {
-        html.push_str(
-            "<tr><td colspan=\"5\" style=\"color:var(--dim)\">No pools reported by this node yet</td></tr>",
-        );
-    } else {
-        for (name, (t, u)) in &by_pool {
-            let free = t.saturating_sub(*u);
-            let used_pct = if *t > 0 {
-                (*u as f64 / *t as f64) * 100.0
-            } else {
-                0.0
-            };
-            let _ = write!(
-                html,
-                "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{:.1}%</td></tr>",
-                html_escape(name),
-                format_bytes(*u),
-                format_bytes(*t),
-                format_bytes(free),
-                used_pct,
-            );
-        }
-    }
-    html.push_str("</tbody></table>");
-
-    // D2 — per-device subtable. Reuses the same metrics scrape.
-    let devices = build_per_device_rows(&metrics_text);
-    let _ = write!(
-        html,
-        "<h4 style=\"margin-top:16px\">Devices</h4><table><thead><tr><th>Pool</th><th>Device</th><th>Used</th><th>Total</th><th>Free</th><th>Used %</th><th>R/W Errors</th></tr></thead><tbody>",
-    );
-    if devices.is_empty() {
-        html.push_str(
-            "<tr><td colspan=\"7\" style=\"color:var(--dim)\">No per-device gauges yet (FileBackedDevice publish pending)</td></tr>",
-        );
-    } else {
-        for d in &devices {
-            let used_pct = if d.total_bytes > 0 {
-                (d.used_bytes as f64 / d.total_bytes as f64) * 100.0
-            } else {
-                0.0
-            };
-            let _ = write!(
-                html,
-                "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{:.1}%</td><td>{} / {}</td></tr>",
-                html_escape(&d.pool),
-                html_escape(&d.device_id),
-                format_bytes(d.used_bytes),
-                format_bytes(d.total_bytes),
-                format_bytes(d.free_bytes),
-                used_pct,
-                d.read_errors,
-                d.write_errors,
-            );
-        }
-    }
-    html.push_str("</tbody></table>");
-
-    Html(html)
-}
-
 // ---------------------------------------------------------------------------
 // D2: per-device pool gauges
 // ---------------------------------------------------------------------------
@@ -1589,44 +1450,6 @@ fn build_per_device_rows(metrics_text: &str) -> Vec<DeviceRow> {
         }
     }
     acc.into_values().collect()
-}
-
-// ---------------------------------------------------------------------------
-// Tenants
-// ---------------------------------------------------------------------------
-
-/// What a cluster admin calls the tenants. This is polled and names no approval, so it shows
-/// nothing that is a tenant's (I-A7).
-async fn fragment_tenants_table(State(state): State<UiState>) -> Html<String> {
-    use std::fmt::Write;
-    let Some(control) = state.cluster_control.as_ref() else {
-        return Html(
-            "<div class=\"chart-box\"><p style=\"color:var(--dim)\">This server has no control \
-             plane, so it keeps no organizations.</p></div>"
-                .into(),
-        );
-    };
-    let mut html = String::from(
-        "<div class=\"chart-box\"><h3>Organizations, as this node has it</h3><table><thead><tr>\
-         <th>ID</th><th>Name</th><th>Tags</th></tr></thead><tbody>",
-    );
-    for organization in control.organizations().await {
-        let name = organization.name.as_ref();
-        let _ = write!(
-            html,
-            "<tr><td>{}</td><td>{}</td><td>{}</td></tr>",
-            organization.tenant.0,
-            name.map_or_else(|| "-".into(), |name| html_escape(name.shown())),
-            html_escape(&format!("{:?}", organization.tags)),
-        );
-    }
-    html.push_str(
-        "</tbody></table><p style=\"color:var(--dim)\">A tenant needs no record to work. Make one \
-         with <code>kiseki-admin tenant create-org NAME</code>. The namespaces are the tenant's: \
-         see them with its approval, <code>kiseki-admin tenant namespaces TENANT \
-         --access-request ID</code>.</p></div>",
-    );
-    Html(html)
 }
 
 // ---------------------------------------------------------------------------
@@ -2111,84 +1934,6 @@ fn decode_chunked_local(input: &str) -> String {
     result
 }
 
-/// What a reader must not take for nothing having happened (`I-A8`).
-fn removed_before(before_ms: u64, now_ms: u64) -> Option<String> {
-    let days = now_ms.saturating_sub(before_ms) / kiseki_audit::operations::limits::DAY_MS;
-    let text = format!("What was recorded more than {days} days ago may have been removed.");
-    (before_ms > 0).then_some(text)
-}
-
-async fn fragment_audit_table(
-    State(state): State<UiState>,
-    Query(params): Query<AuditQueryParams>,
-) -> Html<String> {
-    use std::fmt::Write;
-    let Some(audit) = state.audit.as_ref() else {
-        return Html(String::from(
-            "<div class=\"alert-row\"><span class=\"dot blue\"></span><span class=\"msg\" style=\"color:var(--dim)\">Audit store not wired</span></div>",
-        ));
-    };
-    let tenant_id = parse_tenant(&params.tenant);
-    // I-A3, as in `api_audit_query`: the dashboard runs on the same
-    // tenant-less admin principal, so the same refusal applies. Without it
-    // this fragment is a second door to the data the JSON endpoint guards.
-    if tenant_id.is_some() && !state.auth.cross_tenant_read_permitted() {
-        return Html(String::from(
-            "<div class=\"alert-row\"><span class=\"dot red\"></span><span class=\"msg\">\
-Tenant-scoped audit events are not shown to cluster admins (I-A3). Set \
-KISEKI_AUDIT_CROSS_TENANT_READ=true to opt in.</span></div>",
-        ));
-    }
-    if let Some(tenant) = tenant_id {
-        if record_cross_tenant_audit_read(&state, tenant, "/ui/fragment/audit-table")
-            .await
-            .is_err()
-        {
-            return Html(String::from(
-                "<div class=\"alert-row\"><span class=\"dot red\"></span><span class=\"msg\">\
-The audit log could not record this read, so it is not shown.</span></div>",
-            ));
-        }
-    }
-    let event_type = parse_event_type(params.event_type.as_deref());
-    let query = AuditQuery {
-        tenant_id,
-        from: kiseki_common::ids::SequenceNumber(params.from.unwrap_or(1)),
-        limit: params.limit.unwrap_or(50),
-        event_type,
-    };
-    let (events, removed_before_ms) = audit.query_told(&query);
-    let now_ms = crate::operation_records::running::now_ms();
-
-    let mut html = removed_before(removed_before_ms, now_ms).map_or_else(String::new, |before| {
-        format!("<div class=\"alert-row\"><span class=\"msg\">{before}</span></div>")
-    });
-    html.push_str(
-        "<table><thead><tr><th>Seq</th><th>Type</th><th>Tenant</th><th>Actor</th><th>Description</th></tr></thead><tbody>",
-    );
-    if events.is_empty() {
-        html.push_str(
-            "<tr><td colspan=\"5\" style=\"color:var(--dim)\">No audit events recorded</td></tr>",
-        );
-    } else {
-        for e in events.iter().rev() {
-            let _ = write!(
-                html,
-                "<tr><td>{}</td><td>{:?}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
-                e.sequence.0,
-                e.event_type,
-                e.tenant_id
-                    .map(|t| short_id(&t.0.to_string()))
-                    .unwrap_or_else(|| "system".into()),
-                html_escape(&e.actor),
-                html_escape(&e.description),
-            );
-        }
-    }
-    html.push_str("</tbody></table>");
-    Html(html)
-}
-
 // ---------------------------------------------------------------------------
 // Config show
 // ---------------------------------------------------------------------------
@@ -2412,48 +2157,6 @@ fn parse_sample_after_name(rest: &str) -> Option<Sample> {
         }
     }
     Some(Sample { labels, value })
-}
-
-// ---------------------------------------------------------------------------
-// Formatters
-// ---------------------------------------------------------------------------
-
-fn short_id(s: &str) -> String {
-    if s.len() <= 12 {
-        s.to_string()
-    } else {
-        format!("{}…", &s[..12])
-    }
-}
-
-fn short_hex(s: &str) -> String {
-    if s.len() <= 8 {
-        s.to_string()
-    } else {
-        s[..8].to_string()
-    }
-}
-
-#[allow(clippy::cast_precision_loss)]
-fn format_bytes(bytes: u64) -> String {
-    if bytes >= 1_099_511_627_776 {
-        format!("{:.1} TB", bytes as f64 / 1_099_511_627_776.0)
-    } else if bytes >= 1_073_741_824 {
-        format!("{:.1} GB", bytes as f64 / 1_073_741_824.0)
-    } else if bytes >= 1_048_576 {
-        format!("{:.1} MB", bytes as f64 / 1_048_576.0)
-    } else if bytes >= 1024 {
-        format!("{:.1} KB", bytes as f64 / 1024.0)
-    } else {
-        format!("{bytes} B")
-    }
-}
-
-pub(super) fn html_escape(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
 }
 
 fn parse_tenant(s: &Option<String>) -> Option<kiseki_common::ids::OrgId> {
@@ -2698,15 +2401,6 @@ mod tests {
         let id = uuid::Uuid::new_v4();
         let parsed = parse_tenant(&Some(id.to_string())).unwrap();
         assert_eq!(parsed.0, id);
-    }
-
-    #[test]
-    fn short_id_truncates_long_uuids() {
-        let long = "12345678901234567890";
-        // 12 ASCII chars + 3 bytes for the "…" ellipsis = 15
-        let s = short_id(long);
-        assert_eq!(s.chars().count(), 13);
-        assert!(s.ends_with('…'));
     }
 
     // --- D2: per-device pool gauges show up in /admin/pools shape -----
@@ -3536,17 +3230,6 @@ mod tests {
             (&told["events"], &told["removed_before_ms"]),
             (&serde_json::json!([]), &1000.into())
         );
-        let params = || serde_json::from_value(serde_json::json!({})).expect("params");
-        let page = |state| fragment_audit_table(State(state), Query(params()));
-        let body = |r: axum::response::Response| axum::body::to_bytes(r.into_body(), usize::MAX);
-        let shown = body(page(state).await.into_response()).await.expect("body");
-        assert!(String::from_utf8_lossy(&shown).contains("days ago may have been removed"));
-        let kept = drain_state(Arc::new(kiseki_audit::store::AuditLog::new())).await;
-        let shown = body(page(kept).await.into_response()).await.expect("body");
-        assert!(!String::from_utf8_lossy(&shown).contains("removed"));
-        let day = kiseki_audit::operations::limits::DAY_MS;
-        let text = removed_before(day, 3 * day + 5).expect("told");
-        assert!(text.contains("more than 2 days ago"), "{text}");
     }
 
     /// D29a 2d-3c (2d-1 review F2): over the replicated log the cluster

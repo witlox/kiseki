@@ -43,11 +43,11 @@ nodes not healthy". Queries for other categories (`device`, `raft`,
 ```bash
 # All events from the last 3 hours
 kiseki-admin events
-curl http://node1:9090/ui/api/events
+curl http://node1:9090/admin/events
 
 # Warnings from the last 24 hours (e.g. nodes that are not healthy)
 kiseki-admin events --severity warning --hours 24
-curl 'http://node1:9090/ui/api/events?severity=warning&hours=24'
+curl 'http://node1:9090/admin/events?severity=warning&hours=24'
 ```
 
 ### Node status

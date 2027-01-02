@@ -225,11 +225,8 @@ du -sh /var/lib/kiseki/raft /var/lib/kiseki/chunks/meta /var/lib/kiseki/small/ob
 ```
 
 Use the growth rate of those sizes to project when the metadata tier
-will reach capacity. The `cluster_max_files` estimate sums across nodes
-with no replication divisor, so under RF=N it overstates capacity
-roughly N× (reported in §2 of
-[`2026-12-15-shipped-surfaces-violate-the-theorem.md`](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-12-15-shipped-surfaces-violate-the-theorem.md),
-not re-verified here).
+will reach capacity. The `cluster_max_files` estimate is that
+of the node with the least room, since every node has the metadata of all files.
 
 ### Data volume growth
 

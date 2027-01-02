@@ -1,0 +1,10 @@
+--- a/crates/kiseki-server/src/web/ui/panels.rs
++++ b/crates/kiseki-server/src/web/ui/panels.rs
+@@ -197,7 +197,6 @@
+         // What it said before is old.
+         Says::Nothing => {
+             add(Stands::Badly, "does not answer.".into());
+-            return all;
+         }
+         Says::NotAsked => {
+             add(Stands::Unknown, "has not been asked yet.".into());

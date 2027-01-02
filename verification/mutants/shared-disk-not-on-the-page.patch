@@ -1,11 +1,11 @@
---- a/crates/kiseki-server/src/web/api.rs
-+++ b/crates/kiseki-server/src/web/api.rs
-@@ -368,7 +368,7 @@
- 
- /// The card that says whose metadata or small files are on the disk of the system.
- pub(super) fn shared_disk_card(summary: &super::aggregator::ClusterSummary) -> String {
--    if summary.shared_disks.is_empty() {
-+    if !summary.shared_disks.is_empty() {
-         return String::new();
+--- a/crates/kiseki-server/src/web/ui/panels.rs
++++ b/crates/kiseki-server/src/web/ui/panels.rs
+@@ -210,7 +210,7 @@
+             format!("has data devices that are {percent} % full."),
+         );
      }
-     format!(
+-    if !of.shared_disk.is_empty() {
++    if of.shared_disk.is_empty() {
+         let what = of.shared_disk.join(", ");
+         let why = format!("has this on the disk of the system: {what}. Give it a disk of its own.");
+         add(Stands::Watch, why);

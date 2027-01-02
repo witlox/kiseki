@@ -4,7 +4,7 @@
 //! known peers. The UI serves the merged cluster-wide view from
 //! local + cached peer data.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -12,6 +12,29 @@ use kiseki_common::FjallStoreTier;
 use tokio::sync::RwLock;
 
 use super::admin_extra::http_status_of;
+
+/// What a node says to `/health`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Says {
+    Well,
+    /// It answers, and serves no data: it has not got the system master key yet.
+    NoMasterKey,
+    /// Something else, or nothing in time.
+    Nothing,
+    /// This node has only just started, and has asked nobody.
+    NotAsked,
+}
+
+impl Says {
+    fn of(status: Option<u16>) -> Self {
+        match status {
+            Some(200) => Self::Well,
+            Some(503) => Self::NoMasterKey,
+            _ => Self::Nothing,
+        }
+    }
+}
 
 /// Cached metrics snapshot from a single node.
 #[derive(Clone, Debug, serde::Serialize)]
@@ -22,13 +45,59 @@ pub struct NodeSnapshot {
     pub address: String,
     /// Whether the node is healthy.
     pub healthy: bool,
-    /// Raw Prometheus metrics text.
-    pub metrics_text: String,
-    /// When this snapshot was taken.
+    /// Why it is not.
+    pub says: Says,
+    /// `None`: it gave none, so nothing is known of how it is.
+    #[serde(flatten)]
+    pub figures: Option<Figures>,
+    /// When this node was asked.
     #[serde(skip)]
     pub fetched_at: Instant,
+}
+
+/// What a node answers to `/metrics`.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct Figures {
+    /// Raw Prometheus metrics text.
+    pub metrics_text: String,
     /// Parsed key metrics for the dashboard.
     pub summary: NodeSummary,
+}
+
+impl From<String> for Figures {
+    fn from(metrics_text: String) -> Self {
+        let summary = parse_summary(&metrics_text);
+        Self {
+            metrics_text,
+            summary,
+        }
+    }
+}
+
+impl NodeSnapshot {
+    fn new(address: &str, says: Says, figures: Option<Figures>, asked: Instant) -> Self {
+        Self {
+            node_id: address.to_owned(),
+            address: address.to_owned(),
+            healthy: says == Says::Well,
+            says,
+            figures,
+            fetched_at: asked,
+        }
+    }
+
+    /// Nothing, if it gave no figures.
+    #[must_use]
+    pub fn metrics_text(&self) -> &str {
+        let figures = self.figures.as_ref();
+        figures.map_or("", |figures| &figures.metrics_text)
+    }
+
+    /// It answers, and does not say how it is.
+    #[must_use]
+    pub fn gives_no_figures(&self) -> bool {
+        self.figures.is_none() && matches!(self.says, Says::Well | Says::NoMasterKey)
+    }
 }
 
 /// Parsed summary metrics for quick dashboard display.
@@ -86,6 +155,10 @@ pub struct MetricsAggregator {
     stale_threshold: Duration,
     /// This node's address.
     local_addr: String,
+    /// This node.
+    me: u64,
+    /// Each node of the cluster, this one too, and where its metrics are.
+    nodes: Vec<(u64, String)>,
 }
 
 impl MetricsAggregator {
@@ -95,9 +168,26 @@ impl MetricsAggregator {
         Self {
             snapshots: Arc::new(RwLock::new(HashMap::new())),
             interval: Duration::from_secs(interval_secs),
-            stale_threshold: Duration::from_secs(interval_secs * 3 / 2),
+            // A round takes as long as the slowest node, and each is there for that long.
+            stale_threshold: Duration::from_secs(interval_secs) + ANSWER_WITHIN * 3,
             local_addr,
+            me: 0,
+            nodes: Vec::new(),
         }
+    }
+
+    /// For node `me` of a cluster. `nodes`: where the metrics of each are, those of `me` too.
+    #[must_use]
+    pub fn with_nodes(mut self, me: u64, nodes: Vec<(u64, String)>) -> Self {
+        self.me = me;
+        self.nodes = nodes;
+        self
+    }
+
+    /// Where this node is, as the others know it.
+    #[must_use]
+    pub fn local_addr(&self) -> &str {
+        &self.local_addr
     }
 
     /// Get a handle to the shared snapshot cache (for API handlers).
@@ -107,18 +197,27 @@ impl MetricsAggregator {
     }
 
     /// Update the local node's snapshot from in-process metrics.
-    pub async fn update_local(&self, metrics_text: String) {
-        let summary = parse_summary(&metrics_text);
-        let snapshot = NodeSnapshot {
-            node_id: self.local_addr.clone(),
-            address: self.local_addr.clone(),
-            healthy: true,
-            metrics_text,
-            fetched_at: Instant::now(),
-            summary,
+    pub async fn update_local(&self, metrics_text: String, has_master_key: bool) {
+        let says = if has_master_key {
+            Says::Well
+        } else {
+            Says::NoMasterKey
         };
+        let figures = Some(metrics_text.into());
+        let snapshot = NodeSnapshot::new(&self.local_addr, says, figures, Instant::now());
         let mut cache = self.snapshots.write().await;
         cache.insert(self.local_addr.clone(), snapshot);
+    }
+
+    /// Asks all others at once: one that hangs does not make what is known of the others old.
+    pub async fn scrape(&self) {
+        let others = self.addresses().filter(|addr| *addr != self.local_addr);
+        futures::future::join_all(others.map(|peer| self.scrape_peer(peer))).await;
+    }
+
+    fn addresses(&self) -> impl Iterator<Item = &str> {
+        let all: BTreeSet<_> = self.nodes.iter().map(|(_, addr)| addr.as_str()).collect();
+        all.into_iter()
     }
 
     /// Scrape a single peer and cache the result.
@@ -126,47 +225,78 @@ impl MetricsAggregator {
         let metrics_url = format!("http://{peer_addr}/metrics");
         let health_url = format!("http://{peer_addr}/health");
 
-        let healthy = answers_200(&health_url).await;
-        let metrics_text = reqwest_get_body(&metrics_url).await.unwrap_or_default();
-        let summary = parse_summary(&metrics_text);
-
-        let snapshot = NodeSnapshot {
-            node_id: peer_addr.to_owned(),
-            address: peer_addr.to_owned(),
-            healthy,
-            metrics_text,
-            fetched_at: Instant::now(),
-            summary,
-        };
+        let asked = Instant::now();
+        let (status, metrics_text) =
+            tokio::join!(answers(&health_url), reqwest_get_body(&metrics_url));
+        let figures = metrics_text.map(Figures::from);
+        let snapshot = NodeSnapshot::new(peer_addr, Says::of(status), figures, asked);
 
         let mut cache = self.snapshots.write().await;
         cache.insert(peer_addr.to_owned(), snapshot);
     }
 
-    /// Get all cached snapshots (for the API).
+    /// What is known of each node (for the API).
     pub async fn all_snapshots(&self) -> Vec<NodeSnapshot> {
         let cache = self.snapshots.read().await;
         let now = Instant::now();
-        cache
-            .values()
-            .map(|s| {
-                let mut s = s.clone();
-                if now.duration_since(s.fetched_at) > self.stale_threshold {
-                    s.healthy = false;
-                }
-                s
-            })
-            .collect()
+        let known = cache.values().map(|s| {
+            let mut s = s.clone();
+            if now.duration_since(s.fetched_at) > self.stale_threshold {
+                s.healthy = false;
+                s.says = Says::Nothing;
+            }
+            s
+        });
+        let unasked = self.addresses().filter(|addr| !cache.contains_key(*addr));
+        let unasked = unasked.map(|addr| NodeSnapshot::new(addr, Says::NotAsked, None, now));
+        known.chain(unasked).collect()
+    }
+
+    /// What each node said last. One that cannot be told from another is not in it: on a machine
+    /// with several nodes only this one can be.
+    pub async fn said(&self) -> BTreeMap<u64, Says> {
+        let all = self.all_snapshots().await;
+        let of = |(id, addr): &(u64, String)| {
+            let same = self.nodes.iter().filter(|(_, other)| other == addr);
+            if same.count() > 1 && *id != self.me {
+                return None;
+            }
+            let node = all.iter().find(|node| node.address == *addr)?;
+            Some((*id, node.says))
+        };
+        self.nodes.iter().filter_map(of).collect()
     }
 
     /// Get the cluster-wide summary (aggregated across all nodes).
     pub async fn cluster_summary(&self) -> ClusterSummary {
-        let snapshots = self.all_snapshots().await;
+        ClusterSummary::of(&self.all_snapshots().await)
+    }
+
+    /// Scrape interval for the background task.
+    #[must_use]
+    pub fn interval(&self) -> Duration {
+        self.interval
+    }
+}
+
+/// Cluster-wide aggregated summary.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct ClusterSummary {
+    pub total_nodes: usize,
+    pub healthy_nodes: usize,
+    /// Each node whose metadata or small files share a disk with the system, and which.
+    pub shared_disks: Vec<String>,
+    /// Of the nodes that gave figures.
+    pub aggregate: NodeSummary,
+}
+
+impl ClusterSummary {
+    pub(crate) fn of(snapshots: &[NodeSnapshot]) -> Self {
         let total_nodes = snapshots.len();
         let healthy_nodes = snapshots.iter().filter(|s| s.healthy).count();
 
         let mut total = NodeSummary::default();
-        for s in &snapshots {
+        for s in snapshots.iter().filter_map(|s| s.figures.as_ref()) {
             total.raft_entries += s.summary.raft_entries;
             total.chunk_write_bytes += s.summary.chunk_write_bytes;
             total.chunk_read_bytes += s.summary.chunk_read_bytes;
@@ -189,32 +319,16 @@ impl MetricsAggregator {
         }
 
         let shares = |s: &NodeSnapshot| {
-            let stores = &s.summary.shared_disk;
+            let stores = &s.figures.as_ref()?.summary.shared_disk;
             (!stores.is_empty()).then(|| format!("{}: {}", s.address, stores.join(", ")))
         };
-        ClusterSummary {
+        Self {
             total_nodes,
             healthy_nodes,
             shared_disks: snapshots.iter().filter_map(shares).collect(),
             aggregate: total,
         }
     }
-
-    /// Scrape interval for the background task.
-    #[must_use]
-    pub fn interval(&self) -> Duration {
-        self.interval
-    }
-}
-
-/// Cluster-wide aggregated summary.
-#[derive(Clone, Debug, serde::Serialize)]
-pub struct ClusterSummary {
-    pub total_nodes: usize,
-    pub healthy_nodes: usize,
-    /// Each node whose metadata or small files share a disk with the system, and which.
-    pub shared_disks: Vec<String>,
-    pub aggregate: NodeSummary,
 }
 
 /// Parse key metrics from Prometheus text format.
@@ -272,16 +386,18 @@ fn parse_summary(text: &str) -> NodeSummary {
     summary
 }
 
-/// Whether a GET of `url` is answered with 200. What the body says does not count.
-async fn answers_200(url: &str) -> bool {
+/// With what status a GET of `url` is answered. What the body says does not count.
+async fn answers(url: &str) -> Option<u16> {
     let answer = tokio::time::timeout(ANSWER_WITHIN, get(url)).await;
-    let status = answer.ok().flatten().as_deref().and_then(http_status_of);
-    status == Some(200)
+    answer.ok().flatten().as_deref().and_then(http_status_of)
 }
 
 /// How long a node may take for its whole answer. One whose process hangs still takes
 /// connections.
 const ANSWER_WITHIN: Duration = Duration::from_secs(5);
+
+/// How long an answer may be. A node's metrics are far below that.
+const ANSWER_AT_MOST: usize = 16 << 20;
 
 /// Simple HTTP GET that returns the body as a string.
 pub(crate) async fn reqwest_get_body(url: &str) -> Option<String> {
@@ -314,7 +430,11 @@ async fn get(url: &str) -> Option<String> {
     stream.flush().await.ok()?;
 
     let mut buf = Vec::new();
-    stream.read_to_end(&mut buf).await.ok()?;
+    let most = u64::try_from(ANSWER_AT_MOST).ok()? + 1;
+    stream.take(most).read_to_end(&mut buf).await.ok()?;
+    if buf.len() > ANSWER_AT_MOST {
+        return None;
+    }
 
     Some(String::from_utf8_lossy(&buf).into_owned())
 }
@@ -363,11 +483,11 @@ kiseki_shard_delta_count{shard="shard-2"} 200
     #[tokio::test]
     async fn a_node_is_healthy_only_if_its_health_answers_200() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        for (status, healthy) in [
-            ("200 OK", true),
-            ("503 Service Unavailable", false),
-            ("404 Not Found", false),
-            ("500 Internal Server Error", false),
+        for (status, says) in [
+            ("200 OK", Says::Well),
+            ("503 Service Unavailable", Says::NoMasterKey),
+            ("404 Not Found", Says::Nothing),
+            ("500 Internal Server Error", Says::Nothing),
         ] {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let peer = listener.local_addr().unwrap().to_string();
@@ -384,8 +504,91 @@ kiseki_shard_delta_count{shard="shard-2"} 200
             });
             let agg = MetricsAggregator::new("127.0.0.1:9090".into(), 10);
             agg.scrape_peer(&peer).await;
-            assert_eq!(agg.all_snapshots().await[0].healthy, healthy, "{status}");
+            let seen = &agg.all_snapshots().await[0];
+            assert_eq!(seen.says, says, "{status}");
+            assert_eq!(seen.healthy, says == Says::Well, "{status}");
         }
+    }
+
+    /// One that takes a connection and never answers.
+    #[tokio::test]
+    async fn a_node_that_hangs_does_not_hold_up_the_others() {
+        let mut hanging = Vec::new();
+        let mut peers = Vec::new();
+        for _ in 0..3 {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            peers.push(listener.local_addr().unwrap().to_string());
+            hanging.push(listener);
+        }
+        let agg = MetricsAggregator::new("127.0.0.1:9090".into(), 10)
+            .with_nodes(0, (1..).zip(peers).collect());
+        // In seconds, and not by `ANSWER_WITHIN`, which is what this is about.
+        let asked = tokio::time::timeout(Duration::from_secs(10), agg.scrape()).await;
+        asked.expect("one that hangs holds up all");
+        let all = agg.all_snapshots().await;
+        assert_eq!(all.len(), 3);
+        assert!(all.iter().all(|seen| seen.says == Says::Nothing));
+    }
+
+    /// One whose `/metrics` hangs is well, and nobody knows how full it is.
+    #[tokio::test]
+    async fn a_node_without_figures_has_none() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer = listener.local_addr().unwrap().to_string();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut asked = [0; 1024];
+                let length = stream.read(&mut asked).await.unwrap_or(0);
+                if asked[..length].starts_with(b"GET /health") {
+                    let _ = stream.write_all(b"HTTP/1.1 200 OK\r\n\r\nOK").await;
+                }
+            }
+        });
+        let agg = MetricsAggregator::new("node-1".into(), 10);
+        agg.scrape_peer(&peer).await;
+        let seen = &agg.all_snapshots().await[0];
+        assert!(seen.healthy && seen.gives_no_figures(), "{seen:?}");
+    }
+
+    #[tokio::test]
+    async fn a_node_that_nobody_has_asked_is_known_to_be_there() {
+        let nodes = vec![(1, "a:1".into()), (2, "b:1".into()), (3, "b:1".into())];
+        let agg = MetricsAggregator::new("a:1".into(), 10).with_nodes(1, nodes);
+        agg.update_local(String::new(), true).await;
+        let summary = agg.cluster_summary().await;
+        assert_eq!((summary.healthy_nodes, summary.total_nodes), (1, 2));
+        let all = agg.all_snapshots().await;
+        let b = all.iter().find(|node| node.address == "b:1").unwrap();
+        assert_eq!((b.says, b.healthy), (Says::NotAsked, false));
+        // Which of the two at one address has answered, nobody can say.
+        assert_eq!(agg.said().await, [(1, Says::Well)].into());
+    }
+
+    #[tokio::test]
+    async fn an_answer_without_end_is_none() {
+        use tokio::io::AsyncWriteExt;
+        for (length, taken) in [(1 << 20, true), (17 << 20, false)] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}/metrics", listener.local_addr().unwrap());
+            tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await;
+                let _ = stream.write_all(&vec![b'x'; length]).await;
+                let _ = stream.shutdown().await;
+                let _ = tokio::io::copy(&mut stream, &mut tokio::io::sink()).await;
+            });
+            assert_eq!(reqwest_get_body(&url).await.is_some(), taken, "{length}");
+        }
+    }
+
+    /// This node too, when somebody looks at its own page.
+    #[tokio::test]
+    async fn this_node_is_not_well_without_the_master_key() {
+        let agg = MetricsAggregator::new("node-1".into(), 10);
+        agg.update_local(String::new(), false).await;
+        let seen = &agg.all_snapshots().await[0];
+        assert!(!seen.healthy && seen.says == Says::NoMasterKey);
     }
 
     #[test]
@@ -405,18 +608,19 @@ kiseki_shard_delta_count{shard="shard-2"} 200
     #[tokio::test]
     async fn aggregator_local_update() {
         let agg = MetricsAggregator::new("127.0.0.1:9090".into(), 10);
-        agg.update_local("kiseki_raft_entries_total 99\n".into())
+        agg.update_local("kiseki_raft_entries_total 99\n".into(), true)
             .await;
         let snaps = agg.all_snapshots().await;
         assert_eq!(snaps.len(), 1);
-        assert_eq!(snaps[0].summary.raft_entries, 99);
+        let figures = snaps[0].figures.as_ref().unwrap();
+        assert_eq!(figures.summary.raft_entries, 99);
         assert!(snaps[0].healthy);
     }
 
     #[tokio::test]
     async fn cluster_summary_aggregates() {
         let agg = MetricsAggregator::new("node-1".into(), 10);
-        agg.update_local("kiseki_raft_entries_total 10\n".into())
+        agg.update_local("kiseki_raft_entries_total 10\n".into(), true)
             .await;
         // Manually insert a "peer" snapshot.
         {
@@ -424,14 +628,12 @@ kiseki_shard_delta_count{shard="shard-2"} 200
             let mut cache = snaps.write().await;
             cache.insert(
                 "node-2".into(),
-                NodeSnapshot {
-                    node_id: "node-2".into(),
-                    address: "node-2".into(),
-                    healthy: true,
-                    metrics_text: "kiseki_raft_entries_total 20\n".into(),
-                    fetched_at: Instant::now(),
-                    summary: parse_summary("kiseki_raft_entries_total 20\n"),
-                },
+                NodeSnapshot::new(
+                    "node-2",
+                    Says::Well,
+                    Some("kiseki_raft_entries_total 20\n".to_owned().into()),
+                    Instant::now(),
+                ),
             );
         }
         let summary = agg.cluster_summary().await;
@@ -448,7 +650,7 @@ kiseki_shard_delta_count{shard="shard-2"} 200
         let shared = [FjallStoreTier::SmallObject, FjallStoreTier::ChunkMeta];
         crate::shared_disk::report(&shared, &metrics);
         let agg = MetricsAggregator::new("node-1".into(), 10);
-        agg.update_local(metrics.encode()).await;
+        agg.update_local(metrics.encode(), true).await;
         let summary = agg.cluster_summary().await;
         let mut told = summary.shared_disks;
         assert_eq!(told.len(), 1, "{told:?}");
@@ -459,8 +661,6 @@ kiseki_shard_delta_count{shard="shard-2"} 200
             "{told}"
         );
         assert!(!told.contains("file metadata"), "{told}");
-        let page = crate::web::api::shared_disk_card(&agg.cluster_summary().await);
-        assert!(page.contains("1/1") && page.contains(&told), "{page}");
         let other = "kiseki_node_shared_disk{store=\"<script>\"} 1\n";
         assert_eq!(parse_summary(other).shared_disk, [""; 0]);
     }

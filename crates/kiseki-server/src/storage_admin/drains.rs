@@ -13,7 +13,11 @@ use crate::cluster_control::ControlCommand;
 
 /// `I-N4`: how many nodes may take what a drained one has, and how many it takes. That holds for
 /// chunks as well as for voters (D28k): each piece on the node moves to one that does not drain.
-fn who_takes_over(nodes: &[u64], draining: &BTreeSet<NodeId>, target: u64) -> (usize, usize) {
+pub(crate) fn who_takes_over(
+    nodes: &[u64],
+    draining: &BTreeSet<NodeId>,
+    target: u64,
+) -> (usize, usize) {
     let others = nodes.iter().filter(|n| {
         let draining = draining.contains(&NodeId(**n));
         **n != target && crate::leaders::takes_a_slot(draining)
@@ -121,7 +125,7 @@ impl StorageAdminGrpc {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::sync::Arc;
 
     use kiseki_audit::store::{AuditLog, AuditOps, AuditQuery};
@@ -133,7 +137,10 @@ mod tests {
     use super::super::AdminIdentity;
     use super::*;
 
-    async fn cluster(nodes: u64, audit: Arc<dyn AuditOps + Send + Sync>) -> StorageAdminGrpc {
+    pub(crate) async fn cluster(
+        nodes: u64,
+        audit: Arc<dyn AuditOps + Send + Sync>,
+    ) -> StorageAdminGrpc {
         let kept = crate::cluster_control::maintenance::tests::alone().await;
         StorageAdminGrpc::for_tests()
             .with_cluster((1..=nodes).collect(), 1)

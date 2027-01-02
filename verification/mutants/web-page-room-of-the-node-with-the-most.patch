@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/web/admin_extra.rs
++++ b/crates/kiseki-server/src/web/admin_extra.rs
+@@ -1139,7 +1139,7 @@
+     }
+     let healthy = nodes.iter().filter(|node| node.healthy);
+     let soft = healthy.map(|node| metadata_room(node.metrics_text()).soft);
+-    let least = soft.filter(|soft| *soft > 0).min()?;
++    let least = soft.filter(|soft| *soft > 0).max()?;
+     Some(least / crate::system_disk::PER_FILE_METADATA_FOOTPRINT_BYTES.max(1))
+ }
+ 

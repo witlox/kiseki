@@ -1,0 +1,12 @@
+--- a/crates/kiseki-server/src/web/ui/listener.rs
++++ b/crates/kiseki-server/src/web/ui/listener.rs
+@@ -51,6 +51,9 @@
+             role,
+         })
+     });
++    if request.uri().path().ends_with(".js") {
++        return next.run(request).await;
++    }
+     let Some(caller) = caller else {
+         let why = "This page is for cluster admins and SREs: it takes a certificate with \
+                    OU=admin, OU=sre-on-call or OU=sre-incident-response.\n";

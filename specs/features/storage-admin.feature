@@ -201,3 +201,16 @@ Feature: Storage administration API (ADR-025)
     When rebalance tries to move chunks from "fast-nvme-a" to "fast-nvme-b"
     Then rebalance backs off before "fast-nvme-b" reaches Critical
     And the rebalance pauses with a capacity warning
+
+  # ADR-025 W7: the web page. Signing in is showing a certificate, and the page changes nothing.
+  # Mutants: verification/mutants/web-page-*.patch. The unit tests in
+  # kiseki-server/src/web/ui/tests.rs have the other roles, a certificate that is revoked or of
+  # another authority, and what each panel shows.
+  @integration @multi-node @cross-node
+  Scenario: The web page is for the certificates of admins and SREs, and shows a drain
+    Given a 5-node mTLS kiseki cluster of its own with a web page on every node
+    Then the certificate of an SRE opens the page and its panels at every node, and no panel for admins
+    And a tenant, its admin and a node are refused, and without a certificate there is no connection
+    And the metrics port of every node has no page, and still has its health and its metrics
+    When a cluster admin drains node-5 with kiseki-admin
+    Then the page of every node shows that node-5 drains, or is out

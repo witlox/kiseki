@@ -82,6 +82,9 @@ pub struct ServerConfig {
     /// Unset, they share the data listener with a warning (D38c-a; ADR-026
     /// makes the management network optional).
     pub mgmt_addr: Option<SocketAddr>,
+    /// Where the web page is on a cluster with TLS (`KISEKI_UI_ADDR`, ADR-025 W7).
+    /// Unset: there is none. Without TLS it is on the metrics port.
+    pub ui_addr: Option<SocketAddr>,
     /// Peers' management listeners (`KISEKI_MGMT_PEERS`, `id=host:port`,
     /// D38b S1). Read only when `mgmt_addr` is set: node-to-node admin
     /// forwarding (`SubmitControlCommand`, retention holds, split and
@@ -237,6 +240,8 @@ impl ServerConfig {
         let mgmt_addr =
             parse_mgmt_addr(std::env::var("KISEKI_MGMT_ADDR").ok().as_deref(), data_addr)
                 .unwrap_or_else(|e| panic!("{e}"));
+        let ui_addr = std::env::var("KISEKI_UI_ADDR").ok();
+        let ui_addr = parse_ui_addr(ui_addr.as_deref()).unwrap_or_else(|e| panic!("{e}"));
         let mgmt_peers = peers_in("KISEKI_MGMT_PEERS");
 
         let metrics_addr = std::env::var("KISEKI_METRICS_ADDR")
@@ -323,6 +328,7 @@ impl ServerConfig {
             idp_fetch_ca,
             ds_addr,
             mgmt_addr,
+            ui_addr,
             mgmt_peers,
             ds_peers,
             pnfs_enabled,
@@ -330,6 +336,16 @@ impl ServerConfig {
             allow_plaintext_nfs,
         }
     }
+}
+
+/// `KISEKI_UI_ADDR`. Unset or empty: `None`.
+fn parse_ui_addr(raw: Option<&str>) -> Result<Option<SocketAddr>, String> {
+    let raw = raw.map(str::trim).filter(|s| !s.is_empty());
+    let addr = raw.map(|raw| {
+        raw.parse()
+            .map_err(|e| format!("invalid KISEKI_UI_ADDR {raw:?}: {e}"))
+    });
+    addr.transpose()
 }
 
 /// `KISEKI_MGMT_ADDR` (D38b S1). Unset or empty: `None`, so the management
@@ -511,6 +527,17 @@ mod mgmt_addr_tests {
             .unwrap_err()
             .contains("equals KISEKI_DATA_ADDR"));
         assert!(parse_mgmt_addr(Some("mgmt-host"), data).is_err());
+    }
+
+    #[test]
+    fn the_address_of_the_web_page_is_optional_and_parsed() {
+        use super::parse_ui_addr;
+        assert_eq!(parse_ui_addr(None), Ok(None));
+        assert_eq!(parse_ui_addr(Some(" ")), Ok(None));
+        let addr = "0.0.0.0:9443".parse().unwrap();
+        assert_eq!(parse_ui_addr(Some("0.0.0.0:9443")), Ok(Some(addr)));
+        let refused = parse_ui_addr(Some("9443")).unwrap_err();
+        assert!(refused.contains("KISEKI_UI_ADDR"), "{refused}");
     }
 
     /// D38b S1 review F1: with a management listener, admin forwarding

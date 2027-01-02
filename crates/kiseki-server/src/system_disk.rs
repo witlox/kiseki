@@ -7,8 +7,8 @@
 //! ADR-030 2026-05-31 amendment §"admin-driven metadata device role":
 //! the result is pushed into the
 //! `kiseki_node_metadata_capacity_bytes{kind=...}` gauge so the cluster
-//! aggregator can derive `cluster_max_files` from
-//! `Σ soft_limit / per-file metadata footprint`. See
+//! aggregator can derive `cluster_max_files` from the
+//! smallest `soft_limit / per-file metadata footprint`. See
 //! `docs/performance/capacity-planning.md`.
 
 use std::path::Path;

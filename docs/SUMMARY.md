@@ -18,7 +18,7 @@
 - [Deployment](admin/deployment.md)
 - [Configuration Reference](admin/configuration.md)
 - [Cluster Management](admin/cluster-management.md)
-- [Admin Dashboard](admin/dashboard.md)
+- [Web page](admin/dashboard.md)
 - [Backup & Recovery](admin/backup-recovery.md)
 - [Monitoring & Observability](admin/monitoring.md)
 - [Key Management](admin/key-management.md)

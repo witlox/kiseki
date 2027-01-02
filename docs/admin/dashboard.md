@@ -1,60 +1,183 @@
-# Admin Dashboard
+# The web page
 
-> **Implementation reference (ist), not verified against the code.** This page describes
-> how the current build is run: its names, paths, ports, flags and figures were taken from the
-> code when the page was written and have not been re-checked since. What the system must
-> guarantee is stated in `specs/` and the [architecture](../architecture/overview.md) pages;
-> where this page disagrees with them, they win.
+Each storage node has a web page for operators. It shows how the cluster is. It
+changes nothing: where something can be done, it shows the `kiseki-admin`
+command to copy.
 
-Kiseki includes a built-in web dashboard for cluster monitoring and
-basic operations. The dashboard is served by every storage node on the
-metrics HTTP port.
+The page comes from the `kiseki-server` binary. It has one script and one style
+sheet, and the browser asks no other server for anything.
 
 ---
 
-## Access
+## Where it is
 
+| Cluster | Address | Who gets in |
+|---------|---------|-------------|
+| With TLS | `https://<node>:<port>/ui`, at the address in `KISEKI_UI_ADDR` of that node | Whoever shows a certificate of a cluster admin or an SRE |
+| Without TLS (development only) | `http://<node>:9090/ui`, at `KISEKI_METRICS_ADDR` | As for `/admin/*`, see [below](#authenticating-to-the-admin-tier) |
+
+On a cluster with TLS there is no page unless you set `KISEKI_UI_ADDR`. The node
+says so once in its log when it starts. The metrics port then answers 404 to all
+of `/ui`.
+
+```bash
+KISEKI_UI_ADDR=0.0.0.0:9443
 ```
-http://<node>:9090/ui
+
+Use the same port on every node: the links from one node to another expect it.
+Open the port to the network of the operators only.
+
+On a cluster without TLS the page says at the top that there are no
+certificates. A browser cannot send a token by itself, so there the page is of
+use only with `KISEKI_ADMIN_AUTH_DISABLED=true`.
+
+## Signing in
+
+Signing in is showing a certificate. There is no password, no cookie and no
+token. The certificate is the one that you use with `kiseki-admin`:
+
+| `OU` in the certificate | Role | Panels |
+|-------------------------|------|--------|
+| `admin` | Cluster admin | All |
+| `sre-on-call` | SRE on call | Health, Nodes and drains, Devices and pools, Shards |
+| `sre-incident-response` | SRE of incident response | The same as an SRE on call |
+
+Everybody else is refused with 403, a tenant's admin and a node too, and the
+connection is closed. Without a
+certificate of the cluster's authority, or with one that has expired or is on
+the revocation list (`KISEKI_CRL_PATH`), there is no connection at all. A node
+reads that list when it starts, as it does for gRPC.
+
+A node serves 256 connections of admins and SREs at a time. From one address it
+takes 16 at a time that are in the TLS handshake or belong to somebody who is
+refused. Once a minute at most the log has a line with how many connections were
+turned away. Each of them is there at the level `debug`.
+
+### A certificate for the browser
+
+A browser takes the certificate and its key as one file:
+
+```bash
+openssl pkcs12 -export -in admin.pem -inkey admin.key \
+  -name "kiseki admin" -out kiseki-admin.p12
 ```
 
-Any node in the cluster serves the full cluster-wide view. The dashboard
-scrapes metrics from peer nodes in the background and aggregates them
-locally. There is no dedicated dashboard server; connect to whichever
-node is most convenient.
+`openssl` asks for a password, which the browser asks for again when you import
+the file. Import it:
 
-The metrics HTTP server also serves:
+- Firefox: Settings, "View Certificates", "Your Certificates", "Import".
+- Chromium and Chrome: Settings, "Manage certificates", "Your certificates",
+  "Import".
 
-| Path | Purpose | Auth tier |
-|------|---------|-----------|
-| `/health` | Readiness probe: `200 OK` once the node holds its system master key, `503` until then (GH #109). Used by load balancers. | open |
-| `/metrics` | Prometheus text exposition format. | open |
-| `/ui/logo` | Kiseki logo image. | open |
-| `/ui`, `/ui/api/*`, `/ui/fragment/*` | Admin dashboard. | **admin** |
-| `/admin/*` | Admin REST API (topology, tenants, audit, keys, drains). | **admin** |
-| `/cluster/info` | Bootstrap topology (ADR-008 rev 2). | **client / admin** |
-| `/cluster/shards/{id}/leader` | Per-shard leader probe. | **client / admin** |
+Import the cluster's CA (`ca.pem`) as an authority that may identify websites,
+or the browser warns about the certificate of the node. That certificate has to
+name the host that you type into the address bar.
 
-### Authenticating to the admin tier
+Delete `kiseki-admin.p12` when you have imported it: it has your private key.
+To sign out, close the browser. To take the access away from somebody, revoke
+the certificate and restart the nodes.
 
-The admin and client tiers are gated by a Bearer-token middleware
-(stopgap until full SSO / mTLS integration lands; see ADR-008 rev 2
-§"Authorization" and `specs/findings/2026-05-15-ui-cli-followups.md`
-follow-up D1).
+---
+
+## What the panels show
+
+Each panel says from which node it was read, and when. What another node has said
+before that has its age in its row. A panel is read again every
+5 seconds, but not while the window is hidden or while you select text in it. If
+the node does not answer, the page says so and what is left of it turns grey.
+
+What cannot be told is "not known", with the reason. Some of it only the node
+that leads the control plane knows; then there is a link to that node.
+
+| Panel | Shows | Of |
+|-------|-------|----|
+| Health | What needs somebody, all nodes, requests and bytes of the last three hours, events | All nodes |
+| Nodes and drains | Which nodes answer, drain or are out, what a drain waits for, which nodes are to be forced out | The cluster |
+| Devices and pools | Devices with their state and how far an evacuation is, pools, the last 50 repairs | This node, with links to the others |
+| Shards | Range of keys, leader, voters (not the nodes that only have a copy), whether a shard is in maintenance, when shards are split and merged by themselves | Shards on this node |
+| Tenants and quotas | Id, name and tags of each tenant, and its ceilings | The cluster |
+| Keys | The epochs of the system master key, and what is left of old ones that are being retired, as the keyservers said it last | This node, and each node's count |
+| Audit | The last 50 records of the system, records that wait for a tenant's receiver, how long records are kept | The cluster, as this node has it |
+| Holds | Retention holds | The cluster |
+
+Nothing in it is a tenant's own. There are no names of buckets or objects, no
+records of a tenant, and not how much of its quota a tenant uses. A hold that was
+set by the name of a bucket is shown without the name, and so is its audit record.
+
+### Health
+
+What needs somebody is one of these:
+
+- A node does not answer, or it has no system master key yet and so serves no data.
+- A node answers and gives no figures, so that what else it lacks is not known.
+- A node has not been asked yet, because the one you look at has just started.
+- The memory of a node is open to others, if its version reports that.
+- A node has little or no room left for metadata.
+- The data devices of a node are 85 % full or more.
+- Metadata or small files are on the disk of the system.
+- The cluster or a shard is in maintenance.
+
+The requests are those over S3 only. NFS and the native protocol are not counted.
+
+The number of files that fit is that of the node with the least room for
+metadata, because every node has the metadata of all files. It is not there while
+a node gives no figures, or is over its soft limit. Nor do the charts have a point from that time.
+
+An event is noted when a node stops to answer, answers without a master key, or
+is well again. Each node keeps its own events in memory, and loses them when it
+is restarted.
+
+### How a node knows of the others
+
+Each node asks all others for `/health` and `/metrics` every 10 seconds. It knows
+them from `KISEKI_RAFT_PEERS`, and asks at the port of its own
+`KISEKI_METRICS_ADDR`, or at `KISEKI_METRICS_PORT` if that is set. A node is well
+only if `/health` answers 200. What a node said before it fell silent is not
+shown. A node that is out for good and silent is not in the list.
+
+These answers come over plain HTTP, on a cluster with TLS too. Whoever can change
+what goes over that network can make a node look well. So keep the metrics port on
+a network that you trust.
+
+For alerts and a longer history use Prometheus and Grafana, see
+[Monitoring](monitoring.md).
+
+---
+
+## The same as JSON
+
+The metrics port has this for scripts, and `kiseki-admin status`, `nodes`,
+`capacity`, `history` and `events` read it:
+
+| Endpoint | Gives |
+|----------|-------|
+| `/admin/cluster` | The sum over all nodes, and how many are well |
+| `/admin/nodes` | Each node with its metrics, and in `says` whether it is `well`, has `no_master_key`, or says `nothing` |
+| `/admin/history` | The last three hours, or `?hours=1` |
+| `/admin/events` | The events, newest first; see [REST](../api/rest.md#get-adminevents) |
+
+Until 2027-01-02 these were under `/ui/api/`.
+
+---
+
+## Authenticating to the admin tier
+
+The JSON on the metrics port is for whoever has a token (ADR-008 rev 2
+§"Authorization"). The web page of a cluster with TLS takes no token.
 
 Configure tokens on each `kiseki-server` via environment variables:
 
 | Env var | Purpose | Default |
 |---------|---------|---------|
-| `KISEKI_ADMIN_TOKEN` | Bearer token accepted by `/admin/*` and `/ui/*`. Also accepted on `/cluster/info`. | unset → admin auth misconfigured (503) |
+| `KISEKI_ADMIN_TOKEN` | Bearer token accepted by `/admin/*`, and by `/ui` on a cluster without TLS. Also accepted on `/cluster/info`. | unset → admin auth misconfigured (503) |
 | `KISEKI_CLIENT_TOKEN` | Bearer token accepted ONLY on `/cluster/info` (clients bootstrapping topology). | unset → only the admin token works |
-| `KISEKI_ADMIN_AUTH_DISABLED` | `true` opts out of admin/UI auth (local dev only). | `false` |
+| `KISEKI_ADMIN_AUTH_DISABLED` | `true` opts out of it (local dev only). | `false` |
 | `KISEKI_CLUSTER_INFO_PUBLIC` | `true` opts out of `/cluster/info` auth (LB probes, public topology). | `false` |
 
 Present the token as a Bearer header:
 
 ```bash
-# As an admin operator (full /admin/* + /ui/* + /cluster/info):
+# As an admin operator (/admin/* and /cluster/info):
 curl -H "Authorization: Bearer $KISEKI_ADMIN_TOKEN" \
      http://node1:9090/admin/topology/shards
 
@@ -83,311 +206,3 @@ should be at least 32 random bytes (`openssl rand -hex 32`).
 so the e2e suite and the BDD ClusterHarness can drive the spawned
 servers without managing tokens. Production deployments leave both
 unset.
-
----
-
-## Technology
-
-The dashboard is a single-page HTML application using:
-
-- **HTMX** for live updates via HTML fragment polling.
-- **Chart.js** for time-series and per-node comparison charts.
-- No build step, no JavaScript framework, no node_modules.
-
-The dashboard HTML is embedded in the `kiseki-server` binary at compile
-time (`include_str!`). No external files to deploy or manage.
-
----
-
-## Overview tab
-
-The main view shows six metric cards at the top, a time-series chart
-in the middle, and a node table at the bottom. All data refreshes
-automatically via HTMX polling.
-
-### Metric cards
-
-| Card | Source metric | Description |
-|------|-------------|-------------|
-| Cluster Health | Node liveness | `N/M nodes healthy` with color coding: green (all healthy), yellow (degraded), red (all down). |
-| Raft Entries | `kiseki_raft_entries_total` | **Always 0** — the metric is registered but never incremented. |
-| Gateway Requests | `kiseki_gateway_requests_total` | Total **S3** requests served (NFS and native are not counted). |
-| Data Written | `kiseki_chunk_write_bytes_total` | Aggregate chunk bytes written. |
-| Data Read | `kiseki_chunk_read_bytes_total` | Aggregate chunk bytes read. |
-| Connections | `kiseki_transport_connections_active` | **Always 0** — registered but never set. |
-
-See [Monitoring](monitoring.md#registered-metrics) for which metrics are
-populated.
-
-Numbers are formatted with SI suffixes (K, M, B) and byte units (KB,
-MB, GB, TB) for readability.
-
-### Time-series charts
-
-The dashboard stores up to 3 hours of metric history (configurable) in
-memory. Time-series charts show:
-
-- Gateway (S3) request rate
-- Chunk write/read throughput
-
-(Raft-entry and connection series are flat at 0 — see the cards above.)
-
-Historical data is available via the API:
-
-```bash
-# Get 3 hours of history (default)
-curl http://node1:9090/ui/api/history
-
-# Get 1 hour of history
-curl http://node1:9090/ui/api/history?hours=1
-```
-
-### Node table
-
-A table listing every node in the cluster with per-node metrics:
-
-| Column | Description |
-|--------|-------------|
-| Node | Node address (hostname:port) |
-| Status | Health badge: green "Healthy" or red "Unreachable" |
-| Raft | Raft entries applied by this node (always 0 today) |
-| Requests | S3 requests served by this node |
-| Written | Chunk bytes written by this node |
-| Read | Chunk bytes read by this node |
-| Conns | Active transport connections on this node |
-
-Click a node row to drill down to the node detail view.
-
----
-
-## Performance tab
-
-The performance tab shows per-node comparison charts for identifying
-hotspots and imbalances:
-
-- **Write throughput by node**: Bar chart comparing chunk bytes written
-  per node.
-- **Read throughput by node**: Bar chart comparing chunk bytes read per
-  node.
-- **Raft entries by node**: Bar chart — flat at 0 until
-  `kiseki_raft_entries_total` is populated.
-- **Request count by node**: Bar chart comparing S3 requests per
-  node.
-
-Chart data is sourced from the chart-data API:
-
-```bash
-curl http://node1:9090/ui/fragment/chart-data
-# Returns: {"labels": [...], "writes": [...], "reads": [...], "requests": [...]}
-```
-
----
-
-## Topology tab
-
-The Topology tab shows ADR-008 rev 2 cluster routing state: per-shard
-leader assignments and stale-leader counters.
-
-| Panel | Source |
-|-------|--------|
-| Per-shard leaders | `/ui/fragment/topology-shards` (mirrors `/cluster/info` `shards`) |
-| Stale-leader redirects | `kiseki_native_topology_stale_leader_redirects_total{protocol,tenant}` |
-
-Operators can also pull this via `kiseki-admin shards` and
-`kiseki-admin forwarding` (both honour `--json`).
-
----
-
-## Pools tab
-
-The Pools tab reads per-pool capacity from
-`kiseki_pool_capacity_total_bytes` and `kiseki_pool_capacity_used_bytes`
-and per-device data from
-`kiseki_pool_device_capacity_bytes{pool,device_id,kind=total|used|free}`
-and `kiseki_pool_device_errors_total{device_id,op=read|write}` (D2).
-Of these only `kiseki_pool_device_capacity_bytes` is populated today;
-the per-pool gauges export no series and the error counter is never
-incremented, so per-pool capacity figures derived from those gauges are
-missing and error counts read 0.
-
-The same data is reachable via:
-
-- `GET /admin/pools` → `{pools: [...], devices: [...]}`
-
-The state of each device (`kiseki-admin device list`) and the list of
-repairs (`kiseki-admin repairs`) are not on this tab. Latencies of
-single devices are not measured.
-
----
-
-## Tenants tab
-
-The Tenants tab lists the organizations: the id, the name and the compliance tags, as this node has
-them. A tenant that nobody made a record of is not there, and works all the same. What a tenant has,
-its namespaces among them, is its own (I-T4), so the tab does not show it.
-
-There is nothing to change here, and no HTTP route. Use
-[`kiseki-admin tenant`](../api/cli.md#tenant) and [`kiseki-admin access`](../api/cli.md#access).
-
----
-
-## Audit tab
-
-The Audit tab shows the most recent events from the system audit
-shard.  This is the compliance-facing trail (key rotations, namespace
-lifecycle, drain requests, ...) — *distinct* from the Alerts tab,
-which surfaces severity-driven operational state.
-
-The audit log is replicated (D29a, boot log: `audit log: replicated
-(D29a)`): every record is committed by the audit Raft group's leader and
-kept in its log under the data directory. Each node serves its own
-replica, which may trail the leader briefly. A background record (one
-nobody waits on) commits shortly after the action that emitted it;
-`kiseki_audit_background_pending` counts those not yet committed.
-
-Backed by `GET /admin/audit/query` (tenant-scoped queries take
-`?tenant=<uuid>` and event-type filters take `?event_type=key-rotation`
-or any other variant in `AuditEventType`).  The CLI equivalent is
-`kiseki-admin audit query [--tenant T] [--type X] [--limit N]`.
-
-**Cross-node view**: every node serves the same replicated log, so
-`/admin/audit/query` answers from the responding node's replica and
-does not fan out (`aggregated: false`). Each record carries its
-`origin_node`. The fan-out described as D5, which merged per-node logs
-and returned `reachable_nodes` / `unreachable_nodes`, applies only to a
-per-node audit store, which the server no longer uses.
-
-Pass `?local_only=true` (HTTP) or `--local-only` (CLI) to query
-only the responding node's audit shard. Per-peer fetches use a 5-second
-read timeout — a slow peer cannot pin the coordinator.
-
----
-
-## Alerts tab
-
-The alerts tab shows health status and capacity warnings. Each alert is
-a row with a colored dot (green, yellow, red, blue), a message, and a
-timestamp.
-
-### Alert types
-
-| Dot | Meaning | Example |
-|-----|---------|---------|
-| Green | All clear | "All 3 nodes healthy" |
-| Red | Critical | "Node node2:9100 not healthy" |
-| Blue | Informational | "Capacity monitoring active (3 nodes reporting)" |
-| Green | Activity | "node1:9100: 1.2K gateway requests served" |
-
-Alerts are generated by comparing the current cluster state against
-expected conditions. The alert endpoint returns HTML fragments for HTMX
-polling:
-
-```bash
-curl http://node1:9090/ui/fragment/alerts
-```
-
----
-
-## Operations tab
-
-The Operations tab shows what the node that serves the page has noted in the
-last three hours, the newest first: time (UTC), severity, category, source and
-message. It is the same as `kiseki-admin events` and `/ui/api/events`, at most
-50 lines. Below it is a link to the node's `/metrics`.
-
-The tab starts nothing. Its buttons for a backup, a scrub, a rotation of keys
-and a rebalance did nothing and are gone (2027-01-01), and so are the routes
-`/ui/api/ops/*`. To do something:
-
-| What | How |
-|------|-----|
-| Scrub | `kiseki-admin scrub --control <node>:9100`, in a cluster of several nodes |
-| New system key | `kiseki-admin keys rotate` ([Key Management](key-management.md#system-key-rotation)) |
-| Move data off a device | `kiseki-admin device evacuate` ([Devices and evacuation](cluster-management.md#devices-and-evacuation)) |
-| Backup | There is none: see [Backup & Recovery](backup-recovery.md) |
-
----
-
-## Node drill-down
-
-Click a node in the node table to open a node tab. It shows:
-
-- Summary cards for that node
-- Node-specific data I/O and request charts (last 5 minutes)
-
-Per-node device health, shard assignments and per-shard Raft role are
-not shown; use `kiseki-admin device list`, `kiseki-admin shard list`
-and `kiseki-admin shards`.
-
----
-
-## API endpoints
-
-All dashboard data is available via JSON APIs for scripting and
-integration:
-
-| Endpoint | Method | Description |
-|----------|--------|-------------|
-| `/ui/api/cluster` | GET | Cluster summary: healthy nodes, total nodes, aggregate metrics. |
-| `/ui/api/nodes` | GET | List of all nodes with per-node metrics and health status. |
-| `/ui/api/history` | GET | Time-series metric history. Query: `?hours=3` (default). |
-| `/ui/api/events` | GET | Diagnostic event log. Query parameters below. |
-
-### Event log query parameters
-
-| Parameter | Type | Default | Description |
-|-----------|------|---------|-------------|
-| `severity` | string | (all) | Filter by severity: `info`, `warning`, `error`, `critical`. |
-| `category` | string | (all) | Filter by category: `node`, `shard`, `device`, `tenant`, `security`, `admin`, `gateway`, `raft`. Only `node` events are produced today — see [Monitoring](monitoring.md#event-store). |
-| `hours` | float | 3 | Hours to look back. |
-| `limit` | integer | 100 | Maximum events to return. |
-
-Example:
-
-```bash
-# Get the last 50 warning events in the past hour
-curl 'http://node1:9090/ui/api/events?severity=warning&hours=1&limit=50'
-```
-
-Response format (newest first):
-
-```json
-{
-  "count": 1,
-  "events": [
-    {
-      "timestamp_ms": 1776954600000,
-      "severity": "warning",
-      "category": "node",
-      "source": "cluster",
-      "message": "1 of 3 nodes not healthy",
-      "details": null
-    }
-  ]
-}
-```
-
----
-
-## Cluster-wide view architecture
-
-Every node in the cluster runs the same dashboard. The cluster-wide
-view is assembled by asking the other nodes:
-
-1. Each node knows its peers from `KISEKI_RAFT_PEERS`.
-2. A background task asks each peer for `/health` and `/metrics`, every
-   10 seconds. A node is healthy only if `/health` answers 200: one that
-   has no system master key yet answers 503.
-3. Scraped metrics are cached locally in a `MetricsAggregator`.
-4. Dashboard requests aggregate local + cached peer metrics.
-
-This means:
-
-- **No single point of failure.** Any node serves the dashboard.
-- **A node that does not answer stays in the list**, as "Not healthy" and
-  with figures of 0.
-- **No additional infrastructure.** No dedicated monitoring server is
-  needed for basic cluster visibility.
-
-For production monitoring with alerting and long-term retention, use
-Prometheus and Grafana (see [Monitoring](monitoring.md)).

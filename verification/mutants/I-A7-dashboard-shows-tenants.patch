@@ -1,12 +1,17 @@
---- a/crates/kiseki-server/src/web/admin_extra.rs
-+++ b/crates/kiseki-server/src/web/admin_extra.rs
-@@ -1611,6 +1611,9 @@
-          <th>ID</th><th>Name</th><th>Tags</th></tr></thead><tbody>",
-     );
-     for organization in control.organizations().await {
+--- a/crates/kiseki-server/src/web/ui/panels.rs
++++ b/crates/kiseki-server/src/web/ui/panels.rs
+@@ -825,7 +825,13 @@
+         Ok(all) => Ok(all.into_inner().ceilings),
+         Err(why) => Err(look.not_known("The ceilings", &why).await),
+     };
+-    table_of_tenants(organizations, ceilings)
++    let mut page = table_of_tenants(organizations, ceilings);
++    if let Ok(Some(control)) = look.control().await {
 +        for name in control.inner.read().await.namespaces.keys() {
-+            html.push_str(name);
++            page.push(Html::sentence(name));
 +        }
-         let name = organization.name.as_ref();
-         let _ = write!(
-             html,
++    }
++    page
+ }
+ 
+ fn table_of_tenants(

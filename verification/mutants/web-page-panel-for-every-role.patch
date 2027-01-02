@@ -1,0 +1,13 @@
+--- a/crates/kiseki-server/src/web/ui/mod.rs
++++ b/crates/kiseki-server/src/web/ui/mod.rs
+@@ -171,8 +171,8 @@
+ 
+ impl Panel {
+     fn is_for(&self, role: AdminRole) -> bool {
+-        (!self.admins_only || role == AdminRole::ClusterAdmin)
+-            && self.reads.iter().all(|rpc| rpc.is_for(role))
++        let _ = role;
++        self.reads.iter().all(|rpc| rpc.is_for(role))
+     }
+ }
+ 

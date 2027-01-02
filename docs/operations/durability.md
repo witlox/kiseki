@@ -400,8 +400,8 @@ halts. Lower values fail faster on a malformed delta; higher values
 absorb more transient failures. **Does not affect durability of
 already-applied deltas** — only how aggressively the hydrator gives
 up on a problematic one. A halted hydrator surfaces as the
-`composition_hydrator_halted` field of the dashboard JSON
-(`/ui/api/...`); there is no Prometheus gauge of that name.
+`composition_hydrator_halted` field of
+`GET /cluster/shards/{shard_id}/leader`; there is no Prometheus gauge of that name.
 
 ---
 

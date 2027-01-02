@@ -22489,7 +22489,16 @@ Four tests were missing. The code was right each time:
 - *Followed as written (2027-01-02):* the pages that install three keyservers and three storage nodes, make a tenant and mount its bucket, on one machine in a name space of its own, with the addresses of the examples and debug builds. Not run: the systemd units, separate disks, containers.
 
 - *The end-to-end suite failed once (run 53254757562), and the test was at fault.* `test_leader_failover` looks for a delta in the log of the node that came back. A delta leaves every log once all nodes have worked it off (`I-L4`, a round each 5 s), and a round came first. Seen again on one machine: the old test fails with a round each 0.3 s and passes with no rounds. The test now asks that the node has come as far as the delta, that it lacks nothing that the leader has, and that it serves both objects.
-- *The defaults of `LogOps::append_chunk_and_delta` and its sibling drop the list of new chunks.* A log that forgets to override one of them loses it without a word; the test log of `log_bridge.rs` did. No log in a program does. To do after this step: no default.
+- *The defaults of `LogOps::append_chunk_and_delta` and its sibling drop the list of new chunks.* A log that forgets to override one of them loses it without a word; the test log of `log_bridge.rs` did. No log in a program does. Since 2027-01-02 the first has no default, so the compiler asks for it, and the second calls the first.
+
+- *Step 5, the web page (implementer, 2027-01-02).* *Lemmas:* none of the 52; `I-T1`, `I-A3` and `I-L7` are what it may not break. *Unit or bridge:* none moved. ADR-025, amendment W7.
+  - *Who gets in:* a cluster admin or an SRE, by the certificate that `kiseki-admin` takes, at a TLS listener of its own (`KISEKI_UI_ADDR`). No password, cookie or token. Without TLS the page stays at the metrics port, and says so. Each panel goes through the same check as the RPC that it shows.
+  - *It changes nothing:* it shows the command to copy. Eight panels: health, nodes and drains, devices and pools, shards, tenants and quotas, keys, audit, holds. An SRE has the first four. No name of a bucket or object is in it, and no record of a tenant.
+  - *Its JSON* moved from `/ui/api/` to `/admin/`; the library from elsewhere (HTMX, Chart.js) is gone, and a strict content policy holds.
+  - *Review (adversary, 2027-01-02):* no critical finding, one high, five medium, nine low. Nobody got in who should not. What was weak was truth: nodes that only have a copy were shown as voters, a silent node as "in", figures that nobody gave as 0. Fourteen are repaired: what is not known is said to be not known. Not done: each look costs the same for each viewer.
+  - *Limits:* 256 connections of admins and SREs; who is refused has only the place of a handshake, 16 for one address; 30 s to read an answer.
+  - *What other nodes say comes over plain HTTP* from the metrics port. Who can change that traffic can make a node look well.
+  - *Seen in a browser (Chromium, no TLS, three nodes, one stopped).* It said that the metadata of 925 million files fits next to "no room for metadata". Repaired. Not seen: a browser with a certificate.
 
 **Found on the way, and added to the work:**
 - *A directory's NFSv4 `change` attribute never changes* (`nfs_ops.rs::directory_attrs`; #556). A kernel client goes by it, and so can show an old listing for as long as it likes. Step 1b, a bug.
