@@ -3096,6 +3096,10 @@ fn default_endpoint() -> String {
 // ---------------------------------------------------------------------------
 
 fn main() {
+    if let Err(e) = kiseki_crypto::approved::module(kiseki_transport::config::tls_is_fips()) {
+        eprintln!("{RED}error{RESET}: {e}");
+        std::process::exit(1);
+    }
     let args = match parse_args() {
         Ok(a) => a,
         Err(e) => {

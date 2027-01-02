@@ -1,4 +1,4 @@
-//! FIPS-validated cryptography for Kiseki.
+//! Cryptography for Kiseki. [`approved`] says what a FIPS build is.
 //!
 //! This crate provides:
 //! - AES-256-GCM authenticated encryption via `aws-lc-rs` (I-K7)
@@ -24,6 +24,7 @@
 
 pub mod access_key;
 pub mod aead;
+pub mod approved;
 pub mod audit_identity;
 pub mod cache_owner;
 pub mod chunk_id;

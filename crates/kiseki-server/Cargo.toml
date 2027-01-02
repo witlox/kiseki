@@ -18,6 +18,8 @@ default = []
 # flamegraph SVG to the given path on SIGTERM. Off by default —
 # pprof's perf-event-free sampler has measurable overhead.
 pprof = ["dep:pprof"]
+# The FIPS build of `kiseki-server` and `kiseki-admin` (`kiseki_crypto::approved`).
+fips = ["kiseki-crypto/fips", "kiseki-keymanager/fips", "kiseki-transport/fips", "rustls/fips"]
 # Self-heap-profiling via dhat-rs. When enabled the server replaces
 # its global allocator with `dhat::Alloc` and writes `dhat-heap.json`
 # on exit. The instrumented allocator is significantly slower; only

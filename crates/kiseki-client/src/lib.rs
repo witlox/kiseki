@@ -83,5 +83,12 @@ pub mod ffi;
 #[cfg(feature = "python")]
 pub mod python;
 
+/// Has rustls take AWS-LC, as `reqwest` asks for and as one provider of two has to be chosen. One
+/// that the program has chosen stays.
+#[cfg(any(feature = "native", feature = "remote-http"))]
+pub(crate) fn choose_tls() {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+}
+
 pub use cache::{CacheConfig, CacheManager, CacheMode, CacheStats, ClientCache};
 pub use error::ClientError;

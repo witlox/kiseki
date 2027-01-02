@@ -88,10 +88,12 @@ europe-west1. Not run since 2026-05. See `docs/performance/README.md`.
   Python via PyO3 (`kiseki-client/src/python.rs`, `python` feature). For C++ the
   header has a small class `kiseki::Client` around the C functions.
 - Crypto: aws-lc-rs, AES-256-GCM, HKDF-SHA256. **FIPS is opt-in and off by
-  default** — `kiseki-crypto`'s `fips` feature (`default = []`) gates
-  `aws-lc-rs/fips`, nothing in the workspace enables it, and CI only
-  `cargo check`s it (`feature-matrix.yml:58`). "FIPS-validated" describes the
-  intended deployment profile, not the default build.
+  default.** With the feature `fips` the programs link the FIPS module of
+  AWS-LC, leave out what it does not approve in TLS, Kerberos and chunk
+  names, and do not start otherwise; the
+  job "FIPS build" in `feature-matrix.yml` tests that. It is no claim of
+  compliance: the encryption of stored data derives its nonces, and the
+  module's policy does not approve that (`docs/secure/model.md`, "FIPS").
 - Formal proofs: Lean 4.35.0 + Anneal MIR (`verification/`)
 
 ## Workflow

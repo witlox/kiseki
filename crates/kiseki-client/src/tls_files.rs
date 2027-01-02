@@ -132,9 +132,7 @@ impl TlsFiles {
         if self.tenant_in(&cert)? != tenant {
             return Err(self.useless("it is of another tenant than the mount"));
         }
-        // rustls does not choose if a build has two, as with `remote-http`.
-        // One that the program has chosen stays.
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        crate::choose_tls();
         let config = TlsConfig::client_config_requiring_server_role(&ca, &cert, &key, ROLE_FABRIC)
             .map_err(std::io::Error::other)?;
         Ok(Credential {

@@ -17,6 +17,8 @@ default = []
 cxi = ["serde", "serde_json"]
 # RDMA verbs transport (requires rdma-core / libibverbs-dev).
 verbs = ["serde", "serde_json"]
+# TLS with the FIPS module, and with what it approves only.
+fips = ["aws-lc-rs/fips", "rustls/fips"]
 
 [dependencies]
 kiseki-common = { workspace = true }

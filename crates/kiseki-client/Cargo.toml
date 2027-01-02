@@ -22,12 +22,14 @@ default = []
 ffi = []
 fuse = ["dep:kiseki-fuse"]
 python = ["pyo3"]
+# The FIPS build of `kiseki-client` (`kiseki_crypto::approved`).
+fips = ["kiseki-crypto/fips", "kiseki-transport/fips", "rustls?/fips"]
 # Network attachment of FUSE/POSIX path to a running kiseki cluster.
 # Adds a `RemoteHttpGateway` that implements `GatewayOps` against the
 # kiseki-server S3 listener (port 9000). Off by default so the
 # kiseki-client crate doesn't pull reqwest+rustls into the FFI/cdylib
 # build path that downstream Python/C++ wrappers consume.
-remote-http = ["reqwest"]
+remote-http = ["dep:reqwest", "dep:rustls"]
 # NFSv4.1 client — connects to kiseki-server's NFS port (2049) and
 # translates GatewayOps into NFSv4 COMPOUND RPCs over TCP. Uses
 # XDR utilities from kiseki-gateway. ADR-023 D7.
@@ -80,7 +82,7 @@ libc = { workspace = true }
 crc32fast = "1.5"
 rustix = { version = "1.1.6", features = ["event", "fs", "mm", "net", "process", "stdio"] }
 pyo3 = { version = "0.30", optional = true }
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-manual-roots", "http2"], optional = true }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-manual-roots-no-provider", "http2"], optional = true }
 serde = { version = "1", features = ["derive"] }
 tokio = { workspace = true }
 serde_json = "1"

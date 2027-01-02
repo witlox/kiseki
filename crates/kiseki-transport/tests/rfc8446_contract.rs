@@ -176,12 +176,14 @@ fn s_b_4_kiseki_advertises_three_aead_suites() {
         .map(|cs| u16::from(cs.suite()))
         .collect();
 
+    // FIPS does not know ChaCha20, so that build has two.
     let expected: std::collections::BTreeSet<u16> = [
         TLS_AES_256_GCM_SHA384,
         TLS_CHACHA20_POLY1305_SHA256,
         TLS_AES_128_GCM_SHA256,
     ]
     .into_iter()
+    .filter(|suite| !cfg!(feature = "fips") || *suite != TLS_CHACHA20_POLY1305_SHA256)
     .collect();
 
     let actual_tls13: std::collections::BTreeSet<u16> = suites
@@ -192,7 +194,7 @@ fn s_b_4_kiseki_advertises_three_aead_suites() {
 
     assert_eq!(
         actual_tls13, expected,
-        "RFC 8446 §B.4: kiseki MUST advertise exactly the three AEAD \
+        "RFC 8446 §B.4: kiseki MUST advertise exactly these AEAD \
          TLS 1.3 cipher suites (no CCM); got {actual_tls13:?}"
     );
 }
@@ -614,6 +616,21 @@ fn s4_4_2_known_good_chain_builds_server_config() {
          MUST yield a valid ServerConfig; got: {:?}",
         result.err()
     );
+}
+
+/// With the feature `fips`, a listener and a client offer only what FIPS approves, and rustls says
+/// so. Without it they also offer ChaCha20, so this can tell the two builds apart.
+#[test]
+fn a_fips_build_offers_approved_algorithms_only() {
+    ensure_crypto_provider();
+    let ca = generate_ca();
+    let here = std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+    let (cert, key) = generate_node_cert(&ca.issuer, "control", here);
+    let files = (ca.ca_pem.as_bytes(), cert.as_bytes(), key.as_bytes());
+    let server = TlsConfig::server_config(files.0, files.1, files.2).unwrap();
+    let (client, _) = TlsConfig::client_config(files.0, files.1, files.2).unwrap();
+    let fips = cfg!(feature = "fips");
+    assert_eq!((server.fips(), client.fips()), (fips, fips));
 }
 
 // ===========================================================================
